@@ -3,6 +3,10 @@
 // Trading side of the market-data feed: listens on one UDP port per line,
 // decodes packets, arbitrates A/B and hands ticks on in sequence order.
 // This is the network half of Box 1; FeedHandler is the normalizing half.
+//
+// run() is mini_oms's event loop. Other sockets can join it through a
+// PollHook: order sessions do, so execution reports are handled the moment
+// they arrive instead of waiting for the next market tick.
 
 #include "feed_arbiter.h"
 #include "types.h"
@@ -14,6 +18,16 @@
 
 namespace oms {
 
+// rx_ns: mono_ns() when the receiver woke up to read the batch of packets
+// this tick was delivered in. Ticks held back by A/B arbitration get the time
+// of the wake-up that released them.
+using TickCallback = std::function<void(const Tick& t, std::int64_t rx_ns)>;
+
+struct PollHook {
+    std::function<void(std::vector<int>& fds)> add_fds;   // append fds to watch; called before every wait
+    std::function<void()>                      on_ready;  // called when any of them is readable
+};
+
 class MdReceiver {
 public:
     // One socket per port, bound on 127.0.0.1. Port 0 picks a free port.
@@ -24,8 +38,8 @@ public:
     // with no packets once data has started (in case every EndOfSession was
     // lost). Returns false if no packet at all arrived within
     // first_packet_timeout_ms (0 = wait forever).
-    bool run(const std::function<void(const Tick&)>& on_tick, int first_packet_timeout_ms = 0,
-             int idle_timeout_ms = 2'000);
+    bool run(const TickCallback& on_tick, int first_packet_timeout_ms = 0, int idle_timeout_ms = 2'000,
+             const PollHook* hook = nullptr);
 
     std::vector<std::uint16_t> ports() const;  // the ports actually bound
     const FeedArbiter& arbiter() const { return arbiter_; }

@@ -32,7 +32,7 @@ single-process `--feed file` results exactly. At higher rates orders start filli
 on later ticks (see "Order entry" below).
 
 Outputs go to `results/`: `algo_days.csv` (one row per algo per day) and
-`fills_twap.csv` / `fills_vwap.csv` (every child fill).
+`fills_twap.csv` / `fills_vwap.csv` (every child fill), and `latency.csv` with `--latency`.
 
 ## Get data (Windows or WSL)
 
@@ -130,11 +130,71 @@ the cost of latency. Measured on this machine (WSL2, loopback), share of orders 
 |------------:|--------------:|-----------:|
 | full speed  | ~0            | 100%       |
 | 20,000/s    | 50 µs         | ~67%       |
-| 10,000/s    | 100 µs        | ~27%       |
+| 10,000/s    | 100 µs        | ~25–45% (varies run to run) |
 | 2,000/s     | 500 µs        | ~0.2%      |
 | 500/s       | 2 ms          | 0% (results identical to in-process) |
 
-So the tick-to-order round trip here is on the order of 50–100 µs. Phase 6 measures it directly.
+So the order round trip here is tens of microseconds; "Latency" below measures it directly.
+
+## Latency (`--latency`)
+
+```bash
+./build/mini_oms --latency                      # in-process: code cost only
+./build/mini_oms --feed udp --latency           # two processes: add the network
+```
+
+Each step is timed with `steady_clock` (`CLOCK_MONOTONIC`, ~20–30 ns per read on this
+machine) into a `LatencyRecorder` that preallocates all its storage, so recording
+never allocates or prints in the hot path. Percentiles are computed once at the end
+and also written to `results/latency.csv`.
+
+| stage | from → to |
+|---|---|
+| md receive → pipeline | UDP packet woke the receiver → pipeline starts (decode, A/B arbitration, hold-back) |
+| feed handler | tick in → market state updated |
+| strategy | market state → order intent (or nothing) |
+| risk check | intent → pass / reject |
+| order send | risk passed → order handed to the gateway (TCP `send`) |
+| tick-to-trade | packet received (or tick entry, in-process) → order sent |
+| order round trip | order sent → first ACK/REJECT processed by the OMS |
+
+Measured on this machine (WSL2, RelWithDebInfo = `-O2 -g`), nanoseconds:
+
+| stage | in-process p50 | p99 | UDP+TCP 10k/s p50 | p99 |
+|---|---:|---:|---:|---:|
+| md receive → pipeline | – | – | 3,100 | 304,000 |
+| feed handler | 30 | 40 | 40 | 120 |
+| strategy | 40 | 80 | 80 | 360 |
+| risk check | 30 | 40 | 80 | 190 |
+| order send | 60 | 600 | 26,600 | 80,000 |
+| tick-to-trade | 190 | 1,000 | 45,000 | 127,000 |
+| order round trip | 90 | 1,000 | 38,000 | 162,000 |
+
+What the numbers say:
+
+- **The trading logic is not the bottleneck.** Feed handler, strategy and risk together
+  take ~150 ns; 30 ns of each is the clock read itself, so feed handler and risk are at the
+  measurement floor.
+- **The kernel is.** One TCP `send` costs ~27 µs and the order round trip ~40 µs: system calls
+  and loopback networking inside a WSL2 VM. That is why orders fill late at 10,000 ticks/s
+  (100 µs per tick): request + reply take about half a tick, often more at p99.
+- **Tails are much worse than medians.** p99 is 3–10× p50 and the max is often milliseconds:
+  scheduler preemption, interrupts and a VM. Real systems pin threads to isolated cores,
+  busy-poll instead of sleeping in `poll`, and bypass the kernel (e.g. Solarflare/Onload, DPDK).
+- **md receive → pipeline** includes the A/B arbiter holding ticks behind a gap (up to 10 ms):
+  its p99 is waiting time, not CPU time.
+- **Compiler optimisation**: a Debug (`-O0`) build has tick-to-trade p50 ~540 ns against ~190 ns
+  at `-O2` (strategy 145 → 40 ns). Try it: `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug`.
+
+Hot-path discipline, checked by tests:
+
+- `test_hot_path` replaces global `operator new` with a counter and runs 6,000 ticks / 4,000+
+  orders of TWAP after a warm-up: **zero heap allocations** in the steady state.
+- To get there: the OMS stores orders in a `std::vector` indexed by order id (no hash map
+  nodes), containers are `reserve()`d at the start of each day, and nothing builds a
+  `std::string` per tick.
+- Order sockets share the market-data `poll()` (`PollHook`), so an ACK/FILL is processed as soon
+  as it arrives instead of waiting for the next tick.
 
 ## Data limitations
 
@@ -154,5 +214,5 @@ as a 10-share one. Results compare *schedules* (when to trade), not market impac
 - [x] Phase 3: TWAP / VWAP
 - [x] Phase 4: exchange as separate process, UDP feed with A/B arbitration
 - [x] Phase 5: TCP order entry, one session per pipeline
-- [ ] Phase 6: latency measurement
+- [x] Phase 6: latency measurement
 - [ ] Phase 7: analysis and write-up

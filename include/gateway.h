@@ -29,6 +29,10 @@ public:
     // A new tick of market data. Only an in-process simulator needs it; a
     // remote exchange runs its own market.
     virtual void on_market_tick(const Tick& /*t*/) {}
+
+    // File descriptor that becomes readable when reports arrive, so an event
+    // loop can watch it. -1 if there is none (in-process).
+    virtual int fd() const { return -1; }
 };
 
 }  // namespace oms

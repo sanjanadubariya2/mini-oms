@@ -63,8 +63,17 @@ class AlgoSession {
 public:
     AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway = {});
 
-    void on_tick(const Tick& t);
+    // Every pipeline created from now on times its stages into `recorder`.
+    void set_latency_recorder(LatencyRecorder* recorder) { latency_ = recorder; }
+
+    // rx_ns: when the tick was read off the network (mono_ns), 0 if unknown.
+    void on_tick(const Tick& t, std::int64_t rx_ns = 0);
     void finish();  // closes the last day; call once after the last tick
+
+    // For an event loop: the order-session sockets of today's pipelines, and
+    // handing whatever reports have arrived on them to the OMSs.
+    void add_order_fds(std::vector<int>& fds) const;
+    void poll_reports();
 
     const AlgoConfig& config() const { return config_; }
     const std::vector<Algo>& algos() const { return algos_; }
@@ -84,6 +93,7 @@ private:
     AlgoConfig                          config_;
     std::vector<Algo>                   algos_;
     GatewayFactory                      make_gateway_;
+    LatencyRecorder*                    latency_ = nullptr;
     std::vector<std::vector<Tick>>      history_;  // completed days
     std::vector<Tick>                   today_;
     std::int32_t                        date_ = 0;

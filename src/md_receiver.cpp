@@ -1,22 +1,16 @@
 #include "md_receiver.h"
 
+#include "clock.h"
 #include "md_protocol.h"
 
 #include <poll.h>
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <system_error>
 
 namespace oms {
 namespace {
-
-std::int64_t now_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
 
 constexpr std::int64_t kNsPerMs = 1'000'000;
 constexpr std::int64_t kEndGraceNs = 200 * kNsPerMs;  // after EndOfSession, wait this long for stragglers
@@ -35,15 +29,14 @@ std::vector<std::uint16_t> MdReceiver::ports() const {
     return out;
 }
 
-bool MdReceiver::run(const std::function<void(const Tick&)>& on_tick, int first_packet_timeout_ms,
-                     int idle_timeout_ms) {
+bool MdReceiver::run(const TickCallback& on_tick, int first_packet_timeout_ms, int idle_timeout_ms,
+                     const PollHook* hook) {
     std::vector<pollfd> fds;
-    for (const UdpSocket& s : sockets_) fds.push_back(pollfd{s.fd(), POLLIN, 0});
-
+    std::vector<int> extra;  // the hook's fds, gathered again before every wait
     std::vector<Tick> ready;
     ready.reserve(1'024);
-    const auto emit = [&] {
-        for (const Tick& t : ready) on_tick(t);
+    const auto emit = [&](std::int64_t rx_ns) {
+        for (const Tick& t : ready) on_tick(t, rx_ns);
         ready.clear();
     };
 
@@ -52,9 +45,15 @@ bool MdReceiver::run(const std::function<void(const Tick&)>& on_tick, int first_
     std::int64_t end_deadline_ns = 0;
 
     while (true) {
-        const std::int64_t now = now_ns();
+        const std::int64_t now = mono_ns();
         if (got_end_ && (arbiter_.next_expected() > end_seq_ || now >= end_deadline_ns)) break;
         if (started && !got_end_ && now - last_rx_ns >= idle_timeout_ms * kNsPerMs) break;
+
+        fds.clear();
+        for (const UdpSocket& s : sockets_) fds.push_back(pollfd{s.fd(), POLLIN, 0});
+        extra.clear();
+        if (hook && hook->add_fds) hook->add_fds(extra);
+        for (int fd : extra) fds.push_back(pollfd{fd, POLLIN, 0});
 
         // Before data: block. During a hole or the end grace: wake every 1 ms
         // to run the timers. Otherwise: wake every 100 ms for the idle check.
@@ -69,21 +68,30 @@ bool MdReceiver::run(const std::function<void(const Tick&)>& on_tick, int first_
         }
         if (n == 0 && !started) return false;
 
-        const std::int64_t t = now_ns();
-        for (std::size_t i = 0; i < fds.size(); ++i) {
+        const std::int64_t t = mono_ns();
+        for (std::size_t i = 0; i < sockets_.size(); ++i) {
             if (fds[i].revents & POLLIN) {
                 drain(i, t, ready);
                 started = true;
                 last_rx_ns = t;
             }
         }
+        bool hook_ready = false;
+        for (std::size_t i = sockets_.size(); i < fds.size(); ++i) {
+            if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) hook_ready = true;
+        }
+
+        // Execution reports first: the OMS should know about fills before the
+        // strategy decides on the next tick.
+        if (hook_ready && hook->on_ready) hook->on_ready();
+
         if (got_end_ && end_deadline_ns == 0) end_deadline_ns = t + kEndGraceNs;
         arbiter_.on_timer(t, ready);
-        emit();
+        emit(t);
     }
 
     arbiter_.finish(got_end_ ? end_seq_ : 0, ready);
-    emit();
+    emit(mono_ns());
     return true;
 }
 

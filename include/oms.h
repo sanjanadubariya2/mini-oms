@@ -11,9 +11,9 @@
 
 #include "types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace oms {
@@ -32,7 +32,11 @@ struct OmsStats {
 
 class OMS {
 public:
+    // Space for this many orders and fills, so the hot path never allocates.
+    void reserve(std::size_t orders);
+
     // Registers a new order in state NEW and returns it with its id assigned.
+    // The reference is valid until the next on_new_order().
     const Order& on_new_order(const OrderIntent& intent, TimestampNs now);
 
     void on_exec_report(const ExecReport& r);
@@ -58,8 +62,13 @@ private:
     Qty& open_qty(Side s) { return s == Side::Buy ? open_buy_qty_ : open_sell_qty_; }
     void anomaly(const char* what, const ExecReport& r);
 
-    std::unordered_map<OrderId, Order> orders_;
-    OrderId next_id_ = 1;
+    Order* find_mutable(OrderId id) {
+        return id >= 1 && id <= orders_.size() ? &orders_[static_cast<std::size_t>(id - 1)] : nullptr;
+    }
+
+    // Ids are 1, 2, 3, ... so an order lives at orders_[id - 1]: lookup is an
+    // index, with no hashing and no per-order heap node as in a hash map.
+    std::vector<Order> orders_;
 
     // Position. open_cost_ = what the open shares cost in total (always >= 0),
     // kept exact in paise; average price is derived from it only for display.

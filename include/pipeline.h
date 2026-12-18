@@ -8,12 +8,13 @@
 //   -> Execution sends through the gateway -> reports go to the OMS
 //
 // The gateway is either an in-process ExchangeSim (reports are immediate) or
-// a TCP connection to the exchange process (reports arrive later, and are
-// picked up on following ticks or by settle()).
+// a TCP connection to the exchange process (reports arrive later: an event
+// loop watching order_fd() calls poll_reports(), or settle() waits for them).
 
 #include "execution.h"
 #include "feed_handler.h"
 #include "gateway.h"
+#include "latency.h"
 #include "oms.h"
 #include "risk.h"
 #include "strategy.h"
@@ -34,8 +35,19 @@ public:
     Pipeline(const Pipeline&) = delete;             // Execution holds references
     Pipeline& operator=(const Pipeline&) = delete;  // into this object
 
-    void on_tick(const Tick& t);
+    // Space for this many orders, so the hot path never allocates.
+    void reserve(std::size_t max_orders);
+
+    // Times every stage into `recorder` (nullptr = no timing, no clock reads).
+    void set_latency_recorder(LatencyRecorder* recorder) { latency_ = recorder; }
+
+    // rx_ns: when the tick was read off the network (mono_ns), 0 if unknown.
+    void on_tick(const Tick& t, std::int64_t rx_ns = 0);
     void run(const std::vector<Tick>& ticks);
+
+    // Hands every report that has arrived to the OMS. Never blocks.
+    void poll_reports() { deliver_reports(); }
+    int order_fd() const { return gateway_->fd(); }
 
     // Waits up to timeout_ms for every open order to be resolved (filled or
     // rejected). Returns how many are still open. Instant in-process.
@@ -58,6 +70,9 @@ private:
     OMS                           oms_;
     Execution                     execution_;  // declared after oms_ and gateway_: it refers to them
     std::vector<ExecReport>       reports_;    // reused buffer
+
+    LatencyRecorder*          latency_ = nullptr;
+    std::vector<std::int64_t> sent_ns_;  // sent_ns_[id - 1]: when order id went to Execution
 
     std::uint64_t intents_ = 0;
     TimestampNs   kill_ts_ = 0;

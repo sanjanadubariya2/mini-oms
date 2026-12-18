@@ -19,25 +19,56 @@ Pipeline::Pipeline(Strategy& strategy, RiskLimits limits, std::unique_ptr<OrderG
     reports_.reserve(64);
 }
 
+void Pipeline::reserve(std::size_t max_orders) {
+    oms_.reserve(max_orders);
+    sent_ns_.reserve(max_orders);
+    reports_.reserve(1'024);  // reports picked up in one go; more than this only grows the buffer once
+}
+
 void Pipeline::run(const std::vector<Tick>& ticks) {
     for (const Tick& t : ticks) on_tick(t);
 }
 
-void Pipeline::on_tick(const Tick& t) {
+// The hot path. With a latency recorder attached, each `now()` below is one
+// clock read (~20 ns); without one, no clock is read at all.
+void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
+    LatencyRecorder* const lat = latency_;
+    const auto now = [lat] { return lat ? mono_ns() : 0; };
+
+    const std::int64_t entry = now();
+    if (lat && rx_ns > 0) lat->record(Stage::MdToPipeline, entry - rx_ns);
+
     gateway_->on_market_tick(t);
     deliver_reports();
 
+    const std::int64_t feed_start = now();
     if (!feed_.on_tick(t)) return;
+    const std::int64_t feed_done = now();
+
     const MarketState& m = feed_.state();
     const PositionView pos = oms_.view(m.last);
-
     const auto intent = strategy_.on_market(m, pos);
+    const std::int64_t decided = now();
+    if (lat) {
+        lat->record(Stage::FeedHandler, feed_done - feed_start);
+        lat->record(Stage::Strategy, decided - feed_done);
+    }
     if (!intent) return;
     ++intents_;
 
     const bool was_killed = risk_.killed();
-    if (risk_.check(*intent, m, pos) == RiskResult::Pass) {
+    const bool pass = risk_.check(*intent, m, pos) == RiskResult::Pass;
+    const std::int64_t checked = now();
+    if (lat) lat->record(Stage::Risk, checked - decided);
+
+    if (pass) {
         execution_.send(*intent, m.ts_ns);
+        const std::int64_t sent = now();
+        sent_ns_.push_back(checked);  // indexed by order id; round trip starts when the order goes to Execution
+        if (lat) {
+            lat->record(Stage::Send, sent - checked);
+            lat->record(Stage::TickToTrade, sent - (rx_ns > 0 ? rx_ns : entry));
+        }
         deliver_reports();
     }
     if (!was_killed && risk_.killed()) kill_ts_ = m.ts_ns;
@@ -59,6 +90,16 @@ std::size_t Pipeline::settle(int timeout_ms) {
 void Pipeline::deliver_reports() {
     reports_.clear();
     gateway_->poll_reports(reports_);
+    if (reports_.empty()) return;
+
+    // An order's first report (ACK, or REJECT) closes its round trip.
+    if (latency_) {
+        const std::int64_t received = mono_ns();
+        for (const ExecReport& r : reports_) {
+            if (r.type == ExecType::Fill || r.order_id == 0 || r.order_id > sent_ns_.size()) continue;
+            latency_->record(Stage::OrderRoundTrip, received - sent_ns_[static_cast<std::size_t>(r.order_id - 1)]);
+        }
+    }
     for (const ExecReport& r : reports_) oms_.on_exec_report(r);
 }
 

@@ -23,8 +23,9 @@ struct Result {
 Result receive(MdReceiver& rx, int idle_ms = 2'000) {
     Result r;
     const bool got = rx.run(
-        [&](const Tick& t) {
+        [&](const Tick& t, std::int64_t rx_ns) {
             if (!r.seqs.empty() && t.seq <= r.seqs.back()) r.in_order = false;
+            if (rx_ns <= 0) r.in_order = false;  // every tick carries a receive time
             r.seqs.push_back(t.seq);
         },
         2'000, idle_ms);
@@ -98,7 +99,34 @@ void test_garbage_is_counted_not_delivered() {
 
 void test_no_data_returns_false() {
     MdReceiver rx({0});
-    CHECK(!rx.run([](const Tick&) {}, 50));
+    CHECK(!rx.run([](const Tick&, std::int64_t) {}, 50));
+}
+
+// Another socket shares the receive loop: when it is readable, on_ready runs,
+// before the ticks of the same wake-up are delivered.
+void test_poll_hook_shares_the_loop() {
+    MdReceiver rx({0});
+    UdpSocket other = UdpSocket::receiver(0);
+    UdpSocket poke = UdpSocket::sender("127.0.0.1", other.local_port());
+
+    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0}}, 1);
+    const char ping = 'x';
+    poke.send(&ping, 1);
+    publish_all(pub);
+
+    int ready_calls = 0;
+    std::size_t ticks_before_first_ready = 0;
+    std::size_t ticks = 0;
+    const PollHook hook{[&](std::vector<int>& fds) { fds.push_back(other.fd()); },
+                        [&] {
+                            if (ready_calls++ == 0) ticks_before_first_ready = ticks;
+                            char b[8];
+                            while (other.try_recv(b, sizeof b) >= 0) {}
+                        }};
+    CHECK(rx.run([&](const Tick&, std::int64_t) { ++ticks; }, 2'000, 2'000, &hook));
+    CHECK(ready_calls == 1);
+    CHECK(ticks_before_first_ready == 0);
+    CHECK(ticks == kTicks);
 }
 
 }  // namespace
@@ -110,5 +138,6 @@ int main() {
     test_idle_timeout_when_end_of_session_is_lost();
     test_garbage_is_counted_not_delivered();
     test_no_data_returns_false();
+    test_poll_hook_shares_the_loop();
     return check_summary("udp");
 }

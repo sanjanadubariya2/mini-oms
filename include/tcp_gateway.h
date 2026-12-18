@@ -23,6 +23,7 @@ public:
     void send_order(const Order& order) override;
     void poll_reports(std::vector<ExecReport>& out) override;
     bool wait_for_reports(int timeout_ms) override;
+    int fd() const override { return closed_ ? -1 : socket_.fd(); }
 
     bool disconnected() const { return closed_; }
 

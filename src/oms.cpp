@@ -9,9 +9,14 @@
 
 namespace oms {
 
+void OMS::reserve(std::size_t orders) {
+    orders_.reserve(orders);
+    fills_.reserve(orders);
+}
+
 const Order& OMS::on_new_order(const OrderIntent& intent, TimestampNs now) {
     Order o;
-    o.id = next_id_++;
+    o.id = orders_.size() + 1;
     o.side = intent.side;
     o.type = intent.type;
     o.qty = intent.qty;
@@ -21,13 +26,14 @@ const Order& OMS::on_new_order(const OrderIntent& intent, TimestampNs now) {
 
     open_qty(o.side) += o.qty;
     ++stats_.orders;
-    return orders_.emplace(o.id, o).first->second;
+    orders_.push_back(o);
+    return orders_.back();
 }
 
 void OMS::on_exec_report(const ExecReport& r) {
-    const auto it = orders_.find(r.order_id);
-    if (it == orders_.end()) return anomaly("report for unknown order", r);
-    Order& o = it->second;
+    Order* const found = find_mutable(r.order_id);
+    if (!found) return anomaly("report for unknown order", r);
+    Order& o = *found;
 
     switch (r.type) {
         case ExecType::Ack:
@@ -118,13 +124,12 @@ PositionView OMS::view(Price mark) const {
 }
 
 const Order* OMS::find(OrderId id) const {
-    const auto it = orders_.find(id);
-    return it == orders_.end() ? nullptr : &it->second;
+    return id >= 1 && id <= orders_.size() ? &orders_[static_cast<std::size_t>(id - 1)] : nullptr;
 }
 
 std::size_t OMS::open_orders() const {
     return static_cast<std::size_t>(
-        std::count_if(orders_.begin(), orders_.end(), [](const auto& kv) { return kv.second.is_open(); }));
+        std::count_if(orders_.begin(), orders_.end(), [](const Order& o) { return o.is_open(); }));
 }
 
 std::size_t OMS::late_fill_orders() const {

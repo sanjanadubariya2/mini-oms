@@ -26,6 +26,7 @@ RiskLimits algo_limits(const AlgoConfig& c) {
 
 namespace {
 constexpr int kSettleTimeoutMs = 2'000;
+constexpr std::size_t kReserveOrders = 4'096;  // per pipeline per day; more only costs a reallocation
 }
 
 AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway)
@@ -34,7 +35,7 @@ AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFact
     bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);  // validates the window
 }
 
-void AlgoSession::on_tick(const Tick& t) {
+void AlgoSession::on_tick(const Tick& t, std::int64_t rx_ns) {
     const std::int32_t date = ist_date(t.ts_ns);
     if (today_.empty() || date != date_) {
         if (!today_.empty()) end_day();
@@ -43,7 +44,19 @@ void AlgoSession::on_tick(const Tick& t) {
     }
     today_.push_back(t);
     for (Run& r : runs_) {
-        if (r.pipeline) r.pipeline->on_tick(t);
+        if (r.pipeline) r.pipeline->on_tick(t, rx_ns);
+    }
+}
+
+void AlgoSession::add_order_fds(std::vector<int>& fds) const {
+    for (const Run& r : runs_) {
+        if (r.pipeline && r.pipeline->order_fd() >= 0) fds.push_back(r.pipeline->order_fd());
+    }
+}
+
+void AlgoSession::poll_reports() {
+    for (Run& r : runs_) {
+        if (r.pipeline) r.pipeline->poll_reports();
     }
 }
 
@@ -53,6 +66,9 @@ void AlgoSession::finish() {
 
 void AlgoSession::start_day() {
     runs_.clear();
+    // Room for a whole day up front (a day is about the size of the last one),
+    // so storing ticks doesn't reallocate mid-session.
+    today_.reserve(history_.empty() ? 1'024 : history_.back().size() + 256);
     const std::size_t n = bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);
 
     for (const Algo algo : algos_) {
@@ -81,6 +97,8 @@ void AlgoSession::start_day() {
             run.pipeline = make_gateway_
                                ? std::make_unique<Pipeline>(*run.strategy, algo_limits(config_), make_gateway_())
                                : std::make_unique<Pipeline>(*run.strategy, algo_limits(config_));
+            run.pipeline->reserve(kReserveOrders);
+            run.pipeline->set_latency_recorder(latency_);
         }
         runs_.push_back(std::move(run));
     }

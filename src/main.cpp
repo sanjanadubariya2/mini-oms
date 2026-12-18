@@ -5,9 +5,11 @@
 //                                     orders over TCP to it (start this first,
 //                                     then ./build/exchange in another terminal)
 //   ./build/mini_oms --algo periodic  the Phase 2 placeholder strategy
+//   ./build/mini_oms --latency        also time every stage of the hot path
 
 #include "cli.h"
 #include "csv_loader.h"
+#include "latency.h"
 #include "md_receiver.h"
 #include "pipeline.h"
 #include "session.h"
@@ -43,6 +45,7 @@ struct Options {
     std::uint16_t order_port = 31001;
     std::string   algo     = "both";
     AlgoConfig    algo_cfg;
+    bool          latency  = false;
 };
 
 constexpr const char* kUsage = R"(usage: mini_oms [options]
@@ -65,6 +68,9 @@ strategy:
   --slice-min N      bucket length in minutes (default 5)
   --max-child N      largest child order in shares (default 500)
   --lookback N       days of history for the VWAP volume profile (default 5)
+measurement:
+  --latency          time every stage of the hot path; prints p50/p99/max and
+                     writes results/latency.csv (off by default: no clock reads)
 )";
 
 // Returns nullopt when --help was printed.
@@ -76,6 +82,10 @@ std::optional<Options> parse_args(int argc, char** argv) {
         if (key == "-h" || key == "--help") {
             std::fputs(kUsage, stdout);
             return std::nullopt;
+        }
+        if (key == "--latency") {  // a flag: takes no value
+            o.latency = true;
+            continue;
         }
         if (i + 1 >= argc) throw std::invalid_argument("missing value for " + key);
         const std::string val = argv[++i];
@@ -152,17 +162,18 @@ struct StreamInfo {
 };
 
 // Calls on_tick for every tick from the chosen source, in sequence order.
-StreamInfo stream_ticks(const Options& o, const std::function<void(const Tick&)>& on_tick) {
+// For UDP, `hook` lets order sessions share the receive loop.
+StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const PollHook* hook = nullptr) {
     StreamInfo info;
-    const auto count = [&](const Tick& t) {
+    const auto count = [&](const Tick& t, std::int64_t rx_ns) {
         if (info.ticks++ == 0) info.first_ts = t.ts_ns;
         info.last_ts = t.ts_ns;
-        on_tick(t);
+        on_tick(t, rx_ns);
     };
 
     if (o.feed == "file") {
         info.label = o.data;
-        for (const Tick& t : bars_to_ticks(load_bars_csv(o.data), kHalfSpread)) count(t);
+        for (const Tick& t : bars_to_ticks(load_bars_csv(o.data), kHalfSpread)) count(t, 0);
         return info;
     }
 
@@ -172,7 +183,7 @@ StreamInfo stream_ticks(const Options& o, const std::function<void(const Tick&)>
 
     info.label = "udp 127.0.0.1:" + std::to_string(o.port_a) + (o.port_b ? "," + std::to_string(o.port_b) : "");
     std::fprintf(stderr, "waiting for market data on %s ...\n", info.label.c_str());
-    if (!rx.run(count, o.wait_sec * 1'000)) {
+    if (!rx.run(count, o.wait_sec * 1'000, 2'000, hook)) {
         throw std::runtime_error("no market data within " + std::to_string(o.wait_sec) + " s (is ./build/exchange running?)");
     }
 
@@ -189,6 +200,12 @@ StreamInfo stream_ticks(const Options& o, const std::function<void(const Tick&)>
 
 std::string rupees(Price p) { return "Rs " + format_price(p); }
 
+void report_latency(const LatencyRecorder& latency) {
+    latency.print(stdout);
+    latency.write_csv("results/latency.csv");
+    std::printf("written: results/latency.csv\n");
+}
+
 // ---- periodic: the Phase 2 placeholder, kept as a regression check ---------
 
 void run_periodic(const Options& o) {
@@ -201,15 +218,27 @@ void run_periodic(const Options& o) {
     PeriodicStrategy strategy(Side::Buy, 50, 10);  // 10 shares every 50 ticks
     const GatewayFactory make_gateway = gateway_factory(o);
 
+    std::unique_ptr<LatencyRecorder> latency;
+    if (o.latency) latency = std::make_unique<LatencyRecorder>();
+
     // Built on the first tick: by then the exchange is up and accepting orders.
     std::unique_ptr<Pipeline> pipeline;
-    const StreamInfo info = stream_ticks(o, [&](const Tick& t) {
-        if (!pipeline) {
-            pipeline = make_gateway ? std::make_unique<Pipeline>(strategy, l, make_gateway())
-                                    : std::make_unique<Pipeline>(strategy, l);
-        }
-        pipeline->on_tick(t);
-    });
+    const PollHook hook{[&](std::vector<int>& fds) {
+                            if (pipeline && pipeline->order_fd() >= 0) fds.push_back(pipeline->order_fd());
+                        },
+                        [&] { pipeline->poll_reports(); }};
+    const StreamInfo info = stream_ticks(
+        o,
+        [&](const Tick& t, std::int64_t rx_ns) {
+            if (!pipeline) {
+                pipeline = make_gateway ? std::make_unique<Pipeline>(strategy, l, make_gateway())
+                                        : std::make_unique<Pipeline>(strategy, l);
+                pipeline->reserve(4'096);
+                pipeline->set_latency_recorder(latency.get());
+            }
+            pipeline->on_tick(t, rx_ns);
+        },
+        &hook);
     if (info.ticks == 0 || !pipeline) throw std::runtime_error("no ticks received");
     pipeline->settle(2'000);  // collect reports still in flight
     const Pipeline& p = *pipeline;
@@ -259,6 +288,7 @@ void run_periodic(const Options& o) {
 
     p.oms().write_fills_csv("results/fills.csv");
     std::printf("\nfills written to results/fills.csv\n");
+    if (latency) report_latency(*latency);
 }
 
 // ---- TWAP / VWAP ------------------------------------------------------------
@@ -269,7 +299,15 @@ void run_algos(const Options& o) {
     if (o.algo == "both" || o.algo == "vwap") algos.push_back(Algo::Vwap);
 
     AlgoSession session(o.algo_cfg, algos, gateway_factory(o));
-    const StreamInfo info = stream_ticks(o, [&](const Tick& t) { session.on_tick(t); });
+    std::unique_ptr<LatencyRecorder> latency;
+    if (o.latency) {
+        latency = std::make_unique<LatencyRecorder>();
+        session.set_latency_recorder(latency.get());
+    }
+
+    const PollHook hook{[&](std::vector<int>& fds) { session.add_order_fds(fds); }, [&] { session.poll_reports(); }};
+    const StreamInfo info =
+        stream_ticks(o, [&](const Tick& t, std::int64_t rx_ns) { session.on_tick(t, rx_ns); }, &hook);
     session.finish();
     if (info.ticks == 0) throw std::runtime_error("no ticks received");
 
@@ -287,6 +325,7 @@ void run_algos(const Options& o) {
     std::printf("\nwritten: ");
     for (std::size_t i = 0; i < written.size(); ++i) std::printf("%s%s", i ? ", " : "", written[i].c_str());
     std::printf("\n");
+    if (latency) report_latency(*latency);
 }
 
 }  // namespace
