@@ -16,17 +16,20 @@ ctest --test-dir build --output-on-failure
 ./build/mini_oms --help
 ```
 
-### Market data over UDP (two terminals)
+### Two processes: UDP market data + TCP orders (two terminals)
 
 ```bash
-# terminal 1: the trading side listens first
+# terminal 1: the trading side listens for market data first
 ./build/mini_oms --feed udp --port-b 30002
 
-# terminal 2: the exchange replays the CSV on lines A and B, losing 5% of packets on each
-./build/exchange --port-b 30002 --drop-a 0.05 --drop-b 0.05
+# terminal 2: the exchange replays the CSV on lines A and B (5% loss on each)
+# and accepts orders on TCP :31001
+./build/exchange --port-b 30002 --drop-a 0.05 --drop-b 0.05 --rate 500
 ```
 
-With no loss, `--feed udp` reproduces the `--feed file` results exactly.
+At `--rate 500` (2 ms per tick) with no loss, the two-process run reproduces the
+single-process `--feed file` results exactly. At higher rates orders start filling
+on later ticks (see "Order entry" below).
 
 Outputs go to `results/`: `algo_days.csv` (one row per algo per day) and
 `fills_twap.csv` / `fills_vwap.csv` (every child fill).
@@ -45,7 +48,7 @@ Yahoo keeps 1-minute bars for only about 7 days, so fetched CSVs are committed t
 
 | Box | File | Job |
 |-----|------|-----|
-| Exchange (sim) | `exchange_sim.h` | Replays ticks, fills orders at the touch, rests non-crossing limits |
+| Exchange | `exchange_sim.h`, `order_server.h` | Fills orders at the touch, rests non-crossing limits; in-process or behind TCP |
 | 1 Feed Handler | `feed_handler.h` | Sequence-gap detection, drops stale/bad ticks, keeps `MarketState` |
 | 2 Strategy | `strategy.h` | Market state + position → `OrderIntent` |
 | 3 Pre-trade Risk | `risk.h` | Fat-finger, notional, worst-case position, latched kill switch |
@@ -96,7 +99,42 @@ exchange ──UDP line A──┐
 Measured on this data with 5% random loss per line: one line loses ~140 of 2625 ticks;
 A/B lines together lose ~3 (only ticks dropped on *both* lines).
 
-The order side still runs in-process (orders fill against the received ticks) until Phase 5.
+## Order entry (TCP)
+
+```
+mini_oms pipeline ──TCP session──> OrderServer ─> ExchangeSim (per session) ─┐
+     OMS <──────── ACK / FILL / REJECT ──────────────────────────────────────┘
+```
+
+- **Wire format** (`order_protocol.h`): binary, fixed size per message type, each starting with a
+  4-byte header whose `length` covers the whole message. `NewOrder` is 30 bytes, `ExecReport` 37.
+- **Stream reassembly**: TCP delivers bytes, not messages; one read can hold half a message or
+  several. `StreamDecoder` buffers bytes and hands out only whole messages. An impossible length
+  or unknown version drops the connection, since the stream can't be trusted after that.
+- **TCP_NODELAY** on both ends: without it, Nagle's algorithm can hold a 30-byte order back
+  waiting to batch it with more data.
+- **One session per pipeline** (per algo per day): order ids are per session, like trading
+  sessions on a real exchange, so TWAP and VWAP can both number from 1. Each session has its own
+  matching engine; its resting orders are dropped when it disconnects (cancel on disconnect).
+- **Asynchronous reports**: an order's ACK/FILL arrive later, picked up on following ticks.
+  Open orders count toward the strategy's progress and the risk limits, so nothing is sent twice.
+  At the end of each day `Pipeline::settle()` waits for answers still in flight.
+- **The exchange is one single-threaded loop**: it serves order sessions between ticks
+  (`ppoll`, sub-millisecond timeouts) and publishes each tick at its scheduled time.
+
+The exchange fills an order against the market *as it is when the order arrives*. If the
+exchange has published another tick meanwhile, the fill lands on that later tick: a **late fill**,
+the cost of latency. Measured on this machine (WSL2, loopback), share of orders filled late:
+
+| replay rate | time per tick | late fills |
+|------------:|--------------:|-----------:|
+| full speed  | ~0            | 100%       |
+| 20,000/s    | 50 µs         | ~67%       |
+| 10,000/s    | 100 µs        | ~27%       |
+| 2,000/s     | 500 µs        | ~0.2%      |
+| 500/s       | 2 ms          | 0% (results identical to in-process) |
+
+So the tick-to-order round trip here is on the order of 50–100 µs. Phase 6 measures it directly.
 
 ## Data limitations
 
@@ -115,6 +153,6 @@ as a 10-share one. Results compare *schedules* (when to trade), not market impac
 - [x] Phase 2: all 5 boxes in one process
 - [x] Phase 3: TWAP / VWAP
 - [x] Phase 4: exchange as separate process, UDP feed with A/B arbitration
-- [ ] Phase 5: TCP order entry
+- [x] Phase 5: TCP order entry, one session per pipeline
 - [ ] Phase 6: latency measurement
 - [ ] Phase 7: analysis and write-up

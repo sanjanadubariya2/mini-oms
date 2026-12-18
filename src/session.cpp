@@ -24,8 +24,12 @@ RiskLimits algo_limits(const AlgoConfig& c) {
 
 // ---- AlgoSession ------------------------------------------------------------
 
-AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos)
-    : config_(config), algos_(std::move(algos)), results_(algos_.size()) {
+namespace {
+constexpr int kSettleTimeoutMs = 2'000;
+}
+
+AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway)
+    : config_(config), algos_(std::move(algos)), make_gateway_(std::move(make_gateway)), results_(algos_.size()) {
     if (algos_.empty()) throw std::invalid_argument("no algos to run");
     bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);  // validates the window
 }
@@ -74,7 +78,9 @@ void AlgoSession::start_day() {
             run.strategy = std::make_unique<ScheduleStrategy>(
                 config_.side, build_schedule(config_.qty, config_.start_sec, config_.slice_sec, weights),
                 config_.end_sec, config_.max_child);
-            run.pipeline = std::make_unique<Pipeline>(*run.strategy, algo_limits(config_));
+            run.pipeline = make_gateway_
+                               ? std::make_unique<Pipeline>(*run.strategy, algo_limits(config_), make_gateway_())
+                               : std::make_unique<Pipeline>(*run.strategy, algo_limits(config_));
         }
         runs_.push_back(std::move(run));
     }
@@ -85,10 +91,13 @@ void AlgoSession::end_day() {
     const bool buy = config_.side == Side::Buy;
 
     for (std::size_t i = 0; i < runs_.size(); ++i) {
-        const Run& run = runs_[i];
+        Run& run = runs_[i];
         DayResult r;
         r.date = date_;
         r.bench = bench;
+
+        // Over TCP, the last reports may still be on their way.
+        if (run.pipeline) r.unsettled = run.pipeline->settle(kSettleTimeoutMs);
 
         if (!bench.has_data) {
             r.skipped = "no ticks in the window";
@@ -105,6 +114,7 @@ void AlgoSession::end_day() {
             r.vs_arrival_bps = cost_bps(config_.side, r.avg_px, bench.arrival_mid);
             r.risk_rejects = p.intents() - p.risk().count(RiskResult::Pass);
             r.anomalies = st.anomalies;
+            r.late_fills = p.oms().late_fill_orders();
             r.fills = p.oms().fills();
         }
         results_[i].push_back(std::move(r));
@@ -128,6 +138,7 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
 
     double sum_vwap = 0, sum_arrival = 0;
     int counted = 0;
+    std::uint64_t total_orders = 0, total_late = 0;
     for (const DayResult& r : rows) {
         const std::string date = format_date(r.date);
         if (!r.skipped.empty()) {
@@ -139,17 +150,24 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
                     static_cast<unsigned long long>(r.orders), format_price(r.avg_px).c_str(),
                     format_price(r.bench.vwap).c_str(), format_price(r.bench.arrival_mid).c_str(), r.vs_vwap_bps,
                     r.vs_arrival_bps);
-        if (r.risk_rejects > 0 || r.anomalies > 0) {
-            std::printf("%-10s  ^ %llu risk rejects, %llu OMS anomalies\n", "",
-                        static_cast<unsigned long long>(r.risk_rejects), static_cast<unsigned long long>(r.anomalies));
+        if (r.risk_rejects > 0 || r.anomalies > 0 || r.unsettled > 0) {
+            std::printf("%-10s  ^ %llu risk rejects, %llu OMS anomalies, %llu orders unanswered at day end\n", "",
+                        static_cast<unsigned long long>(r.risk_rejects), static_cast<unsigned long long>(r.anomalies),
+                        static_cast<unsigned long long>(r.unsettled));
         }
         sum_vwap += r.vs_vwap_bps;
         sum_arrival += r.vs_arrival_bps;
+        total_orders += r.orders;
+        total_late += r.late_fills;
         ++counted;
     }
     if (counted > 0) {
         std::printf("%-10s  %11s  %6s  %9s  %9s  %9s  %+7.1f bp  %+7.1f bp\n", "mean", "", "", "", "", "",
                     sum_vwap / counted, sum_arrival / counted);
+    }
+    if (total_late > 0) {
+        std::printf("late fills: %llu of %llu orders filled on a later tick than the one they were decided on\n",
+                    static_cast<unsigned long long>(total_late), static_cast<unsigned long long>(total_orders));
     }
 }
 
@@ -189,7 +207,7 @@ std::vector<std::string> write_algo_results(const AlgoSession& s, const std::str
     std::ofstream days(days_path);
     if (!days) throw std::runtime_error("cannot write " + days_path);
     days << "algo,date,side,parent_qty,filled_qty,orders,avg_px,mkt_vwap,arrival_mid,cost_vs_vwap_bps,"
-            "cost_vs_arrival_bps\n";
+            "cost_vs_arrival_bps,late_fill_orders\n";
     for (std::size_t i = 0; i < s.algos().size(); ++i) {
         for (const DayResult& r : s.results(i)) {
             if (!r.skipped.empty()) continue;
@@ -197,7 +215,8 @@ std::vector<std::string> write_algo_results(const AlgoSession& s, const std::str
             std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
             days << algo_slug(s.algos()[i]) << ',' << format_date(r.date) << ',' << to_string(c.side) << ','
                  << c.qty << ',' << r.filled << ',' << r.orders << ',' << format_price(r.avg_px) << ','
-                 << format_price(r.bench.vwap) << ',' << format_price(r.bench.arrival_mid) << ',' << bps << '\n';
+                 << format_price(r.bench.vwap) << ',' << format_price(r.bench.arrival_mid) << ',' << bps << ','
+                 << r.late_fills << '\n';
         }
     }
     written.push_back(days_path);

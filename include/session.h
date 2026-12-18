@@ -9,12 +9,14 @@
 // the days already seen, so the first day has no VWAP run.
 
 #include "analytics.h"
+#include "gateway.h"
 #include "pipeline.h"
 #include "risk.h"
 #include "strategy.h"
 #include "types.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,12 +50,18 @@ struct DayResult {
     double            vs_arrival_bps = 0;
     std::uint64_t     risk_rejects = 0;
     std::uint64_t     anomalies    = 0;
+    std::uint64_t     late_fills   = 0;  // orders filled on a later tick than decided (network latency)
+    std::uint64_t     unsettled    = 0;  // orders still open at the end of the day
     std::vector<Fill> fills;
 };
 
+// Makes the order gateway for one pipeline, e.g. a new TCP session.
+// Empty = fill in-process with an ExchangeSim.
+using GatewayFactory = std::function<std::unique_ptr<OrderGateway>()>;
+
 class AlgoSession {
 public:
-    AlgoSession(AlgoConfig config, std::vector<Algo> algos);
+    AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway = {});
 
     void on_tick(const Tick& t);
     void finish();  // closes the last day; call once after the last tick
@@ -75,6 +83,7 @@ private:
 
     AlgoConfig                          config_;
     std::vector<Algo>                   algos_;
+    GatewayFactory                      make_gateway_;
     std::vector<std::vector<Tick>>      history_;  // completed days
     std::vector<Tick>                   today_;
     std::int32_t                        date_ = 0;

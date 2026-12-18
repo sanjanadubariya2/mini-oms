@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace oms {
 
@@ -124,6 +125,15 @@ const Order* OMS::find(OrderId id) const {
 std::size_t OMS::open_orders() const {
     return static_cast<std::size_t>(
         std::count_if(orders_.begin(), orders_.end(), [](const auto& kv) { return kv.second.is_open(); }));
+}
+
+std::size_t OMS::late_fill_orders() const {
+    std::unordered_set<OrderId> late;
+    for (const Fill& f : fills_) {
+        const Order* o = find(f.order_id);
+        if (o && f.ts_ns != o->created_ns) late.insert(f.order_id);
+    }
+    return late.size();
 }
 
 void OMS::write_fills_csv(const std::string& path) const {

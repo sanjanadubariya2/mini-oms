@@ -46,6 +46,11 @@ std::vector<ExecReport> ExchangeSim::take_reports() {
     return out;
 }
 
+void ExchangeSim::poll_reports(std::vector<ExecReport>& out) {
+    out.insert(out.end(), outbox_.begin(), outbox_.end());
+    outbox_.clear();
+}
+
 bool ExchangeSim::crosses(Side side, Price limit_px) const {
     return side == Side::Buy ? ask_ <= limit_px : bid_ >= limit_px;
 }

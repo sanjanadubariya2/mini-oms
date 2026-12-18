@@ -1,19 +1,17 @@
-// mini_oms: the trading side. Market data comes from a CSV file or, from
-// Phase 4, over UDP from the separate `exchange` program.
+// mini_oms: the trading side.
 //
-//   ./build/mini_oms                       TWAP and VWAP from the CSV file
-//   ./build/mini_oms --feed udp            same, from the network (start this first,
-//                                          then ./build/exchange in another terminal)
-//   ./build/mini_oms --algo periodic       the Phase 2 placeholder strategy
-//
-// Orders still fill against an in-process ExchangeSim fed with the received
-// ticks. Phase 5 sends them to the exchange over TCP instead.
+//   ./build/mini_oms                  CSV file in, orders filled in-process
+//   ./build/mini_oms --feed udp       market data over UDP from ./build/exchange,
+//                                     orders over TCP to it (start this first,
+//                                     then ./build/exchange in another terminal)
+//   ./build/mini_oms --algo periodic  the Phase 2 placeholder strategy
 
 #include "cli.h"
 #include "csv_loader.h"
 #include "md_receiver.h"
 #include "pipeline.h"
 #include "session.h"
+#include "tcp_gateway.h"
 #include "time_util.h"
 #include "types.h"
 
@@ -21,6 +19,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,6 +39,8 @@ struct Options {
     std::uint16_t port_a   = 30001;
     std::uint16_t port_b   = 0;  // 0 = single line
     int           wait_sec = 60;
+    std::string   orders   = "auto";  // sim | tcp; auto = tcp with --feed udp, sim with --feed file
+    std::uint16_t order_port = 31001;
     std::string   algo     = "both";
     AlgoConfig    algo_cfg;
 };
@@ -51,6 +52,10 @@ market data:
   --port-a N         UDP port of line A for --feed udp (default 30001)
   --port-b N         UDP port of line B, 0 = no line B (default 0)
   --wait-sec N       give up if no UDP data arrives in N seconds (default 60)
+orders:
+  --orders WHERE     sim (fill in-process) | tcp (send to the exchange)
+                     (default: tcp with --feed udp, sim with --feed file)
+  --order-port N     exchange order-entry TCP port (default 31001)
 strategy:
   --algo NAME        both | twap | vwap | periodic (default both)
   --side SIDE        buy | sell (default buy)
@@ -86,6 +91,11 @@ std::optional<Options> parse_args(int argc, char** argv) {
             o.port_b = cli::port(val, key, true);
         } else if (key == "--wait-sec") {
             o.wait_sec = static_cast<int>(cli::integer(val, key, 1, 3'600));
+        } else if (key == "--orders") {
+            if (val != "sim" && val != "tcp") throw std::invalid_argument("--orders must be sim or tcp");
+            o.orders = val;
+        } else if (key == "--order-port") {
+            o.order_port = cli::port(val, key);
         } else if (key == "--algo") {
             if (val != "both" && val != "twap" && val != "vwap" && val != "periodic") {
                 throw std::invalid_argument("--algo must be both, twap, vwap or periodic");
@@ -112,7 +122,23 @@ std::optional<Options> parse_args(int argc, char** argv) {
     }
     if (a.end_sec <= a.start_sec) throw std::invalid_argument("--end must be after --start");
     if (o.port_b != 0 && o.port_b == o.port_a) throw std::invalid_argument("--port-b must differ from --port-a");
+    if (o.orders == "auto") o.orders = o.feed == "udp" ? "tcp" : "sim";
+    if (o.orders == "tcp" && o.feed != "udp") {
+        throw std::invalid_argument("--orders tcp needs --feed udp: the exchange's market must be the one you trade on");
+    }
     return o;
+}
+
+// How each pipeline reaches the exchange. Empty = in-process ExchangeSim.
+GatewayFactory gateway_factory(const Options& o) {
+    if (o.orders != "tcp") return {};
+    const std::uint16_t port = o.order_port;
+    return [port] { return std::make_unique<TcpOrderGateway>("127.0.0.1", port); };
+}
+
+std::string orders_label(const Options& o) {
+    return o.orders == "tcp" ? "tcp 127.0.0.1:" + std::to_string(o.order_port) + ", one session per pipeline"
+                             : "in-process simulator";
 }
 
 // ---- market data source -----------------------------------------------------
@@ -173,9 +199,20 @@ void run_periodic(const Options& o) {
     l.max_loss = 10'000 * kPaisePerRupee;              // Rs 10,000
 
     PeriodicStrategy strategy(Side::Buy, 50, 10);  // 10 shares every 50 ticks
-    Pipeline p(strategy, l);
-    const StreamInfo info = stream_ticks(o, [&](const Tick& t) { p.on_tick(t); });
-    if (info.ticks == 0) throw std::runtime_error("no ticks received");
+    const GatewayFactory make_gateway = gateway_factory(o);
+
+    // Built on the first tick: by then the exchange is up and accepting orders.
+    std::unique_ptr<Pipeline> pipeline;
+    const StreamInfo info = stream_ticks(o, [&](const Tick& t) {
+        if (!pipeline) {
+            pipeline = make_gateway ? std::make_unique<Pipeline>(strategy, l, make_gateway())
+                                    : std::make_unique<Pipeline>(strategy, l);
+        }
+        pipeline->on_tick(t);
+    });
+    if (info.ticks == 0 || !pipeline) throw std::runtime_error("no ticks received");
+    pipeline->settle(2'000);  // collect reports still in flight
+    const Pipeline& p = *pipeline;
 
     const MarketState& m = p.feed().state();
     const PositionView pos = p.oms().view(m.last);
@@ -183,7 +220,10 @@ void run_periodic(const Options& o) {
     const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
 
     std::printf("== market   %s\n", info.label.c_str());
-    if (!info.feed_report.empty()) std::printf("feed         %s\n", info.feed_report.c_str());
+    if (!info.feed_report.empty()) {
+        std::printf("feed         %s\n", info.feed_report.c_str());
+        std::printf("orders       %s\n", orders_label(o).c_str());
+    }
     std::printf("ticks        %llu replayed, %llu applied, %llu gaps, %llu stale, %llu bad\n", u(info.ticks),
                 u(p.feed().applied()), u(p.feed().gaps()), u(p.feed().stale()), u(p.feed().bad()));
     std::printf("last price   %s   market VWAP %s\n", rupees(m.last).c_str(), rupees(m.vwap()).c_str());
@@ -200,6 +240,10 @@ void run_periodic(const Options& o) {
     std::printf("\n== execution -> exchange -> OMS\n");
     std::printf("orders %llu  acks %llu  fills %llu  rejects %llu  anomalies %llu  still open %zu\n", u(st.orders),
                 u(st.acks), u(st.fills), u(st.rejects), u(st.anomalies), p.oms().open_orders());
+    if (o.orders == "tcp") {
+        std::printf("late fills   %zu of %llu orders filled on a later tick than the one they were decided on\n",
+                    p.oms().late_fill_orders(), u(st.orders));
+    }
 
     std::printf("\n== position (marked at last price)\n");
     std::printf("position     %lld shares @ avg %s\n", static_cast<long long>(pos.position), rupees(pos.avg_px).c_str());
@@ -224,7 +268,7 @@ void run_algos(const Options& o) {
     if (o.algo == "both" || o.algo == "twap") algos.push_back(Algo::Twap);
     if (o.algo == "both" || o.algo == "vwap") algos.push_back(Algo::Vwap);
 
-    AlgoSession session(o.algo_cfg, algos);
+    AlgoSession session(o.algo_cfg, algos, gateway_factory(o));
     const StreamInfo info = stream_ticks(o, [&](const Tick& t) { session.on_tick(t); });
     session.finish();
     if (info.ticks == 0) throw std::runtime_error("no ticks received");
@@ -232,7 +276,10 @@ void run_algos(const Options& o) {
     std::printf("data  %s: %llu ticks over %zu day(s), %s to %s\n", info.label.c_str(),
                 static_cast<unsigned long long>(info.ticks), session.days(),
                 format_date(ist_date(info.first_ts)).c_str(), format_date(ist_date(info.last_ts)).c_str());
-    if (!info.feed_report.empty()) std::printf("feed  %s\n", info.feed_report.c_str());
+    if (!info.feed_report.empty()) {
+        std::printf("feed  %s\n", info.feed_report.c_str());
+        std::printf("orders  %s\n", orders_label(o).c_str());
+    }
 
     print_algo_results(session);
 

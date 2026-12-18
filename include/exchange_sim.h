@@ -10,6 +10,9 @@
 //  - Limit order that doesn't cross: rests. It fills in full at its limit
 //    price on the first later tick where it crosses.
 //  - No queue position and no volume cap: every fill is complete.
+//
+// Used two ways: in-process as the pipeline's OrderGateway, and inside the
+// exchange process as the matching engine of each TCP session (OrderServer).
 
 #include "gateway.h"
 #include "types.h"
@@ -27,6 +30,12 @@ public:
 
     // Hands over every report produced since the last call, oldest first.
     std::vector<ExecReport> take_reports();
+
+    // OrderGateway: in-process, reports are ready immediately, and the
+    // simulator is driven by the same ticks the pipeline sees.
+    void poll_reports(std::vector<ExecReport>& out) override;
+    bool wait_for_reports(int /*timeout_ms*/) override { return false; }
+    void on_market_tick(const Tick& t) override { on_tick(t); }
 
     std::size_t resting_orders() const { return resting_.size(); }
 

@@ -42,6 +42,11 @@ public:
 
     const Order* find(OrderId id) const;
     std::size_t open_orders() const;
+
+    // Orders with a fill stamped at a later market tick than the one the order
+    // was decided on: the market moved while the order was in flight.
+    // Always 0 in-process; over TCP it measures latency.
+    std::size_t late_fill_orders() const;
     const std::vector<Fill>& fills() const { return fills_; }
     const OmsStats& stats() const { return stats_; }
 
