@@ -1,0 +1,91 @@
+#pragma once
+
+// Runs TWAP and/or VWAP over a stream of ticks, one fresh pipeline per IST
+// trading day. Ticks arrive one at a time, from a file or from the network:
+// a change of date closes the day and opens the next.
+//
+// Each day is its own experiment (flat position, empty OMS), judged against
+// what the market did in that day's window. VWAP's volume profile comes from
+// the days already seen, so the first day has no VWAP run.
+
+#include "analytics.h"
+#include "pipeline.h"
+#include "risk.h"
+#include "strategy.h"
+#include "types.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace oms {
+
+enum class Algo { Twap, Vwap };
+const char* algo_name(Algo a);  // "TWAP"
+const char* algo_slug(Algo a);  // "twap"
+
+struct AlgoConfig {
+    Side         side      = Side::Buy;
+    Qty          qty       = 5'000;               // parent order, per day
+    std::int32_t start_sec = 9 * 3600 + 30 * 60;  // window, IST seconds since midnight
+    std::int32_t end_sec   = 15 * 3600;
+    std::int32_t slice_sec = 5 * 60;              // bucket length
+    Qty          max_child = 500;
+    std::size_t  lookback  = 5;                   // days of history for the VWAP profile
+};
+
+RiskLimits algo_limits(const AlgoConfig& c);
+
+struct DayResult {
+    std::int32_t      date = 0;
+    std::string       skipped;  // non-empty: the algo did not run this day, and why
+    Qty               filled = 0;
+    std::uint64_t     orders = 0;
+    Price             avg_px = 0;
+    WindowBenchmark   bench;
+    double            vs_vwap_bps    = 0;
+    double            vs_arrival_bps = 0;
+    std::uint64_t     risk_rejects = 0;
+    std::uint64_t     anomalies    = 0;
+    std::vector<Fill> fills;
+};
+
+class AlgoSession {
+public:
+    AlgoSession(AlgoConfig config, std::vector<Algo> algos);
+
+    void on_tick(const Tick& t);
+    void finish();  // closes the last day; call once after the last tick
+
+    const AlgoConfig& config() const { return config_; }
+    const std::vector<Algo>& algos() const { return algos_; }
+    const std::vector<DayResult>& results(std::size_t algo_index) const { return results_[algo_index]; }
+    std::size_t days() const { return history_.size(); }
+
+private:
+    struct Run {
+        std::string                       skipped;
+        std::unique_ptr<ScheduleStrategy> strategy;
+        std::unique_ptr<Pipeline>         pipeline;
+    };
+
+    void start_day();
+    void end_day();
+
+    AlgoConfig                          config_;
+    std::vector<Algo>                   algos_;
+    std::vector<std::vector<Tick>>      history_;  // completed days
+    std::vector<Tick>                   today_;
+    std::int32_t                        date_ = 0;
+    std::vector<Run>                    runs_;     // today's run per algo
+    std::vector<std::vector<DayResult>> results_;  // per algo, per day
+};
+
+// One table per algo, then a TWAP-vs-VWAP line when both ran.
+void print_algo_results(const AlgoSession& s);
+
+// Writes <dir>/algo_days.csv and <dir>/fills_<algo>.csv. Returns the paths.
+std::vector<std::string> write_algo_results(const AlgoSession& s, const std::string& dir);
+
+}  // namespace oms

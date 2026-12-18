@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)  # -O2 -g
 endif()
 
-# Core library: every box of the pipeline.
+# Core library: every box of the pipeline, plus networking.
 add_library(oms_core
   src/csv_loader.cpp
   src/feed_handler.cpp
@@ -21,16 +21,26 @@ add_library(oms_core
   src/exchange_sim.cpp
   src/pipeline.cpp
   src/analytics.cpp
+  src/session.cpp
+  src/udp.cpp
+  src/feed_arbiter.cpp
+  src/md_publisher.cpp
+  src/md_receiver.cpp
 )
 target_include_directories(oms_core PUBLIC include)
 target_compile_options(oms_core PUBLIC -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
 
+# Trading side: feed handler, strategy, risk, execution, OMS.
 add_executable(mini_oms src/main.cpp)
 target_link_libraries(mini_oms PRIVATE oms_core)
 
+# Exchange side: publishes market data (Phase 4), accepts orders (Phase 5).
+add_executable(exchange src/exchange_main.cpp)
+target_link_libraries(exchange PRIVATE oms_core)
+
 # One executable per test file: tests/test_<name>.cpp
 enable_testing()
-foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline)
+foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp)
   add_executable(test_${name} tests/test_${name}.cpp)
   target_link_libraries(test_${name} PRIVATE oms_core)
   add_test(NAME ${name} COMMAND test_${name})

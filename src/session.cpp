@@ -1,0 +1,221 @@
+#include "session.h"
+
+#include "time_util.h"
+
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+#include <utility>
+
+namespace oms {
+
+const char* algo_name(Algo a) { return a == Algo::Twap ? "TWAP" : "VWAP"; }
+const char* algo_slug(Algo a) { return a == Algo::Twap ? "twap" : "vwap"; }
+
+RiskLimits algo_limits(const AlgoConfig& c) {
+    RiskLimits l;
+    l.max_order_qty = c.max_child;
+    l.max_order_notional = 50'00'000 * kPaisePerRupee;  // Rs 50 lakh per child
+    l.max_position = c.qty;                             // never more than the parent order
+    l.max_loss = 10'00'000 * kPaisePerRupee;            // Rs 10 lakh: an execution algo shouldn't
+                                                        // stop just because the market moved
+    return l;
+}
+
+// ---- AlgoSession ------------------------------------------------------------
+
+AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos)
+    : config_(config), algos_(std::move(algos)), results_(algos_.size()) {
+    if (algos_.empty()) throw std::invalid_argument("no algos to run");
+    bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);  // validates the window
+}
+
+void AlgoSession::on_tick(const Tick& t) {
+    const std::int32_t date = ist_date(t.ts_ns);
+    if (today_.empty() || date != date_) {
+        if (!today_.empty()) end_day();
+        date_ = date;
+        start_day();
+    }
+    today_.push_back(t);
+    for (Run& r : runs_) {
+        if (r.pipeline) r.pipeline->on_tick(t);
+    }
+}
+
+void AlgoSession::finish() {
+    if (!today_.empty()) end_day();
+}
+
+void AlgoSession::start_day() {
+    runs_.clear();
+    const std::size_t n = bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);
+
+    for (const Algo algo : algos_) {
+        Run run;
+        std::vector<Qty> weights(n, algo == Algo::Twap ? 1 : 0);
+
+        if (algo == Algo::Vwap) {
+            const std::size_t d = history_.size();
+            const std::size_t first = d > config_.lookback ? d - config_.lookback : 0;
+            Qty total = 0;
+            for (std::size_t h = first; h < d; ++h) {
+                const std::vector<Qty> v = bucket_volumes(history_[h], config_.start_sec, config_.end_sec,
+                                                          config_.slice_sec);
+                for (std::size_t i = 0; i < n; ++i) {
+                    weights[i] += v[i];
+                    total += v[i];
+                }
+            }
+            if (total == 0) run.skipped = "no earlier days to build a volume profile from";
+        }
+
+        if (run.skipped.empty()) {
+            run.strategy = std::make_unique<ScheduleStrategy>(
+                config_.side, build_schedule(config_.qty, config_.start_sec, config_.slice_sec, weights),
+                config_.end_sec, config_.max_child);
+            run.pipeline = std::make_unique<Pipeline>(*run.strategy, algo_limits(config_));
+        }
+        runs_.push_back(std::move(run));
+    }
+}
+
+void AlgoSession::end_day() {
+    const WindowBenchmark bench = window_benchmark(today_, config_.start_sec, config_.end_sec);
+    const bool buy = config_.side == Side::Buy;
+
+    for (std::size_t i = 0; i < runs_.size(); ++i) {
+        const Run& run = runs_[i];
+        DayResult r;
+        r.date = date_;
+        r.bench = bench;
+
+        if (!bench.has_data) {
+            r.skipped = "no ticks in the window";
+        } else if (!run.skipped.empty()) {
+            r.skipped = run.skipped;
+        } else {
+            const Pipeline& p = *run.pipeline;
+            const OmsStats& st = p.oms().stats();
+            r.filled = buy ? st.bought_qty : st.sold_qty;
+            const Price notional = buy ? st.buy_notional : st.sell_notional;
+            r.avg_px = r.filled > 0 ? (notional + r.filled / 2) / r.filled : 0;
+            r.orders = st.orders;
+            r.vs_vwap_bps = cost_bps(config_.side, r.avg_px, bench.vwap);
+            r.vs_arrival_bps = cost_bps(config_.side, r.avg_px, bench.arrival_mid);
+            r.risk_rejects = p.intents() - p.risk().count(RiskResult::Pass);
+            r.anomalies = st.anomalies;
+            r.fills = p.oms().fills();
+        }
+        results_[i].push_back(std::move(r));
+    }
+
+    runs_.clear();
+    history_.push_back(std::move(today_));
+    today_.clear();
+}
+
+// ---- reporting --------------------------------------------------------------
+
+namespace {
+
+void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& rows) {
+    std::printf("\n== %s  %s %lld shares/day  %s-%s IST  %d-min buckets  max child %lld\n", algo_name(algo),
+                to_string(c.side), static_cast<long long>(c.qty), format_hhmm(c.start_sec).c_str(),
+                format_hhmm(c.end_sec).c_str(), c.slice_sec / 60, static_cast<long long>(c.max_child));
+    std::printf("%-10s  %11s  %6s  %9s  %9s  %9s  %10s  %10s\n", "date", "filled", "orders", "avg px", "mkt VWAP",
+                "arrival", "vs VWAP", "vs arrival");
+
+    double sum_vwap = 0, sum_arrival = 0;
+    int counted = 0;
+    for (const DayResult& r : rows) {
+        const std::string date = format_date(r.date);
+        if (!r.skipped.empty()) {
+            std::printf("%-10s  skipped: %s\n", date.c_str(), r.skipped.c_str());
+            continue;
+        }
+        const std::string filled = std::to_string(r.filled) + "/" + std::to_string(c.qty);
+        std::printf("%-10s  %11s  %6llu  %9s  %9s  %9s  %+7.1f bp  %+7.1f bp\n", date.c_str(), filled.c_str(),
+                    static_cast<unsigned long long>(r.orders), format_price(r.avg_px).c_str(),
+                    format_price(r.bench.vwap).c_str(), format_price(r.bench.arrival_mid).c_str(), r.vs_vwap_bps,
+                    r.vs_arrival_bps);
+        if (r.risk_rejects > 0 || r.anomalies > 0) {
+            std::printf("%-10s  ^ %llu risk rejects, %llu OMS anomalies\n", "",
+                        static_cast<unsigned long long>(r.risk_rejects), static_cast<unsigned long long>(r.anomalies));
+        }
+        sum_vwap += r.vs_vwap_bps;
+        sum_arrival += r.vs_arrival_bps;
+        ++counted;
+    }
+    if (counted > 0) {
+        std::printf("%-10s  %11s  %6s  %9s  %9s  %9s  %+7.1f bp  %+7.1f bp\n", "mean", "", "", "", "", "",
+                    sum_vwap / counted, sum_arrival / counted);
+    }
+}
+
+// Mean cost vs market VWAP of both algos, over the days where both ran.
+void print_comparison(const std::vector<DayResult>& twap, const std::vector<DayResult>& vwap) {
+    double t = 0, v = 0;
+    int n = 0;
+    for (const DayResult& a : twap) {
+        for (const DayResult& b : vwap) {
+            if (a.date == b.date && a.skipped.empty() && b.skipped.empty()) {
+                t += a.vs_vwap_bps;
+                v += b.vs_vwap_bps;
+                ++n;
+            }
+        }
+    }
+    if (n == 0) return;
+    std::printf("\n== TWAP vs VWAP on the %d day(s) both ran (cost vs market VWAP, lower is better)\n", n);
+    std::printf("TWAP %+.1f bp   VWAP %+.1f bp\n", t / n, v / n);
+}
+
+}  // namespace
+
+void print_algo_results(const AlgoSession& s) {
+    for (std::size_t i = 0; i < s.algos().size(); ++i) print_table(s.algos()[i], s.config(), s.results(i));
+
+    std::size_t twap = s.algos().size(), vwap = s.algos().size();
+    for (std::size_t i = 0; i < s.algos().size(); ++i) (s.algos()[i] == Algo::Twap ? twap : vwap) = i;
+    if (twap < s.algos().size() && vwap < s.algos().size()) print_comparison(s.results(twap), s.results(vwap));
+}
+
+std::vector<std::string> write_algo_results(const AlgoSession& s, const std::string& dir) {
+    std::vector<std::string> written;
+    const AlgoConfig& c = s.config();
+
+    const std::string days_path = dir + "/algo_days.csv";
+    std::ofstream days(days_path);
+    if (!days) throw std::runtime_error("cannot write " + days_path);
+    days << "algo,date,side,parent_qty,filled_qty,orders,avg_px,mkt_vwap,arrival_mid,cost_vs_vwap_bps,"
+            "cost_vs_arrival_bps\n";
+    for (std::size_t i = 0; i < s.algos().size(); ++i) {
+        for (const DayResult& r : s.results(i)) {
+            if (!r.skipped.empty()) continue;
+            char bps[64];
+            std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
+            days << algo_slug(s.algos()[i]) << ',' << format_date(r.date) << ',' << to_string(c.side) << ','
+                 << c.qty << ',' << r.filled << ',' << r.orders << ',' << format_price(r.avg_px) << ','
+                 << format_price(r.bench.vwap) << ',' << format_price(r.bench.arrival_mid) << ',' << bps << '\n';
+        }
+    }
+    written.push_back(days_path);
+
+    for (std::size_t i = 0; i < s.algos().size(); ++i) {
+        const std::string path = dir + "/fills_" + algo_slug(s.algos()[i]) + ".csv";
+        std::ofstream out(path);
+        if (!out) throw std::runtime_error("cannot write " + path);
+        out << "date,ts_ns,order_id,side,qty,px\n";
+        for (const DayResult& r : s.results(i)) {
+            for (const Fill& f : r.fills) {
+                out << format_date(r.date) << ',' << f.ts_ns << ',' << f.order_id << ',' << to_string(f.side) << ','
+                    << f.qty << ',' << format_price(f.px) << '\n';
+            }
+        }
+        written.push_back(path);
+    }
+    return written;
+}
+
+}  // namespace oms
