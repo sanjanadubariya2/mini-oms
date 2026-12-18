@@ -19,6 +19,8 @@ add_library(oms_core
   src/execution.cpp
   src/oms.cpp
   src/exchange_sim.cpp
+  src/pipeline.cpp
+  src/analytics.cpp
 )
 target_include_directories(oms_core PUBLIC include)
 target_compile_options(oms_core PUBLIC -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
@@ -28,7 +30,7 @@ target_link_libraries(mini_oms PRIVATE oms_core)
 
 # One executable per test file: tests/test_<name>.cpp
 enable_testing()
-foreach(name csv_loader feed_handler risk oms exchange_sim)
+foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline)
   add_executable(test_${name} tests/test_${name}.cpp)
   target_link_libraries(test_${name} PRIVATE oms_core)
   add_test(NAME ${name} COMMAND test_${name})

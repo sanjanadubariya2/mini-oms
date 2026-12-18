@@ -9,8 +9,15 @@ Feed Handler → Strategy → Pre-trade Risk → Execution → OMS, against a si
 cmake -S . -B build
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/mini_oms data/RELIANCE_1m.csv
+
+./build/mini_oms                    # TWAP and VWAP: buy 5000/day, 09:30-15:00, every day
+./build/mini_oms --algo vwap --side sell --qty 2000 --start 10:00 --end 14:00 --slice-min 15
+./build/mini_oms --algo periodic    # Phase 2 placeholder strategy (regression check)
+./build/mini_oms --help
 ```
+
+Outputs go to `results/`: `algo_days.csv` (one row per algo per day) and
+`fills_twap.csv` / `fills_vwap.csv` (every child fill).
 
 ## Get data (Windows or WSL)
 
@@ -33,7 +40,29 @@ Yahoo keeps 1-minute bars for only about 7 days, so fetched CSVs are committed t
 | 4 Execution | `execution.h` | Registers the order with the OMS, sends it through an `OrderGateway` |
 | 5 OMS | `oms.h` | Order state machine, position, average price, realized/unrealized P&L, fill log |
 
-All messages between boxes are defined in `types.h`.
+All messages between boxes are defined in `types.h`. `pipeline.h` wires the five boxes together.
+
+## Execution algorithms
+
+A parent order ("buy 5000 between 09:30 and 15:00") is cut into time buckets,
+and each bucket gets a share proportional to its weight:
+
+- **TWAP**: every bucket weighs the same.
+- **VWAP**: a bucket weighs what the market traded in it over the previous days (`--lookback`, default 5).
+  The first day in the file has no history, so VWAP skips it.
+
+`ScheduleStrategy` follows the cumulative target by catching up: on each tick it
+sends a market order for `target - (filled + open)`, capped at `--max-child`.
+Rejected shares are retried on the next tick, and since open orders count as done
+it can never exceed the parent quantity. Risk sets `max_position` to the parent
+size as a second guard.
+
+Each day runs on a fresh pipeline and is judged against that day's window:
+- **vs VWAP**: average fill price against the market's volume-weighted price in the window.
+- **vs arrival**: against the mid price when the window opened (implementation shortfall).
+  This mostly measures the market's drift during the day, not execution quality.
+
+Costs are in basis points; positive means worse (paid more on a buy, received less on a sell).
 
 ## Data limitations
 
@@ -41,12 +70,16 @@ Free data is 1-minute OHLCV bars, not real quotes. Each bar becomes one tick:
 `last = close`, `bid/ask = close ∓ 0.05` (synthetic spread).
 All prices are stored as integer paise.
 
+The simulated exchange fills every order in full at the touch: there is no queue
+position, no market impact and no volume cap, so a 5000-share order costs the same
+as a 10-share one. Results compare *schedules* (when to trade), not market impact.
+
 ## Status
 
 - [x] Phase 0: project layout, CMake, tests
 - [x] Phase 1: core types, CSV loader, data fetch
 - [x] Phase 2: all 5 boxes in one process
-- [ ] Phase 3: TWAP / VWAP
+- [x] Phase 3: TWAP / VWAP
 - [ ] Phase 4: exchange as separate process, UDP feed
 - [ ] Phase 5: TCP order entry
 - [ ] Phase 6: latency measurement
