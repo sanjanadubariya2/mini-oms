@@ -1,0 +1,145 @@
+#include "oms.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+
+namespace oms {
+
+const Order& OMS::on_new_order(const OrderIntent& intent, TimestampNs now) {
+    Order o;
+    o.id = next_id_++;
+    o.side = intent.side;
+    o.type = intent.type;
+    o.qty = intent.qty;
+    o.limit_px = intent.limit_px;
+    o.status = OrderStatus::New;
+    o.created_ns = now;
+
+    open_qty(o.side) += o.qty;
+    ++stats_.orders;
+    return orders_.emplace(o.id, o).first->second;
+}
+
+void OMS::on_exec_report(const ExecReport& r) {
+    const auto it = orders_.find(r.order_id);
+    if (it == orders_.end()) return anomaly("report for unknown order", r);
+    Order& o = it->second;
+
+    switch (r.type) {
+        case ExecType::Ack:
+            if (o.status != OrderStatus::New) return anomaly("ACK for an order that is not NEW", r);
+            o.status = OrderStatus::Acked;
+            ++stats_.acks;
+            return;
+
+        case ExecType::Reject:
+            if (!o.is_open()) return anomaly("REJECT for a closed order", r);
+            open_qty(o.side) -= o.remaining();  // release what will now never fill
+            o.status = OrderStatus::Rejected;
+            ++stats_.rejects;
+            return;
+
+        case ExecType::Fill: {
+            if (o.status != OrderStatus::Acked && o.status != OrderStatus::PartiallyFilled) {
+                return anomaly("FILL for an order that is not ACKED / PARTIALLY_FILLED", r);
+            }
+            if (r.last_qty <= 0 || r.last_qty > o.remaining()) return anomaly("FILL qty invalid or overfills order", r);
+            if (r.last_px <= 0) return anomaly("FILL with non-positive price", r);
+
+            o.filled_qty += r.last_qty;
+            o.status = o.remaining() == 0 ? OrderStatus::Filled : OrderStatus::PartiallyFilled;
+            open_qty(o.side) -= r.last_qty;
+            apply_fill(o.side, r.last_qty, r.last_px);
+
+            fills_.push_back(Fill{o.id, o.side, r.last_qty, r.last_px, r.ts_ns});
+            ++stats_.fills;
+            if (o.side == Side::Buy) {
+                stats_.bought_qty += r.last_qty;
+                stats_.buy_notional += r.last_px * r.last_qty;
+            } else {
+                stats_.sold_qty += r.last_qty;
+                stats_.sell_notional += r.last_px * r.last_qty;
+            }
+            return;
+        }
+    }
+    anomaly("unknown ExecType", r);
+}
+
+// Position accounting with an exact cost basis.
+//  - Same direction as the position (or flat): add to it, add px*qty to the cost.
+//  - Opposite direction: close up to |position| shares, realize P&L against the
+//    average cost, then open whatever is left in the new direction.
+void OMS::apply_fill(Side side, Qty qty, Price px) {
+    const Qty dir = side == Side::Buy ? 1 : -1;
+
+    if (position_ == 0 || (position_ > 0) == (dir > 0)) {
+        position_ += dir * qty;
+        open_cost_ += px * qty;
+        return;
+    }
+
+    const Qty abs_pos = std::llabs(position_);
+    const Qty closing = std::min(qty, abs_pos);
+    // Closing the whole position removes the whole cost exactly, so rounding
+    // in the partial case never accumulates past the current position.
+    const Price removed_cost = closing == abs_pos ? open_cost_ : open_cost_ * closing / abs_pos;
+    const Price proceeds = px * closing;
+
+    realized_pnl_ += position_ > 0 ? proceeds - removed_cost   // sold long shares
+                                   : removed_cost - proceeds;  // bought back short shares
+    open_cost_ -= removed_cost;
+    position_ += dir * closing;
+
+    const Qty opening = qty - closing;  // the fill flipped the position
+    if (opening > 0) {
+        position_ += dir * opening;
+        open_cost_ = px * opening;
+    }
+}
+
+PositionView OMS::view(Price mark) const {
+    PositionView v;
+    v.position = position_;
+    v.open_buy_qty = open_buy_qty_;
+    v.open_sell_qty = open_sell_qty_;
+    v.realized_pnl = realized_pnl_;
+
+    const Qty abs_pos = std::llabs(position_);
+    if (abs_pos > 0) {
+        v.avg_px = (open_cost_ + abs_pos / 2) / abs_pos;  // rounded to the nearest paisa
+        v.unrealized_pnl = position_ > 0 ? mark * abs_pos - open_cost_ : open_cost_ - mark * abs_pos;
+    }
+    return v;
+}
+
+const Order* OMS::find(OrderId id) const {
+    const auto it = orders_.find(id);
+    return it == orders_.end() ? nullptr : &it->second;
+}
+
+std::size_t OMS::open_orders() const {
+    return static_cast<std::size_t>(
+        std::count_if(orders_.begin(), orders_.end(), [](const auto& kv) { return kv.second.is_open(); }));
+}
+
+void OMS::write_fills_csv(const std::string& path) const {
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("cannot write " + path);
+    out << "ts_ns,order_id,side,qty,px\n";
+    for (const Fill& f : fills_) {
+        out << f.ts_ns << ',' << f.order_id << ',' << to_string(f.side) << ',' << f.qty << ','
+            << format_price(f.px) << '\n';
+    }
+}
+
+void OMS::anomaly(const char* what, const ExecReport& r) {
+    ++stats_.anomalies;
+    std::fprintf(stderr, "OMS anomaly: %s (order %llu, %s)\n", what,
+                 static_cast<unsigned long long>(r.order_id), to_string(r.type));
+}
+
+}  // namespace oms

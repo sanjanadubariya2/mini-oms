@@ -1,0 +1,71 @@
+#pragma once
+
+// Box 5: OMS. Source of truth for every order's lifecycle, the net position,
+// average price and P&L. Fed by ExecReports from the exchange.
+//
+// Order lifecycle (anything else is counted as an anomaly and ignored):
+//
+//   NEW --ACK--> ACKED --FILL--> PARTIALLY_FILLED --FILL--> FILLED
+//    |             |                    |
+//    +--REJECT-----+-------REJECT-------+--> REJECTED
+
+#include "types.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace oms {
+
+struct OmsStats {
+    std::uint64_t orders    = 0;
+    std::uint64_t acks      = 0;
+    std::uint64_t fills     = 0;
+    std::uint64_t rejects   = 0;
+    std::uint64_t anomalies = 0;   // reports that broke the state machine
+    Qty           bought_qty     = 0;
+    Qty           sold_qty       = 0;
+    Price         buy_notional   = 0;  // sum(px * qty) over buy fills
+    Price         sell_notional  = 0;
+};
+
+class OMS {
+public:
+    // Registers a new order in state NEW and returns it with its id assigned.
+    const Order& on_new_order(const OrderIntent& intent, TimestampNs now);
+
+    void on_exec_report(const ExecReport& r);
+
+    // Position and P&L, with the open position marked at `mark` (e.g. last price).
+    PositionView view(Price mark) const;
+
+    const Order* find(OrderId id) const;
+    std::size_t open_orders() const;
+    const std::vector<Fill>& fills() const { return fills_; }
+    const OmsStats& stats() const { return stats_; }
+
+    // Columns: ts_ns,order_id,side,qty,px   (px in rupees)
+    void write_fills_csv(const std::string& path) const;
+
+private:
+    void apply_fill(Side side, Qty qty, Price px);
+    Qty& open_qty(Side s) { return s == Side::Buy ? open_buy_qty_ : open_sell_qty_; }
+    void anomaly(const char* what, const ExecReport& r);
+
+    std::unordered_map<OrderId, Order> orders_;
+    OrderId next_id_ = 1;
+
+    // Position. open_cost_ = what the open shares cost in total (always >= 0),
+    // kept exact in paise; average price is derived from it only for display.
+    Qty   position_      = 0;
+    Price open_cost_     = 0;
+    Price realized_pnl_  = 0;
+    Qty   open_buy_qty_  = 0;
+    Qty   open_sell_qty_ = 0;
+
+    std::vector<Fill> fills_;
+    OmsStats stats_;
+};
+
+}  // namespace oms
