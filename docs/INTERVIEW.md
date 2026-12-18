@@ -1,0 +1,139 @@
+# Interview prep: mini_oms
+
+Practise drawing the README diagram from memory, then trace one tick through it out loud
+in about 2 minutes. Every number below comes from this repo's own runs; check
+`results/analysis.md` again after any new run.
+
+## 30-second pitch
+
+> I built a small end-to-end trading stack in C++17. An exchange process replays a week of real
+> RELIANCE 1-minute data over UDP on two redundant lines. A trading process arbitrates the two lines,
+> normalises the ticks, and runs TWAP and VWAP execution algos. Every order goes through pre-trade
+> risk, is sent over TCP and tracked in an OMS. I measured latency at every stage: about 190 ns
+> tick-to-trade in one process, 45 µs over real sockets, almost all of it the kernel. I also
+> benchmarked the algos against market VWAP in Python, which checks the C++ numbers to the paisa.
+
+## Trace one tick (2 minutes)
+
+1. **Exchange** reads bar 10:05, turns it into a `Tick` (prices in paise, synthetic bid/ask
+   5 paise around the close) and sends it as a 48-byte UDP packet with sequence number N, on **both** line A and line B.
+2. **MdReceiver** wakes from `poll()` and stamps the receive time. **FeedArbiter** passes on the
+   first copy of N and drops the second as a duplicate. If N-1 never arrived, N is held for up to 10 ms
+   in case N-1 comes on the other line. After that N-1 is counted as lost and N goes on.
+3. **Feed Handler** checks the sequence number (counts gaps, drops stale ticks), rejects bad prices
+   (crossed book: ask below bid; zero or negative prices) and updates `MarketState`: best bid/ask, last price, volume, running VWAP.
+4. **Strategy** (TWAP/VWAP): the schedule says that by 10:05 we should have bought, say, 610 of 5,000.
+   Filled plus open orders = 540, so it creates an intent: buy 70 at market, capped at the child-order size.
+5. **Risk**: the kill switch is off, quantity and value are under their limits, and the worst-case position
+   (current position + open buys + this order) stays ≤ 5,000. The intent passes.
+6. **Execution** registers the order with the OMS (status NEW) and sends a 30-byte `NewOrder` over TCP.
+7. **Exchange** decodes it from the byte stream, fills at the ask and sends back ACK, then FILL.
+8. **OMS** applies ACK → FILLED, updates position and average price exactly in paise, and logs the fill.
+   The next strategy decision sees the new position.
+
+## Likely questions
+
+**Why UDP for market data but TCP for orders?**
+Market data is one-to-many and only the latest value matters: a retransmitted old price is
+useless, so UDP plus A/B redundancy is better than TCP's in-order retransmission, which stalls everything behind one lost packet.
+Orders must arrive exactly once and in order, and each needs an answer, so TCP. Real exchanges do the same:
+multicast feeds and TCP order entry (FIX or a binary protocol).
+
+**What happens if a packet is dropped?**
+Two lines carry the same data, so most single drops are covered by the other line: with 5% loss on each
+line, one line alone loses about 140 of 2,625 ticks, both together about 3. A gap holds later ticks for up to 10 ms,
+then they're released and the missing tick is counted as lost. The strategy targets "how much should be done
+by *now*", so a missed tick just means the next order is a bit larger. In production you'd request a
+retransmission or rebuild from a TCP snapshot.
+
+**Why integer prices?**
+`0.1 + 0.2 != 0.3` in binary floating point. Position, average price and P&L must add up exactly, and
+two systems must agree to the paisa. The CSV loader even parses `"1412.30"` without going through `double`.
+
+**Where is the slowest step, and how would you make it faster?**
+The TCP `send` takes about 27 µs. All the trading logic together takes about 150 ns. The cost is system calls and the
+loopback stack in a VM, so the fixes are about the kernel, not the C++: kernel bypass (Onload, DPDK, ef_vi),
+busy-polling instead of sleeping in `poll`, pinning threads to isolated cores, and a real NIC instead of WSL2.
+At the code level it already allocates zero memory on the hot path, which a test checks.
+
+**How do you make sure you never send an order twice, or overshoot?**
+Open orders count as done for the strategy (`target − (filled + open)`) and count toward the risk position limit
+as a worst case. Ten orders sent at once can't each pass a check that only looks at filled quantity.
+
+**TCP is a byte stream. How do you know where one message ends?**
+Every message starts with a header whose `length` covers the whole message. `StreamDecoder` buffers bytes
+and hands out only complete messages. Tests feed it one byte at a time, several messages at once, and garbage.
+A length that can't be valid closes the connection, because after that the stream can't be trusted.
+
+**What is TCP_NODELAY and why set it?**
+It turns off Nagle's algorithm, which holds back small writes so it can batch them. For a 30-byte order that
+batching is pure added delay.
+
+**What's a late fill?**
+The exchange fills at the price when the order *arrives*. If a new tick was published in the meantime, the
+fill lands on it. At 10,000 ticks/s (100 µs per tick) 25–45% of orders fill late, and at 500/s almost none do.
+That's latency turned into money: the price you decided on isn't the price you got.
+
+**TWAP or VWAP: which was better?**
+On cost there was no detectable difference: −3.3 vs −2.9 bps against VWAP, t = 0.21 over 6 days. On tracking the
+volume curve, VWAP was *worse* (6.8 vs 5.0 pp). Between 09:30 and 15:00 the profile is nearly flat with
+one-off spikes (one bucket held 12.9% of the volume on 12-10, and a block trade put 16.9% into 11:30 on 12-16),
+and a 1–5 day average copies those into the following days. The fixes are a longer history, a median or capped profile, blending with flat,
+and including the open/close where the real U-shape is (2.9× the window's volume per minute at the close).
+*Saying this unprompted is a strong signal: you measured, found something unexpected and explained it.*
+
+**Why is the cost vs arrival −26 bps?**
+The stock fell about 5% over the week, so buying through the day beat buying everything at 09:30.
+It measures how far the market moved, not execution skill. Over a week that rose it would look terrible.
+
+**Why `steady_clock` and not `system_clock`?**
+`system_clock` can jump (NTP adjustments, manual changes), so a duration could come out negative.
+`steady_clock` is monotonic. On Linux it reads `CLOCK_MONOTONIC` through the vDSO with no system call, about 20–30 ns,
+and I measure that overhead and print it with the table.
+
+**Why report p99 and max, not the average?**
+Latency has a long right tail, and the slow orders are the ones that lose money. Here p99 is 3–10× p50 and
+the max reaches milliseconds (scheduler, interrupts, VM). An average hides all of that.
+
+**Why does the kill switch stay on once tripped?**
+After a loss limit is hit, a human should decide to restart. An automatic reset on a price bounce would
+start trading again in exactly the conditions that caused the loss.
+
+**How did you test it?**
+15 test executables with no framework, run by `ctest`: unit tests per box, every arbiter edge case, real UDP
+and TCP over localhost, an allocation counter that replaces `operator new`, and regression checks: each phase had to
+reproduce the previous phase's output exactly before moving on. Then the Python script independently
+recomputes every benchmark.
+
+**How would you scale it to 500 symbols?**
+Shard by symbol: one feed thread passes ticks to strategy threads through lock-free single-producer
+single-consumer queues, each thread pinned to its own core, one risk check per account
+shared by all of them, with atomic position updates or a single risk thread. The boxes already talk through
+plain structs and interfaces (`OrderGateway`), so the threading changes how they're connected, not the boxes themselves.
+
+**What would you build next?**
+Cancel/replace and limit-order strategies (passive fills, queue position), a fill model with a volume cap and market impact,
+retransmission or snapshot recovery for the feed, longer history to settle the TWAP vs VWAP question, and
+kernel-bypass networking for the latency.
+
+## Weak spots they may probe (own them)
+
+- 1-minute bars with a synthetic spread, not real quotes: costs are about *schedule* timing, not market impact.
+- Each order fills in full at the touch, with no queue position or impact.
+- 6–7 days of one symbol: no statistically meaningful comparison between the algos.
+- Latency measured in a WSL2 VM over loopback: the split between code and kernel is real, the absolute numbers aren't.
+
+## Numbers to remember
+
+| | |
+|---|---|
+| data | RELIANCE, 2,625 1-minute bars, 7 days |
+| orders | 858 child orders, all filled, 0 rejects |
+| tick-to-trade p50 | 190 ns in-process · 45 µs over UDP+TCP |
+| strategy / risk p50 | 40 ns / 30 ns (clock read ≈ 30 ns) |
+| TCP send p50 | ~27 µs |
+| `-O0` vs `-O2` | 540 ns vs 190 ns tick-to-trade |
+| A/B with 5% loss each | ~3 of 2,625 lost (one line: ~140) |
+| late fills at 10k ticks/s | 25–45% |
+| cost vs VWAP | TWAP −3.3 bps · VWAP −2.9 bps (6 days, not significant) |
+| tracking gap | TWAP 5.0 pp · VWAP 6.8 pp |
