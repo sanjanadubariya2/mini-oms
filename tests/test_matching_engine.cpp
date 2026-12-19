@@ -430,7 +430,7 @@ void test_pipeline_with_partial_fills_completes_the_schedule() {
     ScheduleStrategy st(Side::Buy, build_schedule(2'000, 9 * 3600 + 15 * 60, 60, std::vector<Qty>(10, 1)),
                         9 * 3600 + 25 * 60, 300);
     RiskLimits limits;
-    limits.max_position = 2'000;
+    limits.max_long_qty = limits.max_short_qty = 2'000;
     Pipeline p(st, limits, std::make_unique<BookGateway>(e));
     for (SeqNum i = 1; i <= 1'200; ++i) {  // one tick per second, 09:15 to 09:35
         p.on_tick(tick(i, 9 * 3600 + 15 * 60 + static_cast<std::int64_t>(i), 100'000 - 5, 100'000 + 5, 0));

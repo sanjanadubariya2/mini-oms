@@ -55,7 +55,7 @@ void test_pipeline_records_every_stage() {
     ScheduleStrategy st(Side::Buy, build_schedule(600, 9 * 3600 + 30 * 60, 600, std::vector<Qty>(6, 1)),
                         10 * 3600 + 30 * 60, 1'000);
     RiskLimits limits;
-    limits.max_position = 600;
+    limits.max_long_qty = limits.max_short_qty = 600;
 
     LatencyRecorder rec;
     Pipeline p(st, limits);

@@ -16,10 +16,32 @@ Pipeline::Pipeline(Strategy& strategy, RiskLimits limits)
 Pipeline::Pipeline(Strategy& strategy, RiskLimits limits, std::unique_ptr<OrderGateway> gateway)
     : strategy_(strategy),
       gateway_(gateway ? std::move(gateway) : throw std::invalid_argument("pipeline needs a gateway")),
-      risk_(limits),
+      own_risk_(std::make_unique<RiskEngine>(limits)),
+      risk_(own_risk_.get()),
       execution_(oms_, *gateway_) {
     reports_.reserve(64);
     seen_epoch_ = gateway_->link().epoch;
+}
+
+Pipeline::Pipeline(Strategy& strategy, RiskEngine& shared_risk, std::unique_ptr<OrderGateway> gateway)
+    : strategy_(strategy),
+      gateway_(gateway ? std::move(gateway) : throw std::invalid_argument("pipeline needs a gateway")),
+      risk_(&shared_risk),
+      execution_(oms_, *gateway_) {
+    reports_.reserve(64);
+    seen_epoch_ = gateway_->link().epoch;
+}
+
+RiskResult Pipeline::set_parent(Side side, Qty qty) {
+    RiskResult why = RiskResult::Pass;
+    const ParentId id = risk_->register_parent(side, qty, feed_.state().ts_ns, &why);
+    parent_ = id != 0 ? id : kInvalidParent;
+    return why;
+}
+
+void Pipeline::sync_risk(OrderId id) {
+    if (id == 0 || id > reservations_.size()) return;
+    if (const Order* o = oms_.find(id)) risk_->sync(reservations_[static_cast<std::size_t>(id - 1)], *o);
 }
 
 const char* to_string(LinkPhase p) {
@@ -43,6 +65,10 @@ ReplayResult Pipeline::restore(const std::string& path, OrderJournal* journal) {
     set_journal(journal);
     recovery_.restored_orders = r.new_orders;
     sent_ns_.assign(oms_.order_count(), 0);  // keeps sent_ns_[id - 1] aligned with new ids
+    // Risk takes the rebuilt orders as they are: their fills count toward the position, and every
+    // order still live keeps its reservation until the exchange says otherwise.
+    reservations_.clear();
+    for (OrderId id = 1; id <= oms_.order_count(); ++id) reservations_.push_back(risk_->adopt(*oms_.find(id), parent_, 0));
     if (oms_.open_orders() > 0) {
         // We were down for an unknown time: whatever was live may have filled or been cancelled.
         enter_outage();
@@ -59,6 +85,8 @@ void Pipeline::reserve(std::size_t max_orders) {
     // Reserved and pre-faulted (prefault.h), so the first write to each page does not happen
     // on the hot path.
     prefault(sent_ns_, max_orders);
+    prefault(reservations_, max_orders);
+    if (own_risk_) own_risk_->reserve(max_orders);
     prefault(reports_, 1'024);  // reports picked up in one go; more than this only grows the buffer once
 }
 
@@ -92,15 +120,22 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
     }
     if (!intent) return;
     ++intents_;
-    if (phase_ != LinkPhase::Live) return;  // nothing new while live orders may be uncertain
+    if (phase_ != LinkPhase::Live) {  // nothing new while live orders may be uncertain
+        ++held_intents_;
+        return;
+    }
 
-    const bool was_killed = risk_.killed();
-    const bool pass = risk_.check(*intent, m, pos) == RiskResult::Pass;
+    // Check and reserve in one call: the reservation exists before the order is sent.
+    const bool was_killed = risk_->killed();
+    const RiskDecision d = risk_->check_and_reserve(*intent, parent_, m, feed_.data_stale(), m.ts_ns);
+    const bool pass = d.result == RiskResult::Pass;
+    if (!pass) ++risk_refusals_;
     const std::int64_t checked = now();
     if (lat) lat->record(Stage::Risk, checked - decided);
 
     if (pass) {
         execution_.send(*intent, m.ts_ns);
+        reservations_.push_back(d.id);  // indexed by order id, like sent_ns_
         const std::int64_t sent = now();
         sent_ns_.push_back(checked);  // indexed by order id; round trip starts when the order goes to Execution
         if (lat) {
@@ -109,7 +144,7 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
         }
         deliver_reports();
     }
-    if (!was_killed && risk_.killed()) kill_ts_ = m.ts_ns;
+    if (!was_killed && risk_->killed()) kill_ts_ = m.ts_ns;
 }
 
 std::size_t Pipeline::settle(int timeout_ms) {
@@ -147,6 +182,7 @@ void Pipeline::deliver_reports() {
     for (const ExecReport& r : reports_) {
         if (journal_) journal_->report(r);  // write-ahead: journalled before it changes the OMS
         oms_.on_exec_report(r);
+        sync_risk(r.order_id);  // risk follows the OMS: duplicates and anomalies change nothing
     }
     check_connection();  // reports read before a disconnect are applied first
 }
@@ -154,6 +190,7 @@ void Pipeline::deliver_reports() {
 void Pipeline::enter_outage() {
     if (journal_) journal_->uncertain();
     oms_.mark_all_uncertain();  // they may have filled, or not: we can no longer hear about it
+    for (const OrderId id : oms_.uncertain_ids()) sync_risk(id);  // reservations kept at the worst case
     if (phase_ == LinkPhase::Live) {
         ++recovery_.outages;
         outage_start_ns_ = mono_ns();
@@ -226,8 +263,17 @@ bool Pipeline::replace(OrderId id, Qty new_qty, Price new_px) {
     const Order* o = oms_.find(id);
     if (phase_ != LinkPhase::Live || o == nullptr || !o->is_open()) return false;
     const MarketState& m = feed_.state();
-    if (risk_.check_replace(*o, new_qty, new_px, m, oms_.view(m.last)) != RiskResult::Pass) return false;
-    if (!oms_.request_replace(id, new_qty, new_px)) return false;
+    const ReservationId rid = id <= reservations_.size() ? reservations_[static_cast<std::size_t>(id - 1)] : 0;
+    // Checks the new terms and reserves max(old, new) in one call.
+    if (risk_->check_and_reserve_replace(rid, *o, new_qty, new_px, m, feed_.data_stale(), m.ts_ns) !=
+        RiskResult::Pass) {
+        return false;
+    }
+    if (!oms_.request_replace(id, new_qty, new_px)) {
+        sync_risk(id);  // the OMS refused: back to what it holds
+        return false;
+    }
+    sync_risk(id);
     if (journal_) journal_->replace(id, new_qty, new_px);
     gateway_->replace_order(id, new_qty, new_px);
     deliver_reports();

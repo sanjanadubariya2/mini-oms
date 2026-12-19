@@ -2,6 +2,7 @@
 
 #include "time_util.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -16,7 +17,9 @@ RiskLimits algo_limits(const AlgoConfig& c) {
     RiskLimits l;
     l.max_order_qty = c.max_child;
     l.max_order_notional = 50'00'000 * kPaisePerRupee;  // Rs 50 lakh per child
-    l.max_position = c.qty;                             // never more than the parent order
+    l.max_long_qty = c.qty;                             // never more than the parent order
+    l.max_short_qty = c.qty;
+    l.max_parent_qty = std::max<Qty>(c.qty, l.max_parent_qty);
     l.max_loss = 10'00'000 * kPaisePerRupee;            // Rs 10 lakh: an execution algo shouldn't
                                                         // stop just because the market moved
     return l;
@@ -114,10 +117,12 @@ void AlgoSession::start_day() {
             run.strategy = std::make_unique<ScheduleStrategy>(
                 config_.side, build_schedule(config_.qty, config_.start_sec, config_.slice_sec, weights),
                 config_.end_sec, config_.max_child);
-            run.pipeline = make_gateway_
-                               ? std::make_unique<Pipeline>(*run.strategy, algo_limits(config_), make_gateway_())
-                               : std::make_unique<Pipeline>(*run.strategy, algo_limits(config_));
+            RiskLimits limits = algo_limits(config_);
+            if (adjust_limits_) adjust_limits_(limits);
+            run.pipeline = make_gateway_ ? std::make_unique<Pipeline>(*run.strategy, limits, make_gateway_())
+                                         : std::make_unique<Pipeline>(*run.strategy, limits);
             run.pipeline->reserve(kReserveOrders);
+            run.pipeline->set_parent(config_.side, config_.qty);  // the day's parent order: children never exceed it
             run.pipeline->set_latency_recorder(latency_);
             run.pipeline->set_market_stale(market_stale_);
             if (on_pipeline_) on_pipeline_(*run.pipeline, date_, runs_.size());  // runs_ is filled in algo order
@@ -151,6 +156,12 @@ void AlgoSession::end_day() {
             links_.reconciliations += rs.reconciliations;
             links_.status_requests += rs.status_requests;
             if (run.pipeline->phase() == LinkPhase::Failed) ++links_.failed;
+            if (!risk_log_.empty()) {  // off the hot path: the day is over
+                const RiskDecisionLog& log = run.pipeline->risk().log();
+                const std::string label = std::to_string(date_) + "_" + algo_slug(algos_[i]);
+                if (!log.write_csv(risk_log_, label, true)) risk_log_failed_ = true;
+                risk_log_rows_ += log.size();
+            }
         }
 
         if (!bench.has_data) {
@@ -166,7 +177,8 @@ void AlgoSession::end_day() {
             r.orders = st.orders;
             r.vs_vwap_bps = cost_bps(config_.side, r.avg_px, bench.vwap);
             r.vs_arrival_bps = cost_bps(config_.side, r.avg_px, bench.arrival_mid);
-            r.risk_rejects = p.intents() - p.risk().count(RiskResult::Pass);
+            r.risk_rejects = p.risk_refusals();
+            r.held_intents = p.held_intents();
             r.anomalies = st.anomalies;
             r.late_fills = p.oms().late_fill_orders();
             r.cancels = st.cancels;
@@ -220,10 +232,15 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
                     static_cast<unsigned long long>(r.orders), format_price(r.avg_px).c_str(),
                     format_price(r.bench.vwap).c_str(), format_price(r.bench.arrival_mid).c_str(), r.vs_vwap_bps,
                     r.vs_arrival_bps);
-        if (r.risk_rejects > 0 || r.anomalies > 0 || r.unsettled > 0) {
-            std::printf("%-10s  ^ %llu risk rejects, %llu OMS anomalies, %llu orders unanswered at day end\n", "",
+        if (r.risk_rejects > 0 || r.anomalies > 0 || r.unsettled > 0 || r.held_intents > 0) {
+            std::printf("%-10s  ^ %llu risk rejects, %llu OMS anomalies, %llu orders unanswered at day end", "",
                         static_cast<unsigned long long>(r.risk_rejects), static_cast<unsigned long long>(r.anomalies),
                         static_cast<unsigned long long>(r.unsettled));
+            if (r.held_intents > 0) {
+                std::printf(", %llu intents held while the order link was down",
+                            static_cast<unsigned long long>(r.held_intents));
+            }
+            std::printf("\n");
         }
         sum_vwap += r.vs_vwap_bps;
         sum_arrival += r.vs_arrival_bps;

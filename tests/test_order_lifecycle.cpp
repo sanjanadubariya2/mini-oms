@@ -528,13 +528,13 @@ void test_pipeline_cancel_replace_and_risk() {
     MatchingEngine e(no_depth());
     OneLimit s(limit(Side::Buy, 100, 990));
     RiskLimits lim;
-    lim.max_position = 150;
+    lim.max_long_qty = lim.max_short_qty = 150;
     Pipeline p(s, lim, std::make_unique<BookGateway>(e));
     p.on_tick(tick(1, 995, 1'005));
     CHECK(p.oms().find(1) && p.oms().find(1)->status == OrderStatus::Working);
 
     CHECK(!p.replace(1, 200, 990));  // +100 would make the worst case 200 > 150
-    CHECK(p.risk().count(RiskResult::PositionLimit) == 1 && p.oms().find(1)->qty == 100);
+    CHECK(p.risk().count(RiskResult::LongLimit) == 1 && p.oms().find(1)->qty == 100);
     CHECK(p.replace(1, 150, 995));   // exactly at the limit
     CHECK(p.oms().find(1)->qty == 150 && p.oms().find(1)->limit_px == 995);
     CHECK(p.cancel(1) && p.oms().find(1)->status == OrderStatus::Cancelled);

@@ -58,7 +58,7 @@ void test_steady_state_allocates_nothing() {
     ScheduleStrategy st(Side::Buy, build_schedule(50'000, 9 * 3600 + 15 * 60, 60, std::vector<Qty>(105, 1)),
                         11 * 3600, 10);
     RiskLimits limits;
-    limits.max_position = 50'000;
+    limits.max_long_qty = limits.max_short_qty = 50'000;
 
     LatencyRecorder rec;
     Pipeline p(st, limits);
@@ -97,7 +97,7 @@ void test_book_steady_state_allocates_nothing() {
     };
     ScheduleStrategy s1 = schedule(), s2 = schedule();
     RiskLimits limits;
-    limits.max_position = 50'000;
+    limits.max_long_qty = limits.max_short_qty = 50'000;
     Pipeline p1(s1, limits, std::make_unique<BookGateway>(engine));
     Pipeline p2(s2, limits, std::make_unique<BookGateway>(engine));
     p1.reserve(8'192);

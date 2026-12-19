@@ -1,0 +1,5 @@
+6.18.33.2-microsoft-standard-WSL2
+4
+ 11:35:18 up 1 day, 15:04,  2 users,  load average: 24.64, 18.25, 16.17
+Discharging
+g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0

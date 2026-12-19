@@ -163,7 +163,7 @@ void check_pipeline_over_tcp_matches_in_process(FillModel model) {
     }
     const auto schedule = build_schedule(1'200, 9 * 3600 + 30 * 60, 600, std::vector<Qty>(6, 1));
     RiskLimits limits;
-    limits.max_position = 1'200;
+    limits.max_long_qty = limits.max_short_qty = 1'200;
     BookConfig book;
     book.depth_min_qty = 40;  // thin enough that 200-share children sweep levels
 

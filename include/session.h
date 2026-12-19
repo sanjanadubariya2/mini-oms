@@ -49,6 +49,7 @@ struct DayResult {
     double            vs_vwap_bps    = 0;
     double            vs_arrival_bps = 0;
     std::uint64_t     risk_rejects = 0;
+    std::uint64_t     held_intents = 0;  // not sent: the order link was down or reconciling
     std::uint64_t     anomalies    = 0;
     std::uint64_t     late_fills   = 0;  // orders filled on a later tick than decided (network latency)
     std::uint64_t     unsettled    = 0;  // orders still open at the end of the day
@@ -78,6 +79,12 @@ public:
     // Every pipeline created from now on times its stages into `recorder`.
     void set_latency_recorder(LatencyRecorder* recorder) { latency_ = recorder; }
     void set_pipeline_hook(PipelineHook hook) { on_pipeline_ = std::move(hook); }
+    // Phase 4. Adjusts the risk limits of every pipeline created from now on (after algo_limits()).
+    void set_limits_hook(std::function<void(RiskLimits&)> hook) { adjust_limits_ = std::move(hook); }
+    // Appends every pipeline's risk decision log to `path` (CSV) at the end of its day. Empty = off.
+    void set_risk_log(std::string path) { risk_log_ = std::move(path); }
+    std::uint64_t risk_log_rows() const { return risk_log_rows_; }
+    bool risk_log_failed() const { return risk_log_failed_; }
     // The market-data feed is (not) trustworthy right now: applies to every pipeline, current
     // and future, until changed.
     void set_market_stale(bool stale);
@@ -112,6 +119,10 @@ private:
     GatewayFactory                      make_gateway_;
     LatencyRecorder*                    latency_ = nullptr;
     PipelineHook                        on_pipeline_;
+    std::function<void(RiskLimits&)>    adjust_limits_;
+    std::string                         risk_log_;
+    std::uint64_t                       risk_log_rows_ = 0;
+    bool                                risk_log_failed_ = false;
     bool                                market_stale_ = false;
     LinkSummary                         links_;
     std::vector<std::vector<Tick>>      history_;  // completed days

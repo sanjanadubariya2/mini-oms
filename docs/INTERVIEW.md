@@ -439,3 +439,90 @@ connection is only guaranteed if *you* keep one output queue.
 **Weak spots to own.** Exchange session state is in memory (an exchange restart → client halts, no failover). The
 journal doesn't store risk state (kill switch). Snapshot is top of book only. `mini_oms --journal` writes the
 journal; the restore path is exercised in tests (`test_journal`), not from the command line.
+
+## Upgrade Phase 4: pre-trade risk (concepts to explain)
+
+**What changed, in one breath.** Risk went from "check this order" to "keep one account's books". Every limit and
+the reservation happen in one call, before the order is sent; the reservation follows the order through its
+whole life; every decision is logged with a reason code; the kill switch survives restarts and needs a human,
+with a reason, to reset it. Simulated controls, modelled on what brokers do; not SEBI's or an exchange's rules.
+
+**How the design prevents over-execution (the key answer).** Several layers, each catching what the one before
+misses:
+1. *Reserve before send.* `check_and_reserve` approves and reserves in the same call, and the order goes out only
+   after that. The next decision already sees it.
+2. *Count working orders as if they will fill.* The worst-case long is position + every working buy + this order.
+   An order you sent is exposure until the exchange says otherwise.
+3. *Release only on confirmation.* A cancel *request* releases nothing; the order can still fill while the cancel
+   is in flight (the "fill racing a cancel" case from Phase 2). The reservation goes only on CANCELLED, REJECTED or
+   FILLED. A replace holds max(old, new) until it is confirmed or refused.
+4. *Uncertain means worst case.* If the link drops, an order's fate is unknown, so its reservation stays. It goes
+   only when reconciliation answers (e.g. NOT_RECEIVED → REJECTED).
+5. *Cap the parent.* Even if the strategy has a bug and forgets its working orders, risk refuses any child that
+   would take filled + working past the parent order. `test_risk` shows it: a strategy that forgets its working
+   orders on a delayed link buys more than its 1,000-share parent without the check and exactly 1,000 with it.
+6. *Idempotent updates.* Risk does not count reports itself. After the OMS applies a report, risk reads the OMS's
+   cumulative view of the order and applies only the difference. A duplicate fill report changes the OMS by
+   nothing (ExecID dedup), so it changes risk by nothing.
+7. *Below risk:* nothing is resent after a reconnect, and the exchange refuses a repeated ClOrdID (Phase 3).
+
+**Why atomic variables alone are not enough.** An atomic makes *one* read-modify-write on *one* variable
+indivisible. A risk decision is a *compound* operation: read position, working buys, working sells, their
+notional, the parent's filled and working totals, the live-order count and the rate window; decide; then write
+about six of them. Three ways atomics fail:
+- *Check-then-act (TOCTOU).* `if (reserved.load() + q <= limit) reserved += q;` Two threads both load 700, both see
+  700 + 300 ≤ 1,000, both add: 1,300. Each operation was atomic; the decision was not. `bench_risk` measured it:
+  9,967 of 785,284 approvals took the total over the limit in one run.
+- *CAS fixes one variable, not two.* A compare-exchange loop can make "add if under limit" safe for one counter.
+  But this order must fit the long limit *and* the gross limit *and* the parent. Two CASes in a row are not one
+  transaction: if the second fails you must undo the first, and someone may already have been refused because of it.
+- *Torn snapshots.* Reading eight atomics one by one gives eight values from eight different moments. No single
+  state of the account ever had those values together.
+
+So it needs mutual exclusion over the whole decision (`ConcurrentRiskEngine`: one mutex), or, the low-latency
+answer, a **single writer**: one thread owns the account and other threads send it requests through a queue. That
+is what the programs here already are: single-threaded, so one call is atomic by construction.
+
+**Two traps worth naming.**
+- *ThreadSanitizer finds data races, not race conditions.* The naive atomic version has no data race (every access
+  is atomic), so TSAN stays quiet while the logic is wrong. The TSAN build of `test_risk` is clean, which proves the
+  mutex version has no data races; the deterministic interleaving test is what proves the logic.
+- *A passing race test proves nothing.* The third `bench_risk` run had 0 over-limit approvals out of 1,000,000:
+  the threads simply did not overlap. That is why `test_atomics_alone_are_not_enough` replays the bad interleaving
+  step by step instead of hoping threads collide.
+
+**B3: valuation price.** The old check valued a sell limit at its limit. A sell limit at Rs 0.01 is marketable:
+it trades at the bid (~Rs 1,250), so its real value is 1,000 × 1,250, not 1,000 × 0.01. Now a sell limit is valued
+at max(limit, bid), and the price collar refuses a price 99.9% away from the last trade anyway. General rule:
+value an order at the worst price it can actually trade at.
+
+**C++ points.**
+- *Checked arithmetic.* Signed overflow is undefined behaviour in C++: the compiler may assume it never happens
+  and delete your check. `__builtin_mul_overflow` / `__builtin_add_overflow` (GCC/Clang) report it instead; an
+  overflow refuses the order (`Overflow`) and never wraps.
+- *Fail closed.* An unreadable kill-switch file counts as tripped. A risk system that fails open turns a corrupt
+  file into "no limits".
+- *Atomic file replace.* Write a temp file, `fsync` it, `rename` over the old one, `fsync` the directory. After a
+  crash you have the old file or the new one, never half of one. The directory fsync makes the rename durable.
+- *Hot-path discipline.* The decision log is 64-byte POD records in a ring allocated up front: no `std::string`,
+  no formatting, no I/O per decision; the CSV is written at day end. Reservations live in a vector indexed by
+  order id, pre-faulted.
+- *Determinism.* The rate limit uses the market clock (tick timestamps), not the wall clock, so replaying the same
+  data gives the same decisions on any machine.
+- *Linear P&L.* Loss = sells − buys + position × mark. It is linear in the fills, so it doesn't depend on FIFO vs
+  average cost and adds up across strategies sharing an account.
+
+**Measuring the cost honestly.** The risk stage went from 40 to ~111 ns p50 (paired, same session), about +75 ns
+tick-to-trade. Variant builds attributed it: the log write ~15 ns, peak tracking ~10–30 ns, the rest spread over
+the extra checks. Prefetching saved 9 ns, within the noise, so it was not kept. Say "paired" and "on a loaded
+laptop": the absolute numbers are not production numbers.
+
+**A bug the new code found in old code (B13).** In the fault-injection runs, each day showed ~26 "risk rejects",
+but the new decision log showed only passes. The old counter was `intents − passes`, so it counted intents held
+back while the order link was down. Now they are counted separately. Moral: a structured log with reason codes
+turns "the number looks odd" into a finding.
+
+**Weak spots to own.** One account per algo by default (a shared account is tested, not wired into `mini_oms`).
+The kill switch blocks new orders but does not cancel working ones. Gross exposure and drawdown are only evaluated
+when an order is decided. Market orders are reserved at the touch, and a book sweep can fill worse. Journal restore
+adopts orders without re-checking limits.

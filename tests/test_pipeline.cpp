@@ -30,7 +30,7 @@ RiskLimits loose_limits(Qty parent) {
     RiskLimits l;
     l.max_order_qty = 1'000;
     l.max_order_notional = 1'000'000'000;
-    l.max_position = parent;
+    l.max_long_qty = l.max_short_qty = parent;
     l.max_loss = 1'000'000'000;
     return l;
 }
@@ -65,7 +65,7 @@ void test_risk_limit_caps_the_algo() {
     Pipeline p(st, loose_limits(500));  // position limit below the parent size
     p.run(synthetic_day());
     CHECK(p.oms().stats().bought_qty <= 500);
-    CHECK(p.risk().count(RiskResult::PositionLimit) > 0);
+    CHECK(p.risk().count(RiskResult::LongLimit) > 0);
     CHECK(p.oms().stats().anomalies == 0);
 }
 

@@ -54,6 +54,15 @@ struct Options {
     std::uint16_t recovery_port = 0;        // 0 = no market-data recovery (holes are skipped)
     std::string   journal_dir;              // empty = no journal
     std::string   replay_journal;           // print the OMS rebuilt from this journal and exit
+    // Phase 4: risk
+    std::string   risk_log;                 // CSV of every risk decision; empty = none
+    std::string   risk_state;               // kill-switch state file; empty = in memory only
+    std::string   reset_kill;               // with risk_state: reset the kill switch with this reason, exit
+    std::string   trip_kill;                // with risk_state: trip the kill switch (manual), exit
+    std::int64_t  max_open_orders = -1;     // -1 = keep the default
+    std::int64_t  max_orders_per_sec = -1;
+    std::int64_t  collar_bps = -1;
+    std::int64_t  max_loss_rupees = -1;
     std::string   algo     = "both";
     AlgoConfig    algo_cfg;
     bool          latency  = false;
@@ -93,6 +102,15 @@ strategy:
   --slice-min N      bucket length in minutes (default 5)
   --max-child N      largest child order in shares (default 500)
   --lookback N       days of history for the VWAP volume profile (default 5)
+risk (each pipeline is one account; limits per pipeline):
+  --max-open-orders N     live orders at once (default 64)
+  --max-orders-per-sec N  new orders + replaces per second of market time (default 100)
+  --collar-bps N          order price within N bps of the last trade (default 500)
+  --max-loss RUPEES       kill switch when P&L <= -RUPEES (default 10 lakh; periodic 10,000)
+  --risk-log FILE         append every risk decision (pass and refusal) to FILE (CSV)
+  --risk-state FILE       keep the kill switch in FILE: a trip survives restarts
+  --trip-kill-switch WHY  with --risk-state: trip it by hand and exit
+  --reset-kill-switch WHY with --risk-state: reset it (needs a reason) and exit
 measurement:
   --latency          time every stage of the hot path; prints p50/p99/max and
                      writes results/latency.csv (off by default: no clock reads)
@@ -151,6 +169,22 @@ std::optional<Options> parse_args(int argc, char** argv) {
             o.journal_dir = val;
         } else if (key == "--replay-journal") {
             o.replay_journal = val;
+        } else if (key == "--risk-log") {
+            o.risk_log = val;
+        } else if (key == "--risk-state") {
+            o.risk_state = val;
+        } else if (key == "--reset-kill-switch" || key == "--trip-kill-switch") {
+            // An operator action is recorded with its reason: an empty one is refused, never ignored.
+            if (val.find_first_not_of(" \t") == std::string::npos) throw std::invalid_argument(key + " needs a reason");
+            (key == "--reset-kill-switch" ? o.reset_kill : o.trip_kill) = val;
+        } else if (key == "--max-open-orders") {
+            o.max_open_orders = cli::integer(val, key, 0, 1'000'000);
+        } else if (key == "--max-orders-per-sec") {
+            o.max_orders_per_sec = cli::integer(val, key, 0, 1'000'000);
+        } else if (key == "--collar-bps") {
+            o.collar_bps = cli::integer(val, key, 0, 1'000'000);
+        } else if (key == "--max-loss") {
+            o.max_loss_rupees = cli::integer(val, key, 0, 1'000'000'000'000LL);
         } else if (key == "--algo") {
             if (val != "both" && val != "twap" && val != "vwap" && val != "periodic") {
                 throw std::invalid_argument("--algo must be both, twap, vwap or periodic");
@@ -177,6 +211,9 @@ std::optional<Options> parse_args(int argc, char** argv) {
     }
     if (a.end_sec <= a.start_sec) throw std::invalid_argument("--end must be after --start");
     if (o.port_b != 0 && o.port_b == o.port_a) throw std::invalid_argument("--port-b must differ from --port-a");
+    if ((!o.reset_kill.empty() || !o.trip_kill.empty()) && o.risk_state.empty()) {
+        throw std::invalid_argument("--reset-kill-switch / --trip-kill-switch need --risk-state FILE");
+    }
     if (o.orders == "auto") o.orders = o.feed == "udp" ? "tcp" : "sim";
     if (o.orders == "tcp" && o.feed != "udp") {
         throw std::invalid_argument("--orders tcp needs --feed udp: the exchange's market must be the one you trade on");
@@ -306,14 +343,63 @@ void report_latency(const LatencyRecorder& latency) {
     std::printf("written: results/latency.csv\n");
 }
 
+// ---- risk options (Phase 4) ---------------------------------------------------
+
+void apply_risk_options(const Options& o, RiskLimits& l) {
+    if (o.max_open_orders >= 0) l.max_open_orders = o.max_open_orders;
+    if (o.max_orders_per_sec >= 0) {
+        l.max_orders_per_window = o.max_orders_per_sec;
+        l.rate_window_ns = 1'000'000'000;
+    }
+    if (o.collar_bps >= 0) l.collar_bps = o.collar_bps;
+    if (o.max_loss_rupees >= 0) l.max_loss = o.max_loss_rupees * kPaisePerRupee;
+}
+
+// Opens the account's state file; a tripped or unreadable state is reported, not fatal: the
+// engine then refuses every order, which is the point.
+void attach_risk_state(const Options& o, RiskEngine& risk) {
+    if (o.risk_state.empty()) return;
+    std::string err;
+    if (!risk.attach_state_file(o.risk_state, &err)) std::fprintf(stderr, "risk state: %s\n", err.c_str());
+}
+
+// --trip-kill-switch / --reset-kill-switch: an operator action on the state file, then exit.
+int kill_switch_command(const Options& o) {
+    RiskEngine risk{RiskLimits{}};
+    attach_risk_state(o, risk);
+    const bool was = risk.killed();
+    bool ok = true;
+    if (!o.trip_kill.empty()) {
+        risk.trip_kill_switch(KillReason::Manual, 0);
+        ok = risk.state_write_errors() == 0;
+    } else {
+        ok = risk.reset_kill_switch(o.reset_kill, 0);
+    }
+    std::printf("kill switch  %s: was %s, now %s%s\n", o.risk_state.c_str(), was ? "TRIPPED" : "clear",
+                risk.killed() ? "TRIPPED" : "clear", ok ? "" : " (state file NOT written)");
+    return ok ? 0 : 1;
+}
+
+void print_risk_files(const Options& o, std::uint64_t rows, bool failed, bool killed) {
+    if (!o.risk_log.empty()) {
+        std::printf("risk log     %llu decision(s) appended to %s%s\n", static_cast<unsigned long long>(rows),
+                    o.risk_log.c_str(), failed ? " (WRITE FAILED)" : "");
+    }
+    if (!o.risk_state.empty()) {
+        std::printf("risk state   %s: kill switch %s\n", o.risk_state.c_str(), killed ? "TRIPPED" : "clear");
+    }
+}
+
 // ---- periodic: the Phase 2 placeholder, kept as a regression check ---------
 
 void run_periodic(const Options& o) {
     RiskLimits l;
     l.max_order_qty = 100;
     l.max_order_notional = 2'00'000 * kPaisePerRupee;  // Rs 2 lakh
-    l.max_position = 400;
+    l.max_long_qty = 400;
+    l.max_short_qty = 400;
     l.max_loss = 10'000 * kPaisePerRupee;              // Rs 10,000
+    apply_risk_options(o, l);
 
     PeriodicStrategy strategy(Side::Buy, 50, 10);  // 10 shares every 50 ticks
     const std::unique_ptr<MatchingEngine> engine = make_engine(o);
@@ -336,6 +422,7 @@ void run_periodic(const Options& o) {
                                         : std::make_unique<Pipeline>(strategy, l);
                 pipeline->reserve(4'096);
                 pipeline->set_latency_recorder(latency.get());
+                attach_risk_state(o, pipeline->risk());
             }
             pipeline->on_tick(t, rx_ns);
         },
@@ -364,8 +451,13 @@ void run_periodic(const Options& o) {
         const auto r = static_cast<RiskResult>(i);
         if (p.risk().count(r) > 0) std::printf("  %-20s %llu\n", to_string(r), u(p.risk().count(r)));
     }
-    std::printf("kill switch  %s\n",
-                p.risk().killed() ? ("TRIPPED at " + format_ist(p.kill_ts())).c_str() : "not tripped");
+    const std::string kill = !p.risk().killed() ? "not tripped"
+                             : p.kill_ts() > 0  ? "TRIPPED at " + format_ist(p.kill_ts())
+                                                : std::string("TRIPPED before the first order (") + to_string(p.risk().kill_reason()) + ")";
+    std::printf("kill switch  %s\n", kill.c_str());
+    bool log_failed = false;
+    if (!o.risk_log.empty()) log_failed = !p.risk().log().write_csv(o.risk_log, "periodic", false);
+    print_risk_files(o, p.risk().log().size(), log_failed, p.risk().killed());
 
     std::printf("\n== execution -> exchange -> OMS\n");
     std::printf("orders %llu  acks %llu  fills %llu  rejects %llu  anomalies %llu  still open %zu\n", u(st.orders),
@@ -408,10 +500,19 @@ void run_algos(const Options& o) {
         session.set_latency_recorder(latency.get());
     }
 
+    session.set_limits_hook([&o](RiskLimits& l) { apply_risk_options(o, l); });
+    if (!o.risk_log.empty()) {
+        std::filesystem::remove(o.risk_log);  // each run logs afresh
+        session.set_risk_log(o.risk_log);
+    }
+    bool killed_at_end = false;
+
     std::vector<std::unique_ptr<OrderJournal>> journals;  // outlive their pipelines
-    if (!o.journal_dir.empty()) {
-        std::filesystem::create_directories(o.journal_dir);
+    if (!o.journal_dir.empty()) std::filesystem::create_directories(o.journal_dir);
+    if (!o.journal_dir.empty() || !o.risk_state.empty()) {
         session.set_pipeline_hook([&](Pipeline& p, std::int32_t date, std::size_t algo) {
+            attach_risk_state(o, p.risk());
+            if (o.journal_dir.empty()) return;
             const std::string path = o.journal_dir + "/" + std::to_string(date) + "_" +
                                      algo_slug(session.algos()[algo]) + ".journal";
             std::filesystem::remove(path);  // each run journals afresh
@@ -453,6 +554,12 @@ void run_algos(const Options& o) {
                     o.journal_dir.c_str(), static_cast<unsigned long long>(records), static_cast<unsigned long long>(bytes));
     }
 
+    if (!o.risk_state.empty()) {
+        RiskEngine probe{RiskLimits{}};  // what the file says now, after every pipeline ran
+        attach_risk_state(o, probe);
+        killed_at_end = probe.killed();
+    }
+    print_risk_files(o, session.risk_log_rows(), session.risk_log_failed(), killed_at_end);
     const std::vector<std::string> written = write_algo_results(session, "results");
     std::printf("\nwritten: ");
     for (std::size_t i = 0; i < written.size(); ++i) std::printf("%s%s", i ? ", " : "", written[i].c_str());
@@ -483,6 +590,7 @@ int main(int argc, char** argv) {
                         u(st.anomalies), oms.check_invariants() ? "hold" : "BROKEN");
             return r.ok ? 0 : 1;
         }
+        if (!opts->reset_kill.empty() || !opts->trip_kill.empty()) return kill_switch_command(*opts);
         std::filesystem::create_directories("results");
         if (opts->algo == "periodic") {
             run_periodic(*opts);

@@ -70,7 +70,7 @@ Phase 3 options (all off or backward compatible by default, except the order ses
 | [1] Feed handler | `feed_handler.h` | `feed_handler.cpp` | Seq gaps / stale, price sanity, maintains `MarketState` (incl. running VWAP) |
 | [2] Strategy | `strategy.h` | `strategy.cpp` | `Strategy` interface; `PeriodicStrategy` (Phase 2); `ScheduleStrategy` (TWAP/VWAP via cumulative schedule + catch-up) |
 | Analytics | `analytics.h` | `analytics.cpp` | Day split, bucket volumes for VWAP profile, window benchmarks, `cost_bps` |
-| [3] Risk | `risk.h` | `risk.cpp` | Order qty, notional, worst-case position (incl. open orders), latched kill switch on P&L |
+| [3] Risk | `risk.h` | `risk.cpp` | Phase 4 `RiskEngine` (one account): child / notional / parent / long / short / gross / open-order / rate limits, price collar, stale data, loss and drawdown kill switch (persistent, manual reset), atomic check-and-reserve, reservations synced from the OMS, decision log; `ConcurrentRiskEngine` for threads (§15) |
 | [4] Execution | `execution.h` | `execution.cpp` | Registers the order in the OMS, then `gateway.send_order` |
 | Gateway interface | `gateway.h` | – | `OrderGateway`: `send_order`, `poll_reports`, `wait_for_reports`, `on_market_tick`, `fd` |
 | [5] OMS | `oms.h` | `oms.cpp` | Order state machine, position, exact cost basis, realized/unrealized P&L, fill log |
@@ -152,7 +152,8 @@ sequence number: exec ids already order a session's reports, so no second number
 2. `deliver_reports()`: reports so far → `OMS::on_exec_report`.
 3. **[1]** `FeedHandler::on_tick`: seq check (stale → drop, gap → count), price check (`bid <= 0 || ask < bid || last <= 0` → drop), update `MarketState`.
 4. **[5]→[2]** `OMS::view(last)` builds a `PositionView`; `Strategy::on_market(m, pos)` returns an optional `OrderIntent`.
-5. **[3]** `RiskGate::check(intent, m, pos)`.
+5. **[3]** `RiskEngine::check_and_reserve(intent, parent, m, feed stale, ts)`: every limit, then the reservation (§15).
+   After each report in steps 2 and 7, `RiskEngine::sync` brings the reservation and position up to the OMS's view.
 6. **[4]** `Execution::send`: `OMS::on_new_order` (NEW, id = n+1) then `gateway.send_order(order)`.
    Touch: `ExchangeSim` immediately queues ACK + FILL (market orders fill in full at the touch).
    Book: `MatchingEngine::add_order` queues ACK, one FILL per maker order hit (possibly at several prices), and
@@ -236,8 +237,9 @@ reservation. Terminal states reserve nothing.
 **Requests.** One outstanding request per order: `request_cancel` / `request_replace` refuse anything that is not
 WORKING or PARTIALLY_FILLED (and replace only limits, only to a total above the filled quantity, only a real change).
 The request is identified by the order's own client id; FIX would give it a new ClOrdID (see INTERVIEW.md).
-`Pipeline::replace` first runs `RiskGate::check_replace`: new size and notional like a new order, and the position
-limit on the increase only.
+`Pipeline::replace` first runs `RiskGate::check_replace` (Phase 4: `RiskEngine::check_and_reserve_replace`, which
+holds max(old, new) quantity at max(old, new) price; see §15): new size and notional like a new order, and the
+position limit on the increase only.
 
 **Exchange side.** Book (`MatchingEngine`): cancel/replace work on resting orders; anything else gets CANCEL_REJECT
 with `UnknownOrder` (id never seen today) or `TooLateToCancel` (seen, not resting). A replace to the same price with a
@@ -272,7 +274,8 @@ main
          └─ unique_ptr<Pipeline>
               ├─ Strategy&                      (reference into Run)
               ├─ unique_ptr<OrderGateway>       (ExchangeSim | BookGateway{MatchingEngine&, SessionId} | TcpOrderGateway owning TcpSocket + StreamDecoder)
-              ├─ FeedHandler, RiskGate, OMS     (by value)
+              ├─ FeedHandler, OMS               (by value)
+              ├─ RiskEngine                     (unique_ptr, or a shared account: RiskEngine&, owner outlives the pipeline)
               └─ Execution { OMS&, OrderGateway& }   declared last: refers to members above
 exchange
  ├─ MdPublisher ── owns Line{UdpSocket}, mt19937_64
@@ -294,7 +297,8 @@ references into it. Nothing is shared between threads (§7).
 
 ## 7. Threading and I/O
 
-- **Both processes are single-threaded.** No locks, atomics or queues. Each process runs one event loop
+- **Both processes are single-threaded.** No locks, atomics or queues. (Phase 4 adds `ConcurrentRiskEngine`, one
+  mutex around a `RiskEngine`, for multi-threaded callers; only tests and `bench_risk` use threads.) Each process runs one event loop
   (`poll` in `mini_oms`, `ppoll` in `exchange`). Phase 3 adds sockets to those loops (recovery connection, order
   sessions, recovery server), not threads. Timers (heartbeats, reconnect backoff, recovery timeouts) are checked on
   every loop pass; the receiver wakes every 1 ms while recovery is busy. Only `test_md_recovery` and
@@ -334,6 +338,9 @@ which replaces global `operator new`. This is how:
   cancels, zero allocations after warm-up. Past `capacity` resting orders or an exhausted arena the engine still
   works but allocates.
 - Orders are stored in `std::vector<Order>` indexed by `id − 1`, with no node-based containers.
+- Phase 4 risk: reservations pre-faulted with the pipeline's `reserve()`; the decision-log ring and the rate ring
+  are allocated when the engine is built. A kill-switch trip writes and fsyncs the state file once (`--risk-state`
+  only): blocking I/O on the hot path, accepted because trading is stopping.
 - `std::optional<OrderIntent>` is returned by value, and no `std::string` is built per tick.
 
 Allocations that remain, all off the measured steady state:
@@ -358,9 +365,9 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs, 21 test executables, `bench_book` and `bench_recovery` link it. Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
-`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). There are no
-sanitizer, coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
+programs, 21 test executables, `bench_book`, `bench_recovery` and `bench_risk` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). `-DOMS_TSAN=ON` builds
+everything with ThreadSanitizer (Phase 4); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
 
 ## 12. Tests (ctest, no framework: `tests/check.h`)
@@ -369,7 +376,7 @@ sanitizer, coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (
 |---|---|
 | `csv_loader` | exact price parsing, malformed rows, monotonic timestamps, `bars_to_ticks` |
 | `feed_handler` | normalisation, gaps (incl. first tick mid-stream), stale/duplicate, bad prices |
-| `risk` | each limit, worst-case position with open orders, sell side, kill switch latch |
+| `risk` | Phase 4: every limit at its boundary (qty, notional, long, short, gross, open orders, rate window, collar), invalid orders, no / crossed / stale market data, B3 valuation, overflow refused, limits validated; parent limits and over-execution through a delayed gateway; reservations through partial fills, pending cancel racing a fill, fill before cancel completes, reject, UNCERTAIN and NOT_RECEIVED, duplicate reports, replace (worst case, reject, kill switch), restore (`adopt`); kill switch latch, reset reason, re-trip, manual, drawdown, persistence across restarts and a corrupt state file; decision log contents, ring overwrite, CSV; atomics counter-example; 4 threads on `ConcurrentRiskEngine` within limits; two pipelines sharing one account |
 | `oms` | lifecycle incl. partial fills, reject releases open qty, CANCELLED releases the remainder, bad cancels are anomalies, position and P&L |
 | `exchange_sim` | rejects (no market, bad order), market at touch, limit rests then fills, round trip through OMS |
 | `strategy` | schedule maths, catch-up, no overshoot, child cap, sell side, time helpers |
@@ -581,3 +588,128 @@ both ends use `BufferedConn`, never block, and drop a peer whose queue passes `m
 linger loop at the first moment with no session): it now waits for a 0.5 s quiet period with no order sessions and no
 recovery clients. B8 (arbiter): the gap wait is a hard bound per held tick, and implausible seqs are dropped. B7 (one
 RNG shared by both lines) is unchanged.
+
+## 15. Pre-trade risk (upgrade Phase 4)
+
+Broker-style pre-trade controls, simulated. They follow common practice but are not any exchange's, broker's or
+regulator's rule set, and nothing here is certified.
+
+```
+Strategy ──intent──> RiskEngine::check_and_reserve ──Pass + reservation id──> Execution ──> OMS (assigns the id) ──> gateway
+                         ^   every limit, then the reservation, in one call                       │
+                         └──────── sync(reservation, the OMS's order) after every applied report ─┘
+```
+
+One `RiskEngine` is one account. By default each pipeline owns one (limits per algo per day, as before Phase 4);
+`Pipeline(strategy, RiskEngine&, gateway)` lets several pipelines share one account.
+
+### Controls, in the order they are checked (the first failure is the reason)
+
+| # | check | code | logged value / limit |
+|---|---|---|---|
+| 1 | kill switch: tripped, or tripping now on loss / drawdown | `KillSwitch` | P&L / −max_loss, or drawdown / max |
+| 2 | the order: qty > 0, a limit order has a price | `InvalidOrder` | qty |
+| 3 | market data: feed marked stale, or tick older than `max_md_age_ns`; a valid two-sided market with a last trade; bid < ask | `StaleMarketData`, `NoMarket`, `CrossedMarket` | age / max, bid / ask |
+| 4 | child quantity | `OrderQtyTooLarge` | qty / max |
+| 5 | price collar: \|px − last\| × 10,000 ≤ collar_bps × last; px = the limit, or the touch for a market order | `PriceCollar` | bps / collar |
+| 6 | order notional: qty × valuation price (below) | `NotionalTooLarge` | notional / max |
+| 7 | parent order: registered, same side, filled + working + this child ≤ parent qty | `ParentUnknown`, `ParentSideMismatch`, `ParentQtyExceeded` | total / parent qty |
+| 8 | worst case if every working order on this side fills: position + working buys + qty ≤ max_long; working sells + qty − position ≤ max_short | `LongLimit`, `ShortLimit` | worst / max |
+| 9 | gross: \|position\| × last + working notional of both sides + this order ≤ max_gross | `GrossExposure` | gross / max |
+| 10 | live orders (including pending and uncertain) < max | `OpenOrderLimit` | count / max |
+| 11 | approvals in the last `rate_window_ns` (market clock) < max | `RateLimit` | count / max |
+| – | any 64-bit overflow along the way | `Overflow` | refused, never wrapped (P4 for risk) |
+
+Valuation price: a market order at the touch (ask / bid); a buy limit at its limit (it cannot pay more); a sell
+limit at max(limit, bid) (B3: a marketable sell trades at the bid or better, not at its limit); a pending replace
+at max(old, new). Checks 1–3 come first in the same order as before Phase 4, so earlier runs' counters reproduce.
+
+What is never blocked: cancels (no risk check at all); a replace that adds neither quantity nor notional (passes
+with the kill switch tripped or stale data); an order on the side that *reduces* the position is judged only by
+the side it increases. Registering a parent larger than `max_parent_qty` is refused, and every child of it then
+fails `ParentUnknown`.
+
+### Reservation lifecycle
+
+| event | reservation | position / P&L |
+|---|---|---|
+| approval (`check_and_reserve`) | + qty at the valuation price, before the order is sent | – |
+| fill, partial or full | − fill qty | ± fill qty, exact notional |
+| PENDING_CANCEL | unchanged: it can still fill | – |
+| replace approved (`check_and_reserve_replace`, before the request is sent) | max(old, new leaves) at max(old, new) price | – |
+| REPLACED / replace rejected | new terms / old terms | – |
+| CANCELLED or REJECTED from the exchange; FILLED | released | – |
+| link lost → UNCERTAIN | unchanged (worst case) | – |
+| STATUS NOT_RECEIVED → REJECTED | released | – |
+| duplicate or late report | nothing: the OMS drops it, `sync` sees no change, a released reservation ignores `sync` | – |
+| journal restore | `adopt()`: fills and live reservations taken as they are, unchecked | fills counted |
+
+**Why risk follows the OMS instead of reading reports itself.** The OMS already has the lifecycle rules, ExecID
+duplicate detection and anomaly handling (§5). `sync()` takes the OMS's result for the order (cum qty, cum
+notional, reservation, terminal or not) and applies only the difference from what it saw last, so it is
+idempotent. A second state machine in risk would be a second chance to disagree. Invariant checked in the tests:
+risk's reserved quantity per side equals the OMS's open quantity, and the positions are equal.
+
+**P&L for the loss limits** is `sells − buys + position × last`: linear in the fills, so it does not depend on the
+cost-basis convention and adds up across strategies sharing an account. For one pipeline it equals the OMS's
+realised + unrealised P&L.
+
+### Atomic check-and-reserve, and over-execution
+
+- `check_and_reserve` is one function: nothing can approve without reserving or reserve without approving, and
+  the reservation exists before Execution sends. Two intents, one after the other, see each other.
+- The programs are single-threaded, so the call is atomic because one thread owns the engine. Several pipelines in
+  one thread may share an engine (test `two_pipelines_share_one_account`: two strategies allowed 3,000 shares each
+  on a 5,000-share account end at 2,500 + 2,500).
+- Callers on several threads use `ConcurrentRiskEngine`: one `std::mutex` around every operation. **Atomics alone
+  are not enough** because one decision reads about eight values (position, working buys and sells and their
+  notional, parent totals, open count, the rate ring) and writes about six. Each atomic is consistent on its own,
+  not with the others. Check-then-act on an atomic lets two threads both pass before either adds; a CAS loop fixes
+  one counter but not two limits at once (a second CAS that fails must undo the first after others may have
+  acted on it). `test_atomics_alone_are_not_enough` replays both interleavings deterministically. `bench_risk`
+  shows them with real threads. The usual low-latency alternative to a lock is a single writer: one thread owns
+  the account and the others send it requests through a queue.
+- ThreadSanitizer (`-DOMS_TSAN=ON`) finds no data race in `test_risk`. It would not flag the naive atomic version
+  either: that has no *data race* (every access is atomic), only a *race condition* in the logic.
+- Over-execution defences, in layers: (1) the strategy counts filled + working; (2) the parent check catches a
+  strategy that does not (`parent_check_prevents_over_execution`: a strategy that forgets its working orders, on
+  a link with a 3-tick delay, buys more than its 1,000-share parent without the check and exactly 1,000 with it);
+  (3) reservations stay through pending cancels and uncertain orders; (4) nothing is resent after a reconnect
+  (Phase 3); (5) the exchange refuses a repeated ClOrdID (Phase 3).
+
+### Kill switch
+
+Trips on total P&L ≤ −max_loss, on a drawdown from the peak P&L ≥ max_drawdown (both evaluated at every
+risk-increasing decision, so between decisions they are not watched), or by hand. It latches: a recovering P&L
+does not clear it. `reset_kill_switch(reason)` needs a non-empty reason and is not an override: if the loss limit
+is still breached, the next check trips it again. With `--risk-state FILE` the state is persisted: written on
+every trip and reset as a temporary file, `fsync`, `rename`, then `fsync` of the directory, so a crash leaves the
+old or the new state and never half a file. It is read when each pipeline starts: a missing file is a clean start,
+an unparsable one counts as tripped (fail closed) and is left untouched as evidence. `mini_oms --trip-kill-switch
+WHY` and `--reset-kill-switch WHY` are the operator commands. The kill switch blocks new orders only; it does not
+cancel working orders (limitation).
+
+### Decision log
+
+Every new-order and replace decision (pass or refusal, with the measured value and the limit that decided), parent
+registrations, restores (`adopt`), trips and resets: a 64-byte trivially copyable record in a ring allocated at
+construction (1,024 per engine by default; when full the oldest is overwritten and `dropped()` counts it). Written
+as CSV by `--risk-log FILE` at the end of each day, off the hot path. It is an engineering audit trail, not a
+regulatory one: it is in memory until written, and nothing chains or signs the records.
+
+### Data structures
+
+| what | container | why |
+|---|---|---|
+| reservations | `std::vector<Reservation>` indexed by id − 1, pre-faulted by `reserve()` | O(1) lookup, no hashing, no node per order |
+| parents | `std::vector<Parent>` indexed by id − 1 | a handful per day |
+| rate window | ring of the last N approval times (`std::vector`, size N) | O(1): the oldest is where the next write goes |
+| decision log | ring of 64-byte records | one cache line per record, no allocation, no formatting on the hot path |
+| account totals | plain integers in `RiskExposure` | updated by difference on every change, recomputed only by `check_invariants()` |
+
+### Measured (details in `results/analysis.md`)
+
+Paired against the Phase 3 build, in-process: risk stage p50 40 → 111 ns (touch) and 40 → 120 ns (book), p99 70 → 286
+and 75 → 616 ns; tick-to-trade p50 +75 / +81 ns. Attribution (variant builds): the log write ~15 ns, peak tracking
+~10–30 ns, the rest the extra checks and the reservation write. Prefetching the next slots was tried: −9 ns at p50,
+within the noise, not adopted.

@@ -56,6 +56,9 @@ public:
     Pipeline(Strategy& strategy, RiskLimits limits);
     // Orders go through `gateway`, e.g. a TcpOrderGateway.
     Pipeline(Strategy& strategy, RiskLimits limits, std::unique_ptr<OrderGateway> gateway);
+    // Phase 4: one account shared with other pipelines (same thread). The engine must outlive
+    // this pipeline; whoever owns it calls its reserve().
+    Pipeline(Strategy& strategy, RiskEngine& shared_risk, std::unique_ptr<OrderGateway> gateway);
 
     Pipeline(const Pipeline&) = delete;             // Execution holds references
     Pipeline& operator=(const Pipeline&) = delete;  // into this object
@@ -63,6 +66,12 @@ public:
     // Space for this many orders, allocated and pre-faulted, so the hot path neither allocates
     // nor page-faults. Call before the first tick.
     void reserve(std::size_t max_orders);
+
+    // Phase 4: every intent is a child of this parent order (e.g. the day's 5,000-share TWAP), and
+    // risk refuses a child that would take filled + working past it. Call before the first tick.
+    // If risk refuses the parent itself, every later intent is refused (ParentUnknown).
+    RiskResult set_parent(Side side, Qty qty);
+    ParentId parent() const { return parent_; }
 
     // Times every stage into `recorder` (nullptr = no timing, no clock reads).
     void set_latency_recorder(LatencyRecorder* recorder) { latency_ = recorder; }
@@ -101,14 +110,20 @@ public:
     const FeedHandler& feed() const { return feed_; }
     // The market-data feed cannot vouch for its data (FeedRecovery is Stale): no trading.
     void set_market_stale(bool stale) { feed_.set_data_stale(stale); }
-    const RiskGate& risk() const { return risk_; }
+    const RiskEngine& risk() const { return *risk_; }
+    RiskEngine& risk() { return *risk_; }
     const OMS& oms() const { return oms_; }
 
     std::uint64_t intents() const { return intents_; }
+    // Of those: refused by risk, and held back unsent because the order link was not Live (B13:
+    // before Phase 4 the second kind was reported as risk rejects).
+    std::uint64_t risk_refusals() const { return risk_refusals_; }
+    std::uint64_t held_intents() const { return held_intents_; }
     TimestampNs kill_ts() const { return kill_ts_; }  // 0 if the kill switch never tripped
 
 private:
     void deliver_reports();
+    void sync_risk(OrderId id);  // hands the OMS's view of order `id` to risk
     void check_connection();
     void enter_outage();
     void start_reconcile();
@@ -116,15 +131,20 @@ private:
     Strategy&                     strategy_;
     std::unique_ptr<OrderGateway> gateway_;
     FeedHandler                   feed_;
-    RiskGate                      risk_;
+    std::unique_ptr<RiskEngine>   own_risk_;  // null when the account is shared
+    RiskEngine*                   risk_;
     OMS                           oms_;
     Execution                     execution_;  // declared after oms_ and gateway_: it refers to them
     std::vector<ExecReport>       reports_;    // reused buffer
+    std::vector<ReservationId>    reservations_;  // reservations_[id - 1]: order id's risk reservation
+    ParentId                      parent_ = 0;
 
     LatencyRecorder*          latency_ = nullptr;
     std::vector<std::int64_t> sent_ns_;  // sent_ns_[id - 1]: when order id went to Execution
 
     std::uint64_t intents_ = 0;
+    std::uint64_t risk_refusals_ = 0;
+    std::uint64_t held_intents_ = 0;
     TimestampNs   kill_ts_ = 0;
     LinkPhase     phase_ = LinkPhase::Live;
     std::uint64_t seen_epoch_ = 0;   // the gateway link epoch we last reconciled against

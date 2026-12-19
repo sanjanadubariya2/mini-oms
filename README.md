@@ -116,7 +116,7 @@ Yahoo keeps 1-minute bars for only about 7 days, so fetched CSVs are committed t
 | Exchange | `matching_engine.h`, `order_book.h`, `order_server.h` | One shared price-time priority limit order book (market/limit, DAY/IOC/FOK, partial fills, cancels) with synthetic depth; `exchange_sim.h` keeps the original fill-at-touch model as `--fill-model touch`. Runs in-process or behind TCP |
 | 1 Feed Handler | `feed_handler.h` | Detects sequence gaps, drops stale or bad ticks, keeps `MarketState` |
 | 2 Strategy | `strategy.h` | Market state + position → `OrderIntent` |
-| 3 Pre-trade Risk | `risk.h` | Order size (fat finger), order value, worst-case position, kill switch that stays on once tripped |
+| 3 Pre-trade Risk | `risk.h` | Child / notional / parent / long / short / gross / live-order / rate limits, price collar, stale data, persistent kill switch; reserves before sending (see [Pre-trade risk](#pre-trade-risk-upgrade-phase-4)) |
 | 4 Execution | `execution.h` | Registers the order with the OMS, sends it through an `OrderGateway` |
 | 5 OMS | `oms.h` | Order state machine, position, average price, realized/unrealized P&L, fill log |
 
@@ -136,7 +136,8 @@ and each bucket gets a share proportional to its weight:
 `ScheduleStrategy` keeps up with the cumulative target: on each tick it sends a market order for
 `target - (filled + open)`, capped at `--max-child`. Rejected shares are retried on the next tick.
 Open orders count as done, so it can never buy more than the parent quantity. As a second
-guard, risk sets `max_position` to the parent size.
+guard, risk registers the parent order and refuses any child that would take filled + working past it, and
+limits the worst-case long and short position to the parent size.
 
 Each day runs on a fresh pipeline and is judged against that day's window:
 - **vs VWAP**: average fill price against the market's volume-weighted price in the window.
@@ -247,6 +248,36 @@ Design and state machines: [architecture §14](docs/architecture.md).
 Recovery makes the data complete, not on time: an order based on a recovered tick reaches the exchange after
 the market has moved. At 500 ticks/s recovery had as many or more late fills than skipping the lost ticks; at
 50 ticks/s, where the 10 ms wait fits inside one tick, it had far fewer (2 vs 25).
+
+## Pre-trade risk (upgrade Phase 4)
+
+Simulated broker-style controls; not an exchange's or regulator's rule set. Design, check order and the
+reservation table: [architecture §15](docs/architecture.md).
+
+- **Limits** (first failure is the reason code): kill switch; invalid order; no / crossed / stale market data;
+  child quantity; price collar against the last trade (`--collar-bps`, default 500); child notional; parent order
+  (filled + working + this child ≤ parent); worst-case long and short (every working order assumed filled); gross
+  notional; live orders (`--max-open-orders`); approvals per second of *market* time (`--max-orders-per-sec`, so
+  replay stays deterministic). Every product and sum is overflow-checked.
+- **Check and reserve are one call.** The reservation exists before the order is sent, so two orders one after the
+  other always see each other. It shrinks with each fill and is released only on a confirmed CANCELLED, REJECTED or
+  FILLED; it stays through a pending cancel and while an order is UNCERTAIN. Risk follows the OMS's view of each
+  order by differences, so a duplicate report changes nothing.
+- **Kill switch** on total loss (`--max-loss`, rupees) or drawdown; it stays on until an operator resets it with a
+  reason. With `--risk-state FILE` it survives restarts (written atomically; an unreadable file counts as tripped).
+  `--trip-kill-switch WHY` and `--reset-kill-switch WHY` are the operator commands.
+- **Decision log** (`--risk-log FILE`): one CSV row per decision with the measured value and the limit.
+- **Threads:** the programs are single-threaded; `ConcurrentRiskEngine` puts one mutex around the engine for
+  multi-threaded callers. Atomics alone cannot do it: one decision reads and writes several values together.
+
+| measured (details in `results/analysis.md`) | result |
+|---|---|
+| risk stage p50, Phase 3 → Phase 4 (paired, in-process, touch / book) | 40 → 111 / 40 → 120 ns |
+| tick-to-trade p50 change (paired) | +75 / +81 ns |
+| atomic check-then-act, 4 threads, limit 1,000: approvals over the limit | 9,967 / 1,225 / 0 in 3 runs |
+| same with the mutex (`test_risk`) | never |
+| fault runs (3 cuts, two processes): risk refusals / days fully filled | 0 / 13 of 13 |
+| outputs with default limits | identical to Phase 3 (checksums) |
 
 ## Latency (`--latency`)
 
@@ -376,8 +407,15 @@ Fill model:
 Recovery (upgrade Phase 3):
 - The exchange keeps its sessions in memory only: if it restarts, clients halt (no failover, no exchange journal).
 - A snapshot is the latest top-of-book tick; the volume of skipped ticks is lost.
-- The journal does not store the risk state (a restarted kill switch is untripped). `mini_oms --journal` writes
+- The journal does not store the risk state; the kill switch is persisted separately (`--risk-state`, Phase 4). `mini_oms --journal` writes
   journals; restoring a running pipeline from one is exercised only by the tests (`test_journal`).
+
+Risk (upgrade Phase 4):
+- Each algo has its own account (limits per algo per day); a shared account is tested but not wired into `mini_oms`.
+- The kill switch stops new orders but does not cancel working ones; the state file is read when each pipeline
+  starts, so a trip does not stop a pipeline already running.
+- Market orders are reserved at the touch; a sweep through the book can fill worse. Gross exposure and drawdown
+  are evaluated only when an order is decided.
 
 Not built:
 - More than one symbol, and multiple threads (each process is one thread).
@@ -389,7 +427,8 @@ Not built:
 ```
 include/, src/   one header + source per box, plus the networking layer
 tests/           21 test executables (ctest), including real UDP/TCP over localhost
-bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect)
+bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect),
+                 bench_risk.cpp (risk checks, mutex contention, the atomic race)
 tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
@@ -409,3 +448,4 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Upgrade Phase 1: shared limit order book and matching engine (`IMPLEMENTATION_PROGRESS.md`)
 - [x] Upgrade Phase 2: order lifecycle, cancel/replace, protocol v3 (`IMPLEMENTATION_PROGRESS.md`)
 - [x] Upgrade Phase 3: session layer v4, reconnect and reconciliation, journal, market-data recovery, multicast
+- [x] Upgrade Phase 4: pre-trade risk engine with reservations, limits, decision log, persistent kill switch

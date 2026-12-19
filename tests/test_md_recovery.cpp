@@ -253,7 +253,7 @@ void test_stale_feed_stops_trading() {
 
     PeriodicStrategy s(Side::Buy, 1, 10);
     RiskLimits l;
-    l.max_position = 1'000;
+    l.max_long_qty = l.max_short_qty = 1'000;
     Pipeline p(s, l);
     p.on_tick(tick(1));
     p.set_market_stale(true);

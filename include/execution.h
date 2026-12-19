@@ -18,7 +18,7 @@ public:
     // Phase 3: every new order is journalled after the OMS assigns its id and before it is sent.
     void set_journal(OrderJournal* j) { journal_ = j; }
 
-    // Only call this with an intent that RiskGate::check() passed.
+    // Only call this with an intent that RiskEngine::check_and_reserve() passed (and reserved).
     OrderId send(const OrderIntent& intent, TimestampNs now);
 
     std::uint64_t sent() const { return sent_; }

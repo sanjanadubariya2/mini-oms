@@ -56,7 +56,7 @@ ScheduleStrategy twap() {
 
 RiskLimits limits() {
     RiskLimits l;
-    l.max_position = 1'200;
+    l.max_long_qty = l.max_short_qty = 1'200;
     return l;
 }
 

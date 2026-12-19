@@ -300,4 +300,74 @@ cuts in total, each hitting the 2 sessions connected then; the anonymous run use
 **Full speed (B6).** 10 of 10 runs at `--rate 0` succeeded (5 logon, 5 anonymous); Phase 0 failed 1 of 3, Phase 2
 1 of 2. Timing-dependent, so evidence rather than proof.
 
+### Upgrade Phase 4: pre-trade risk engine, 2026-12-19 (working tree on top of f3406ac)
+
+**Conditions, read first.** Laptop on battery, Docker running, WSL load average high throughout (24.6 when
+`bench_risk` started, mostly 9p file I/O waits); g++ 15.2, kernel 6.18.33.2-microsoft-standard-WSL2, 4 vCPUs.
+Comparisons with Phase 3 are **paired** (both binaries alternated in the same session); absolute numbers are higher
+than in earlier phases and are not comparable across phases. Raw data: `results/phase4/{paired,bench,cli,net}/`.
+
+**Correctness / determinism (exact)**
+- Touch outputs: all six files match the Phase 0 checksums; book outputs: all six match Phase 1.
+- 21/21 test suites pass in Debug, RelWithDebInfo and Release; 0 warnings. `test_risk` 5/5 runs; ThreadSanitizer
+  build of `test_risk` 3/3 clean.
+- Two-process fault runs, touch and book: 13/13 days 5000/5000, 6 outages reconciled, 0 risk refusals; exchange orders
+  = OMS orders = risk-log passes (touch 828; book 830 orders, 1,009 fill reports).
+
+**In-process latency, paired (8 pairs, RelWithDebInfo, `--latency`, median of the per-run values, ns)**
+
+| | Phase 3 p50 | Phase 4 p50 | Δp50 (range) | Phase 3 p99 | Phase 4 p99 |
+|---|---:|---:|---:|---:|---:|
+| touch: risk stage | 40 | 111 | +70 | 70 | 286 |
+| touch: tick-to-trade | 311 | 391 | +75 (+20 … +151) | 762 | 872 |
+| book: risk stage | 40 | 120 | +80 | 75 | 616 |
+| book: tick-to-trade | 1,242 | 1,323 | +81 | 2,430 | 3,802 (Δ −692 … +2,055: noise) |
+
+**Where the cost goes** (variant builds, 6 alternating rounds each, risk stage p50, ns):
+
+| variant | touch | book |
+|---|---:|---:|
+| Phase 4 as shipped | 120 | 130 |
+| without the decision-log write | 105 | 115 |
+| without log and peak tracking | 96 | 86 |
+| with prefetch of the next slots | 111 | 121 |
+
+The log write is about 15 ns and peak tracking about 10–30 ns; the rest is spread over the extra checks and the
+reservation write. Prefetch (−9 ns) is within the noise and was not adopted.
+
+**`bench_risk`** (Release, 3 runs, 1 M calls each, per-call timing includes ~20–30 ns of clock read; ns):
+
+| operation | p50 | p99 | batch ns/op |
+|---|---:|---:|---:|
+| Phase 3 `RiskGate::check` (verbatim copy) | 40 | 51 | 0.8–2.3 (see note) |
+| `check_and_reserve`, pass | 100–110 | 150–160 | 74–215 |
+| same, parent and every limit finite | 101–120 | 150–170 | 70–111 |
+| `sync` after a fill (position updated, reservation released) | 60 | 80–90 | 22–57 |
+| refusal: kill switch (first check) | 70 | 100 | 29–34 |
+| refusal: long limit (most checks run first) | 70–80 | 110–121 | 42–50 |
+| `check_and_reserve_replace` | 100–110 | 151–180 | 68–79 |
+
+Note: the legacy loop's batch figure is not a fair comparison: with constant inputs and no state change the
+compiler hoists most of the work. The per-call p50 (40 vs 100–110 ns) is the comparison to use.
+
+**Threads** (`ConcurrentRiskEngine`, each op = `check_and_reserve` + `sync(filled)`):
+
+| threads | throughput (all threads) | p50 | p99 |
+|---:|---:|---:|---:|
+| 1 | 3.1–4.5 M op-pairs/s (222–318 ns each) | 141–151 | 200–251 |
+| 2 | 2.45–3.68 M/s | ~150 | 270–2,265 |
+| 4 | 1.96–2.60 M/s | ~150 | 2,435–5,080 |
+
+Adding threads lowers total throughput: the lock serialises them and the cache line bounces between cores.
+
+**Atomic check-then-act** (4 threads × 250,000 attempts, limit 1,000, steps of 300): approvals that took the total
+over the limit: 9,967 of 785,284; 1,225 of 810,237; **0 of 1,000,000** (highest total 1,200 / 1,200 / 900). The third
+run is the lesson: the threads happened not to overlap, and a race test that passes proves nothing. The
+deterministic interleaving in `test_atomics_alone_are_not_enough` shows the failure every time.
+
+**CLI checks** (`results/phase4/cli/`): risk log 871 rows (858 passes + 13 parent registrations); `--collar-bps 0`,
+`--max-open-orders 0`, `--max-orders-per-sec 0` each refuse everything (0/5000 filled, 330 refusals a day);
+`--max-orders-per-sec 1` changes nothing (one tick per market minute); kill switch persisted across runs, reset,
+manual trip and a corrupt state file behave as documented.
+
 <!-- measurements:end -->

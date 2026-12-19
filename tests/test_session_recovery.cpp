@@ -326,7 +326,7 @@ void test_exchange_restart_fails_reconciliation() {
 
     PeriodicStrategy strategy(Side::Buy, 1, 10);
     RiskLimits limits;
-    limits.max_position = 1'000;
+    limits.max_long_qty = limits.max_short_qty = 1'000;
     Pipeline p(strategy, limits, std::move(owned));
     p.on_tick(tick(1, 995, 1005));  // sends a limit/market order
     for (int i = 0; i < 50 && p.oms().stats().acks == 0; ++i) {
@@ -363,7 +363,7 @@ void test_pipeline_reconciles_and_resumes() {
     const auto schedule = build_schedule(1'200, 9 * 3600 + 30 * 60, 600, std::vector<Qty>(6, 1));
     ScheduleStrategy strategy(Side::Buy, schedule, 10 * 3600 + 30 * 60, 1'000);
     RiskLimits limits;
-    limits.max_position = 1'200;
+    limits.max_long_qty = limits.max_short_qty = 1'200;
     Pipeline p(strategy, limits, std::move(owned));
     SeqNum seq = 1;
     int drops = 0;

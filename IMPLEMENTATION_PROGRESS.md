@@ -9,7 +9,8 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 1 | Limit order book and matching engine (shared book) | **done** | 2026-12-19 |
 | 2 | Order lifecycle: states, cancel/replace, protocol v3 | **done** | 2026-12-19 |
 | 3 | Market-data and order-session recovery, journal, protocol v4 | **done** | 2026-12-19 |
-| 4+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| 4 | Pre-trade risk engine: limits, reservations, kill switch, decision log | **done** | 2026-12-19 |
+| 5+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -350,11 +351,112 @@ load (WSL load average 3–5 on 4 vCPUs); comparisons are paired.
   corruption cannot be told apart: replay stops at the first bad record and reports how many bytes it skipped.
 - B7 (one RNG for both lines) is still open. Not FIX, not NSE/BSE recovery protocols; no compliance is claimed.
 
+## Phase 4: pre-trade risk engine (done)
+
+**Problem.** The Phase 3 `RiskGate` checked one order's quantity, its notional and the worst-case position, with a
+latched kill switch on P&L. There was no gross exposure, no limit on live orders or order rate, no price collar,
+no stale-data check, no parent-order cap, and the kill switch was lost on restart. Reservations were implicit (the
+OMS's open quantity), so risk could not be shared between strategies, and nothing recorded *why* an order was
+refused. A sell limit was valued at its limit price, so a Rs 0.01 sell of 1,000 shares passed as Rs 10 (B3).
+
+**Assessment of the previous implementation.** Reusable: Phase 2's OMS already holds each order's reservation
+through PENDING_CANCEL, PENDING_REPLACE (max of old and new) and UNCERTAIN, and drops duplicate reports by ExecID;
+the pipeline is single-threaded, so one call is already atomic; checks 1–3 (kill switch, invalid order, market)
+and their order define the existing reject counters. Not reusable: `RiskGate` read the OMS's open quantities
+directly (one pipeline = one account), had no structured reasons and no checked arithmetic.
+
+**Design** (diagram, check order, reservation table: [docs/architecture.md §15](docs/architecture.md))
+- `RiskEngine` = one account. `check_and_reserve(intent, parent, market, stale, now)` runs every limit and creates
+  the reservation in the same call, before Execution sends. It returns a reason code, never throws on the trading
+  path.
+- Risk does not parse reports. After the OMS applies each report, `sync(reservation, order)` takes the OMS's view of
+  the order (cum qty, cum notional, reserved, terminal) and applies only the difference: idempotent, so duplicate
+  and late reports change nothing, and the two can never disagree about the lifecycle.
+- Limits: child qty, child notional, parent qty (per parent: filled + working + this ≤ parent), max long, max short
+  (worst case with every working order on that side filled), gross notional, live orders, approvals per window
+  (market clock), price collar against the last trade, stale data (feed flag or tick age), loss and drawdown kill
+  switch. Every product and sum is checked (`checked.h`); overflow refuses with `Overflow`.
+- Valuation: market orders at the touch, buy limits at the limit, sell limits at max(limit, bid) (B3), replaces at
+  max(old, new).
+- Kill switch latches; reset needs a reason and re-trips if the limit is still breached; `--risk-state` persists it
+  (atomic rename + fsync), fails closed on an unreadable file.
+- Decision log: 64-byte records in a ring allocated up front; CSV written at day end (`--risk-log`).
+- `ConcurrentRiskEngine`: one mutex for multi-threaded callers; `Pipeline(strategy, RiskEngine&, gateway)` for a
+  shared account in one thread.
+
+**Decisions and trade-offs**
+- **Follow the OMS, do not duplicate it.** A second state machine in risk would be a second chance to disagree with
+  the OMS about a report. The invariant (risk reserved = OMS open quantity per side) is checked in the tests.
+- **Mutex, not atomics, for threads.** One decision reads ~8 values and writes ~6 (§15). A lock costs ~150 ns
+  uncontended here; contention costs far more (p99 2.3–5 µs at 2–4 threads), which is why the usual low-latency
+  design is a single writer, as the programs here already are.
+- **Per-pipeline accounts by default.** Keeps every earlier output byte-identical; a shared account is one
+  constructor away and tested.
+- **Rate limit on the market clock.** Deterministic replay; a wall-clock limiter would make replay results depend
+  on machine speed.
+- **Check order kept for checks 1–3.** So the reject counters of earlier runs reproduce exactly.
+- **Gross = |position| × last + working notional.** Pre-trade only: a later move in the mark can take an account over
+  without any order.
+- **Not adopted:** prefetching the next reservation and log slots (−9 ns at p50, within noise).
+
+**Tests** (21 suites, all pass in Debug / RelWithDebInfo / Release, 0 warnings; `test_risk` 5/5 runs; a
+ThreadSanitizer build of `test_risk` 3/3 clean, TSAN verified active by a planted race)
+- `test_risk` rewritten: 25 tests. Boundaries of every limit (at the limit passes, one over fails); invalid and
+  stale data; B3; overflow; rate window; parent limits; a strategy that forgets its working orders on a delayed
+  link over-buys without the parent check and buys exactly its 1,000-share parent with it; reservations through
+  partial fills, pending cancel racing a fill, fill before the cancel completes, reject, UNCERTAIN, NOT_RECEIVED,
+  duplicate reports, replace, restore; kill switch latch, reset, re-trip, drawdown, persistence, corrupt file; log;
+  the atomic counter-example (deterministic interleaving); 4 threads × 20,000 steps on `ConcurrentRiskEngine` within
+  every limit; two pipelines sharing one 5,000-share account (each allowed 3,000) end at 5,000.
+- Other suites changed mechanically (`max_position` → `max_long_qty`/`max_short_qty`, `PositionLimit` → `LongLimit`).
+- Regression: touch outputs match the Phase 0 checksums, book outputs match Phase 1 (all six files each). The
+  periodic run still shows 33 passed, 19 kill switch, tripped 2026-12-16 12:34.
+- CLI (`results/phase4/cli/`): risk log of a full run has 871 rows (858 passes + 13 parent registrations); tight
+  limits (`--collar-bps 0`, `--max-open-orders 0`, `--max-orders-per-sec 0`) refuse everything (0/5000 filled);
+  persistence: a loss trip survives into the next run (all 52 intents refused), an empty reset reason is refused
+  (exit 1), a reset restores the first run's output exactly, a manual trip works, a corrupt state file fails closed.
+- Two-process fault runs (rate 500, cuts at 400 / 1,200 / 2,000, touch and book): every day 5000/5000, 6 outages
+  reconciled, 0 risk refusals, 25–27 intents held per outage, exchange orders = OMS orders = risk-log passes.
+
+**Found and fixed:** B13 (Phase 3): intents held while the link was down were reported as risk rejects (25–26 a
+day in fault runs). Now counted separately. Also an empty `--reset-kill-switch` reason that started a trading run.
+
+**Measurements** ([results/analysis.md](results/analysis.md), raw in `results/phase4/`). Battery power, Docker
+running, high load average: comparisons are paired, absolute numbers are not.
+
+| metric | Phase 3 (`f3406ac`) | Phase 4 |
+|---|---:|---:|
+| risk stage p50 / p99, touch (ns, 8 pairs, medians) | 40 / 70 | 111 / 286 |
+| risk stage p50 / p99, book (ns, 8 pairs) | 40 / 75 | 120 / 616 |
+| in-process tick-to-trade p50 / p99, touch (ns) | 311 / 762 | 391 / 872 (paired Δp50 +75, range +20 … +151) |
+| in-process tick-to-trade p50, book (ns) | 1,242 | 1,323 (Δ +81; p99 too noisy to compare) |
+| risk call alone, `bench_risk` Release p50 / p99 (ns) | 40 / 51 (RiskGate) | 100–110 / 150–160 |
+| sync after a fill, p50 (ns) | – | 60 |
+| `ConcurrentRiskEngine`, 1 / 2 / 4 threads, p99 per op pair (ns) | – | 200–251 / 270–2,265 / 2,435–5,080 |
+| atomic check-then-act, 4 threads: approvals over the limit | – | 9,967 / 1,225 / 0 in 3 runs |
+| TWAP/VWAP results | – | identical (checksums) |
+
+**Limitations** (simulated controls, not an exchange's or SEBI's)
+- One account per pipeline by default; a shared account exists only in tests and through the constructor.
+- The persisted kill switch is read when a pipeline starts: a trip in one pipeline does not stop another already
+  running that day (they have separate engines).
+- The kill switch blocks new orders; it does not cancel working ones.
+- Market orders are valued at the touch; a sweep through the book can fill worse than the reservation.
+- Gross exposure and drawdown are evaluated at decisions only; between decisions nothing watches them.
+- The rate limit counts new orders and risk-increasing replaces; cancels are exempt.
+- A restore (`adopt`) takes the journal's orders unchecked, even if they exceed today's limits.
+- The decision log is in memory until the day ends and is not tamper-evident.
+- Peak worst-case exposure is observability only; it costs ~10–30 ns and is not a control.
+- Cost: risk stage +70–80 ns at p50, about +25% tick-to-trade on the touch model.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
 - [x] Phase 1 committed (`7b796ab`).
 - [x] Phase 2 committed (`d4cadde`).
-- [ ] Commit Phase 3 (left to the user).
+- [x] Phase 3 committed (`f3406ac`).
+- [ ] Commit Phase 4 (left to the user).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
-- [ ] B3, B7, P1–P5: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10 full-speed runs ok).
+- [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
+  full-speed runs ok); B3, B13 and the risk part of P4 fixed in Phase 4.
+- [ ] Phase 4 follow-ups: cancel working orders on a kill-switch trip; one account across both algos in `mini_oms`.

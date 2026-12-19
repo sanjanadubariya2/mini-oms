@@ -1,0 +1,20 @@
+| operation                                                  |         n |    ns/op |    p50 |     p99 |   p99.9 |       max |
+|------------------------------------------------------------|-----------|----------|--------|---------|---------|-----------|
+| Phase 3 RiskGate::check (pass)                             |   1000000 |      0.9 |     40 |      51 |      90 |   1051218 |
+| Phase 4 check_and_reserve (pass: every check + reserve + log) |   1000000 |    101.3 |    100 |     150 |     290 |    585061 |
+| Phase 4 check_and_reserve (pass, parent + all limits finite) |   1000000 |     70.2 |    101 |     150 |     360 |    712407 |
+| sync: order filled -> position updated, reservation released |   1000000 |     28.4 |     60 |      90 |     310 |    885508 |
+| reject: kill switch tripped (first check)                  |   1000000 |     32.2 |     70 |     100 |     190 |   4028539 |
+| reject: long limit (most checks run first)                 |   1000000 |     50.3 |     70 |     110 |     180 |   4975689 |
+| check_and_reserve_replace (+10 shares, same price)         |   1000000 |     79.0 |    110 |     180 |    2655 |    236619 |
+
+ConcurrentRiskEngine (one mutex), each op = check_and_reserve + sync(filled):
+| threads | ops total | wall ms | ops/s (all threads) | ns per op per thread | p50 ns | p99 ns |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 250000 | 55.5 | 4.50e+06 | 222.2 | 150 | 251 |
+| 2 | 500000 | 135.9 | 3.68e+06 | 543.7 | 151 | 270 |
+| 4 | 1000000 | 384.0 | 2.60e+06 | 1535.9 | 161 | 5080 |
+
+atomic check-then-act, 4 threads x 250000 attempts, limit 1000 in steps of 300:
+  approved 810237, approvals that took the total over the limit 1225, highest total 1200
+  (the same loop through ConcurrentRiskEngine cannot exceed it: test_risk, test_concurrent_threads_never_exceed_limits)
