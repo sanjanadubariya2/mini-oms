@@ -1,0 +1,12 @@
+date:      2026-12-19T07:15:46+00:00
+commit:    ea53a4b (dirty)
+kernel:    Linux 6.18.33.2-microsoft-standard-WSL2 x86_64
+os:        Ubuntu 26.04.1 LTS
+cpu:       AMD Ryzen 7 6800H with Radeon Graphics
+vcpus:     4
+memory:    9 GiB
+clock src: tsc
+compiler:  g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+cmake:     cmake version 4.2.3
+reps:      5
+fill model: book

@@ -1,0 +1,25 @@
+ 7/17 Test  #7: analytics ........................   Passed    0.00 sec
+      Start  8: pipeline
+ 8/17 Test  #8: pipeline .........................   Passed    0.01 sec
+      Start  9: session
+ 9/17 Test  #9: session ..........................   Passed    0.03 sec
+      Start 10: md_feed
+10/17 Test #10: md_feed ..........................   Passed    0.01 sec
+      Start 11: udp
+11/17 Test #11: udp ..............................   Passed    0.36 sec
+      Start 12: order_protocol
+12/17 Test #12: order_protocol ...................   Passed    0.01 sec
+      Start 13: tcp
+13/17 Test #13: tcp ..............................   Passed    0.03 sec
+      Start 14: latency
+14/17 Test #14: latency ..........................   Passed    0.01 sec
+      Start 15: hot_path
+15/17 Test #15: hot_path .........................   Passed    0.04 sec
+      Start 16: order_book
+16/17 Test #16: order_book .......................   Passed    0.01 sec
+      Start 17: matching_engine
+17/17 Test #17: matching_engine ..................   Passed    0.02 sec
+
+100% tests passed, 0 tests failed out of 17
+
+Total Test time (real) =   0.77 sec

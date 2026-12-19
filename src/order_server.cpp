@@ -11,15 +11,22 @@
 
 namespace oms {
 
-OrderServer::OrderServer(std::uint16_t port, const std::string& bind_ip)
-    : listener_(TcpSocket::listen(bind_ip, port)) {}
+OrderServer::OrderServer(std::uint16_t port, const std::string& bind_ip, FillModel model, const BookConfig& book)
+    : listener_(TcpSocket::listen(bind_ip, port)), model_(model) {
+    if (model_ == FillModel::Book) engine_ = std::make_unique<MatchingEngine>(book);
+}
 
 void OrderServer::on_tick(const Tick& t) {
     last_tick_ = t;
     has_tick_ = true;
-    for (auto& s : sessions_) {
-        s->engine.on_tick(t);
-        flush(*s);
+    if (engine_) {
+        engine_->on_tick(t);  // may fill resting orders of any session
+        flush_all();
+    } else {
+        for (auto& s : sessions_) {
+            s->engine.on_tick(t);
+            flush(*s);
+        }
     }
     remove_closed();
 }
@@ -50,7 +57,11 @@ void OrderServer::poll(std::chrono::nanoseconds timeout) {
 void OrderServer::accept_all() {
     while (auto conn = listener_.accept()) {
         auto s = std::make_unique<Session>(std::move(*conn));
-        if (has_tick_) s->engine.on_tick(last_tick_);  // the new session starts at the current market
+        if (engine_) {
+            s->book_session = engine_->open_session();
+        } else if (has_tick_) {
+            s->engine.on_tick(last_tick_);  // the new session starts at the current market
+        }
         sessions_.push_back(std::move(s));
         ++stats_.sessions_opened;
     }
@@ -72,26 +83,45 @@ void OrderServer::handle_readable(Session& s) {
         while (const auto m = s.decoder.next()) {
             const Order o = decode_new_order(*m);
             ++stats_.orders;
-            s.engine.send_order(o);
+            if (engine_) {
+                engine_->add_order(s.book_session, o);
+            } else {
+                s.engine.send_order(o);
+            }
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "order session: protocol error (%s), disconnecting\n", e.what());
         ++stats_.protocol_errors;
         s.closed = true;
     }
-    flush(s);
+    if (engine_) {
+        flush_all();  // the order may have filled other sessions' resting orders
+    } else {
+        flush(s);
+    }
+}
+
+void OrderServer::flush_all() {
+    for (auto& s : sessions_) {
+        if (engine_->has_reports(s->book_session)) flush(*s);
+    }
 }
 
 // Sends every report the session's engine has produced, in one write.
 void OrderServer::flush(Session& s) {
     reports_.clear();
-    s.engine.poll_reports(reports_);
+    if (engine_) {
+        engine_->poll_reports(s.book_session, reports_);
+    } else {
+        s.engine.poll_reports(reports_);
+    }
     if (reports_.empty() || s.closed) return;
 
     out_.clear();
     for (const ExecReport& r : reports_) {
         if (r.type == ExecType::Fill) ++stats_.fills;
         if (r.type == ExecType::Reject) ++stats_.rejects;
+        if (r.type == ExecType::Cancelled) ++stats_.cancels;
         const ExecReportMsg m = encode_exec_report(r);
         const auto* p = reinterpret_cast<const unsigned char*>(&m);
         out_.insert(out_.end(), p, p + sizeof m);
@@ -104,6 +134,11 @@ void OrderServer::flush(Session& s) {
 }
 
 void OrderServer::remove_closed() {
+    if (engine_) {
+        for (const auto& s : sessions_) {
+            if (s->closed) engine_->close_session(s->book_session);  // cancel on disconnect
+        }
+    }
     const auto before = sessions_.size();
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [](const auto& s) { return s->closed; }),
                     sessions_.end());

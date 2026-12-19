@@ -29,8 +29,33 @@ constexpr Price kPaisePerRupee = 100;
 
 enum class Side : std::uint8_t { Buy, Sell };
 enum class OrderType : std::uint8_t { Market, Limit };
-enum class OrderStatus : std::uint8_t { New, Acked, PartiallyFilled, Filled, Rejected };
-enum class ExecType : std::uint8_t { Ack, Fill, Reject };
+enum class OrderStatus : std::uint8_t { New, Acked, PartiallyFilled, Filled, Rejected, Cancelled };
+// New values are appended so existing wire values never change.
+enum class ExecType : std::uint8_t { Ack, Fill, Reject, Cancelled };
+
+// How long an order may wait for a fill (simulator policies, see matching_engine.h):
+//   Day: a limit order rests until filled, cancelled, or the trading day ends.
+//   Ioc: immediate or cancel - fill what is possible now, cancel the rest.
+//   Fok: fill or kill - fill the whole quantity now, or nothing at all.
+// Market orders never rest: Day is treated as Ioc.
+enum class TimeInForce : std::uint8_t { Day, Ioc, Fok };
+
+// Why an order was rejected or cancelled (ExecReport::reason). Appended only.
+enum class ExecReason : std::uint8_t {
+    None,
+    InvalidQty,       // reject: qty <= 0 or above the exchange maximum
+    InvalidPrice,     // reject: limit price <= 0, off the tick grid, or above the maximum
+    DuplicateId,      // reject: client order id already used in this session (or 0)
+    NoMarket,         // reject: no valid market data yet
+    Overflow,         // reject: price * qty does not fit in 64 bits
+    IocRemainder,     // cancelled: the unfilled part of an IOC or market order
+    FokUnfillable,    // cancelled: FOK order that could not fill in full
+    UserCancel,       // cancelled: on request
+    Expired,          // cancelled: DAY order at the end of the trading day
+    SessionClosed,    // cancelled: the owning session disconnected
+    SelfTrade,        // cancelled: resting order that would have traded with its own session
+    Count_            // number of values, keep last
+};
 
 // ---------------------------------------------------------------------------
 // Exchange -> Feed Handler: one market-data update
@@ -80,6 +105,7 @@ struct OrderIntent {
     OrderType type     = OrderType::Market;
     Qty       qty      = 0;
     Price     limit_px = 0;   // ignored for Market orders
+    TimeInForce tif    = TimeInForce::Day;
 };
 
 // ---------------------------------------------------------------------------
@@ -94,6 +120,7 @@ struct Order {
     Qty         filled_qty = 0;
     OrderStatus status     = OrderStatus::New;
     TimestampNs created_ns = 0;
+    TimeInForce tif        = TimeInForce::Day;
 
     Qty remaining() const { return qty - filled_qty; }
     bool is_open() const {
@@ -108,9 +135,11 @@ struct Order {
 struct ExecReport {
     ExecType    type     = ExecType::Ack;
     OrderId     order_id = 0;
-    Qty         last_qty = 0;   // Fill only: shares in this fill
+    Qty         last_qty = 0;   // Fill: shares in this fill. Cancelled: shares cancelled
     Price       last_px  = 0;   // Fill only: price of this fill
     TimestampNs ts_ns    = 0;
+    Qty         leaves_qty = 0;               // shares still open after this event (0 when done)
+    ExecReason  reason     = ExecReason::None; // Reject / Cancelled: why
 };
 
 // OMS fill log entry (written to results/fills.csv)
@@ -150,6 +179,7 @@ inline const char* to_string(OrderStatus s) {
         case OrderStatus::PartiallyFilled: return "PARTIALLY_FILLED";
         case OrderStatus::Filled:          return "FILLED";
         case OrderStatus::Rejected:        return "REJECTED";
+        case OrderStatus::Cancelled:       return "CANCELLED";
     }
     return "UNKNOWN";
 }
@@ -159,8 +189,37 @@ inline const char* to_string(ExecType t) {
         case ExecType::Ack:    return "ACK";
         case ExecType::Fill:   return "FILL";
         case ExecType::Reject: return "REJECT";
+        case ExecType::Cancelled: return "CANCELLED";
     }
     return "UNKNOWN";
+}
+
+inline const char* to_string(TimeInForce t) {
+    switch (t) {
+        case TimeInForce::Day: return "DAY";
+        case TimeInForce::Ioc: return "IOC";
+        case TimeInForce::Fok: return "FOK";
+    }
+    return "UNKNOWN";
+}
+
+inline const char* to_string(ExecReason r) {
+    switch (r) {
+        case ExecReason::None:          return "none";
+        case ExecReason::InvalidQty:    return "invalid_qty";
+        case ExecReason::InvalidPrice:  return "invalid_price";
+        case ExecReason::DuplicateId:   return "duplicate_id";
+        case ExecReason::NoMarket:      return "no_market";
+        case ExecReason::Overflow:      return "overflow";
+        case ExecReason::IocRemainder:  return "ioc_remainder";
+        case ExecReason::FokUnfillable: return "fok_unfillable";
+        case ExecReason::UserCancel:    return "user_cancel";
+        case ExecReason::Expired:       return "expired";
+        case ExecReason::SessionClosed: return "session_closed";
+        case ExecReason::SelfTrade:     return "self_trade";
+        case ExecReason::Count_:        break;
+    }
+    return "unknown";
 }
 
 // 245005 -> "2450.05", -5 -> "-0.05"

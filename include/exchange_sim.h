@@ -11,6 +11,9 @@
 //    price on the first later tick where it crosses.
 //  - No queue position and no volume cap: every fill is complete.
 //
+// This is the "touch" fill model, kept unchanged as the regression mode (--fill-model touch).
+// The default is MatchingEngine (matching_engine.h): a shared limit order book.
+//
 // Used two ways: in-process as the pipeline's OrderGateway, and inside the
 // exchange process as the matching engine of each TCP session (OrderServer).
 
@@ -45,6 +48,8 @@ private:
     void report(ExecType type, OrderId id, Qty qty = 0, Price px = 0);
 
     bool        has_market_ = false;
+    bool        has_seq_    = false;
+    SeqNum      last_seq_   = 0;
     Price       bid_ = 0;
     Price       ask_ = 0;
     TimestampNs now_ = 0;

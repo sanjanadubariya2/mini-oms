@@ -99,6 +99,10 @@ def analyse(bars, fills, days_csv, start, end, half_spread_p):
         algo, date, side = d["algo"], d["date"], d["side"]
         win = window(bars[bars["date"] == date], start, end)
         f = fills[algo][fills[algo]["date"] == date]
+        if int(d["filled_qty"]) == 0 and f.empty:
+            # possible with the limit order book: the day's orders found no liquidity
+            print(f"note: {algo} {date}: no fills (book ran dry); left out of the analysis")
+            continue
         if win.empty or f.empty:
             problems.append(f"{algo} {date}: no bars or no fills to analyse")
             continue
@@ -114,10 +118,12 @@ def analyse(bars, fills, days_csv, start, end, half_spread_p):
             ("arrival mid", arrival_p, round(d["arrival_mid"] * 100)),
             ("avg fill px", avg_p, round(d["avg_px"] * 100)),
             ("filled qty", qty, int(d["filled_qty"])),
-            ("orders", len(f), int(d["orders"])),
         ]:
             if mine != theirs:
                 problems.append(f"{algo} {date}: {name} python={mine} c++={theirs}")
+        # one fill per order with the touch model; with the book an order can fill in pieces
+        if f["order_id"].nunique() > int(d["orders"]):
+            problems.append(f"{algo} {date}: fills from {f['order_id'].nunique()} orders, c++ sent {int(d['orders'])}")
 
         # 2. costs. The spread part is what crossing the synthetic spread costs at the
         # benchmark price; the rest is timing (when in the day the algo bought).
@@ -126,7 +132,7 @@ def analyse(bars, fills, days_csv, start, end, half_spread_p):
         te, curve = tracking_error_pp(win, f)
         curves[(algo, date)] = curve
         rows.append({
-            "algo": algo, "date": date, "side": side, "qty": qty, "orders": len(f),
+            "algo": algo, "date": date, "side": side, "qty": qty, "orders": int(d["orders"]),
             "avg_px": avg_p / 100, "mkt_vwap": vwap_p / 100, "arrival": arrival_p / 100,
             "vs_vwap_bps": vs_vwap, "spread_bps": spread, "timing_bps": vs_vwap - spread,
             "vs_arrival_bps": cost_bps(side, avg_p, arrival_p),

@@ -35,6 +35,17 @@ AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFact
     bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);  // validates the window
 }
 
+namespace {
+// SplitMix64 finaliser: a fixed, portable bit mixer (no std:: distribution, so the same on every
+// standard library).
+std::uint64_t mix64(std::uint64_t z) {
+    z += 0x9E37'79B9'7F4A'7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58'476D'1CE4'E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D0'49BB'1331'11EBull;
+    return z ^ (z >> 31);
+}
+}  // namespace
+
 void AlgoSession::on_tick(const Tick& t, std::int64_t rx_ns) {
     const std::int32_t date = ist_date(t.ts_ns);
     if (today_.empty() || date != date_) {
@@ -43,7 +54,16 @@ void AlgoSession::on_tick(const Tick& t, std::int64_t rx_ns) {
         start_day();
     }
     today_.push_back(t);
-    for (Run& r : runs_) {
+    // With the shared book the algos compete for the same liquidity and react to the same
+    // tick, so whichever goes first takes the best prices. Which one goes first is drawn
+    // from a hash of the tick's sequence number: deterministic (same replay, same order) and
+    // with no period that a schedule could line up with (plain alternation would hand every
+    // bucket start to the same algo when a bucket holds an even number of ticks). In touch
+    // mode each pipeline has its own simulator, so the order makes no difference.
+    const std::size_t n = runs_.size();
+    const std::size_t first = n > 1 ? static_cast<std::size_t>(mix64(t.seq) % n) : 0;
+    for (std::size_t k = 0; k < n; ++k) {
+        Run& r = runs_[(first + k) % n];
         if (r.pipeline) r.pipeline->on_tick(t, rx_ns);
     }
 }
@@ -133,6 +153,8 @@ void AlgoSession::end_day() {
             r.risk_rejects = p.intents() - p.risk().count(RiskResult::Pass);
             r.anomalies = st.anomalies;
             r.late_fills = p.oms().late_fill_orders();
+            r.cancels = st.cancels;
+            r.cancelled_qty = st.cancelled_qty;
             r.fills = p.oms().fills();
         }
         results_[i].push_back(std::move(r));
@@ -156,7 +178,8 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
 
     double sum_vwap = 0, sum_arrival = 0;
     int counted = 0;
-    std::uint64_t total_orders = 0, total_late = 0;
+    std::uint64_t total_orders = 0, total_late = 0, total_cancels = 0;
+    Qty total_cancelled_qty = 0;
     for (const DayResult& r : rows) {
         const std::string date = format_date(r.date);
         if (!r.skipped.empty()) {
@@ -164,6 +187,19 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
             continue;
         }
         const std::string filled = std::to_string(r.filled) + "/" + std::to_string(c.qty);
+        if (r.filled == 0) {  // possible with the book (no liquidity left); no price to compare
+            std::printf("%-10s  %11s  %6llu  %9s  %9s  %9s  %10s  %10s\n", date.c_str(), filled.c_str(),
+                        static_cast<unsigned long long>(r.orders), "-", format_price(r.bench.vwap).c_str(),
+                        format_price(r.bench.arrival_mid).c_str(), "no fills", "no fills");
+            std::printf("%-10s  ^ %llu risk rejects, %llu OMS anomalies, %llu orders unanswered at day end; "
+                        "left out of the mean\n",
+                        "", static_cast<unsigned long long>(r.risk_rejects),
+                        static_cast<unsigned long long>(r.anomalies), static_cast<unsigned long long>(r.unsettled));
+            total_orders += r.orders;
+            total_cancels += r.cancels;
+            total_cancelled_qty += r.cancelled_qty;
+            continue;
+        }
         std::printf("%-10s  %11s  %6llu  %9s  %9s  %9s  %+7.1f bp  %+7.1f bp\n", date.c_str(), filled.c_str(),
                     static_cast<unsigned long long>(r.orders), format_price(r.avg_px).c_str(),
                     format_price(r.bench.vwap).c_str(), format_price(r.bench.arrival_mid).c_str(), r.vs_vwap_bps,
@@ -177,6 +213,8 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
         sum_arrival += r.vs_arrival_bps;
         total_orders += r.orders;
         total_late += r.late_fills;
+        total_cancels += r.cancels;
+        total_cancelled_qty += r.cancelled_qty;
         ++counted;
     }
     if (counted > 0) {
@@ -187,6 +225,12 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
         std::printf("late fills: %llu of %llu orders filled on a later tick than the one they were decided on\n",
                     static_cast<unsigned long long>(total_late), static_cast<unsigned long long>(total_orders));
     }
+    if (total_cancels > 0) {  // only with the order book: the touch model always fills in full
+        std::printf("partial fills: %llu of %llu orders ran out of book liquidity; %lld shares cancelled "
+                    "(IOC remainder) and re-sent later by the schedule\n",
+                    static_cast<unsigned long long>(total_cancels), static_cast<unsigned long long>(total_orders),
+                    static_cast<long long>(total_cancelled_qty));
+    }
 }
 
 // Mean cost vs market VWAP of both algos, over the days where both ran.
@@ -195,7 +239,7 @@ void print_comparison(const std::vector<DayResult>& twap, const std::vector<DayR
     int n = 0;
     for (const DayResult& a : twap) {
         for (const DayResult& b : vwap) {
-            if (a.date == b.date && a.skipped.empty() && b.skipped.empty()) {
+            if (a.date == b.date && a.skipped.empty() && b.skipped.empty() && a.filled > 0 && b.filled > 0) {
                 t += a.vs_vwap_bps;
                 v += b.vs_vwap_bps;
                 ++n;
@@ -203,7 +247,7 @@ void print_comparison(const std::vector<DayResult>& twap, const std::vector<DayR
         }
     }
     if (n == 0) return;
-    std::printf("\n== TWAP vs VWAP on the %d day(s) both ran (cost vs market VWAP, lower is better)\n", n);
+    std::printf("\n== TWAP vs VWAP on the %d day(s) both ran (cost vs market VWAP, lower is better)\n", n);  // and both filled
     std::printf("TWAP %+.1f bp   VWAP %+.1f bp\n", t / n, v / n);
 }
 
@@ -229,10 +273,11 @@ std::vector<std::string> write_algo_results(const AlgoSession& s, const std::str
     for (std::size_t i = 0; i < s.algos().size(); ++i) {
         for (const DayResult& r : s.results(i)) {
             if (!r.skipped.empty()) continue;
-            char bps[64];
-            std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
+            char bps[64] = ",";  // no fills: no average price and no cost (empty fields)
+            if (r.filled > 0) std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
             days << algo_slug(s.algos()[i]) << ',' << format_date(r.date) << ',' << to_string(c.side) << ','
-                 << c.qty << ',' << r.filled << ',' << r.orders << ',' << format_price(r.avg_px) << ','
+                 << c.qty << ',' << r.filled << ',' << r.orders << ',' << (r.filled > 0 ? format_price(r.avg_px) : "")
+                 << ','
                  << format_price(r.bench.vwap) << ',' << format_price(r.bench.arrival_mid) << ',' << bps << ','
                  << r.late_fills << '\n';
         }

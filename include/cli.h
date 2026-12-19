@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <exception>
 #include <stdexcept>
+#include "matching_engine.h"
+
 #include <string>
 
 namespace oms::cli {
@@ -45,6 +47,29 @@ inline double probability(const std::string& s, const std::string& what) {
         throw std::invalid_argument(what + " needs a probability from 0 to 1, got '" + s + "'");
     }
     return v;
+}
+
+// Exchange model options, shared so mini_oms (in-process) and exchange parse them the same way.
+constexpr const char* kBookUsage = R"(exchange model:
+  --fill-model M     book | touch (default book). book: one shared limit order book with
+                     price-time priority and SYNTHETIC depth (a model, not market data).
+                     touch: the original model, every order fills in full at the touch
+                     (regression mode: reproduces the Phase 0 baseline exactly)
+  --tick-size N      price grid in paise; limit prices must be multiples (default 5)
+  --depth-levels N   synthetic levels per side, 0 = none (default 5)
+  --depth-bps N      each level holds N/100 % of the bar's volume (default 100 = 1%)
+  --depth-min N      minimum shares per synthetic level (default 100)
+)";
+
+// Consumes one exchange-model option. Returns false if `key` is not one of them.
+inline bool book_option(const std::string& key, const std::string& val, FillModel& model, BookConfig& b) {
+    if (key == "--fill-model") model = parse_fill_model(val);
+    else if (key == "--tick-size") b.tick_size = positive(val, key);
+    else if (key == "--depth-levels") b.depth_levels = static_cast<int>(integer(val, key, 0, 1'000));
+    else if (key == "--depth-bps") b.depth_bps = integer(val, key, 0, 10'000);
+    else if (key == "--depth-min") b.depth_min_qty = integer(val, key, 0, 1'000'000'000);
+    else return false;
+    return true;
 }
 
 }  // namespace oms::cli

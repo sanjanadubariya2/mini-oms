@@ -21,7 +21,7 @@
 
 namespace oms {
 
-constexpr std::uint8_t kOeVersion    = 1;
+constexpr std::uint8_t kOeVersion    = 2;  // 2: time in force; leaves qty + reason in reports
 constexpr std::size_t  kOeMaxMessage = 1'024;  // anything longer is a protocol error
 
 enum class OeType : std::uint8_t {
@@ -43,6 +43,7 @@ struct NewOrderMsg {
     OrderType     ord_type;
     std::int64_t  qty;
     std::int64_t  limit_px;
+    TimeInForce   tif;
 };
 
 struct ExecReportMsg {
@@ -52,11 +53,13 @@ struct ExecReportMsg {
     std::int64_t  last_qty;
     std::int64_t  last_px;
     std::int64_t  ts_ns;      // exchange time: the market tick the event happened on
+    std::int64_t  leaves_qty; // still open after this event
+    ExecReason    reason;     // Reject / Cancelled: why
 };
 #pragma pack(pop)
 
-static_assert(std::is_trivially_copyable_v<NewOrderMsg> && sizeof(NewOrderMsg) == 30);
-static_assert(std::is_trivially_copyable_v<ExecReportMsg> && sizeof(ExecReportMsg) == 37);
+static_assert(std::is_trivially_copyable_v<NewOrderMsg> && sizeof(NewOrderMsg) == 31);
+static_assert(std::is_trivially_copyable_v<ExecReportMsg> && sizeof(ExecReportMsg) == 46);
 
 NewOrderMsg encode_new_order(const Order& o);
 ExecReportMsg encode_exec_report(const ExecReport& r);

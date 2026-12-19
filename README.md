@@ -9,8 +9,9 @@ against the market and checks the C++ numbers independently.
 ```
 +------------- exchange process: ./build/exchange -------------------------+
 |  CSV replay -> UDP publisher              TCP order server -> matching   |
+|                                           one shared limit order book    |
 +-------+-------------------------------------------------^----------+-----+
-        | UDP, lines A + B                                | NewOrder | ACK / FILL / REJECT
+        | UDP, lines A + B                                | NewOrder | ACK / FILL / CANCELLED / REJECT
         v                                                 |          v
 +-------+----- mini_oms process: ./build/mini_oms --------+----------+-----+
 |  [1] Feed Handler -> [2] Strategy -> [3] Risk -> [4] Execution     |     |
@@ -25,23 +26,27 @@ against the market and checks the C++ numbers independently.
 
 Every day the stack buys 5,000 shares between 09:30 and 15:00 with each algorithm (7 trading days, 2026-12-10 to 12-18):
 
-- **858 child orders, all filled, with no rejects and no order-state errors.** `tools/analyze.py`
-  recomputes every benchmark and average fill price from the raw data and matches the C++ numbers
-  to the paisa.
-- **Cost vs market VWAP:** TWAP −3.3 bps (sd 2.0), VWAP −2.9 bps (sd 4.2) on the 6 days both ran.
-  The difference (+0.3 bps, t = 0.21) is far too small to detect in 6 days.
+- **858 child orders, all filled, with no rejects and no order-state errors**, against a shared limit
+  order book with synthetic depth (1,030 trades: some children fill across two price levels).
+  `tools/analyze.py` recomputes every benchmark and average fill price from the raw data and matches
+  the C++ numbers to the paisa.
+- **Cost vs market VWAP:** TWAP −3.2 bps (sd 2.0), VWAP −2.9 bps (sd 4.2) on the 6 days both ran.
+  The difference (+0.35 bps, t = 0.22) is far too small to detect in 6 days. With thinner synthetic depth
+  the cost rises by up to 0.7 bps (`results/analysis.md`).
 - **VWAP followed the market's volume curve less closely than TWAP** (6.8 vs 5.0 percentage points).
   Between 09:30 and 15:00, RELIANCE volume is close to flat apart from one-off spikes, and a 5-day
   average volume profile copies those spikes into the following days. See [Post-trade analysis](#post-trade-analysis).
-- **Latency:** tick-to-trade is **~180 ns** p50 in one process. With two processes over UDP and TCP it is
-  **~41 µs**, most of it in the kernel's TCP send. The trading loop makes **zero heap allocations**
-  once warmed up, and a test checks this.
+- **Latency:** tick-to-trade is **~150 ns** p50 / **~270 ns** p99 in one process with the original fill
+  model, and ~690 ns p50 with the order book (which rebuilds its synthetic depth on every tick). With two
+  processes over UDP and TCP it is **~32 µs**, most of it in the kernel's TCP send. The trading loop makes
+  **zero heap allocations** once warmed up and pre-faults its buffers; tests check both.
+- **Order book:** add 40 ns, cancel ~100 ns, market-order match ~116 ns per operation (`bench_book`, Release).
 
 ## Quick start (WSL / Linux)
 
 ```bash
 cmake -S . -B build && cmake --build build -j
-ctest --test-dir build --output-on-failure       # 15 test suites, no framework
+ctest --test-dir build --output-on-failure       # 17 test suites, no framework
 
 ./build/mini_oms                    # TWAP and VWAP, in one process
 python tools/analyze.py             # costs, charts -> results/analysis.md, results/plots/
@@ -53,6 +58,9 @@ More runs:
 ./build/mini_oms --algo vwap --side sell --qty 2000 --start 10:00 --end 14:00 --slice-min 15
 ./build/mini_oms --algo periodic    # the Phase 2 placeholder strategy (regression check)
 ./build/mini_oms --latency          # adds the latency table and results/latency.csv
+./build/mini_oms --fill-model touch # the original unlimited-liquidity model (regression mode)
+./build/mini_oms --depth-min 20 --depth-bps 0   # thinner synthetic depth: partial fills
+./build/bench_book                  # order book micro-benchmarks
 ./build/mini_oms --help
 ```
 
@@ -91,7 +99,7 @@ Yahoo keeps 1-minute bars for only about 7 days, so fetched CSVs are committed t
 
 | Box | File | Job |
 |-----|------|-----|
-| Exchange | `exchange_sim.h`, `order_server.h` | Fills orders at the touch, rests limit orders that don't cross; runs in-process or behind TCP |
+| Exchange | `matching_engine.h`, `order_book.h`, `order_server.h` | One shared price-time priority limit order book (market/limit, DAY/IOC/FOK, partial fills, cancels) with synthetic depth; `exchange_sim.h` keeps the original fill-at-touch model as `--fill-model touch`. Runs in-process or behind TCP |
 | 1 Feed Handler | `feed_handler.h` | Detects sequence gaps, drops stale or bad ticks, keeps `MarketState` |
 | 2 Strategy | `strategy.h` | Market state + position → `OrderIntent` |
 | 3 Pre-trade Risk | `risk.h` | Order size (fat finger), order value, worst-case position, kill switch that stays on once tripped |
@@ -146,20 +154,22 @@ With A/B lines together 3–8 are lost (seeds 1–3): the ticks dropped on *both
 ## Order entry (TCP)
 
 ```
-mini_oms pipeline ──TCP session──> OrderServer ─> ExchangeSim (per session) ─┐
-     OMS <──────── ACK / FILL / REJECT ──────────────────────────────────────┘
+mini_oms pipeline ──TCP session──> OrderServer ─> MatchingEngine (one book, all sessions) ─┐
+     OMS <──────── ACK / FILL / CANCELLED / REJECT ─────────────────────────────────────────┘
 ```
 
 - **Wire format** (`order_protocol.h`): binary, a fixed size per message type, each message starting with a
-  4-byte header whose `length` covers the whole message. `NewOrder` is 30 bytes, `ExecReport` 37.
+  4-byte header whose `length` covers the whole message. Version 2: `NewOrder` is 31 bytes (with
+  time in force), `ExecReport` 46 (with leaves quantity and a reject/cancel reason).
 - **Rebuilding messages from the stream**: TCP delivers bytes, not messages, so one read can hold half a
   message or several. `StreamDecoder` buffers bytes and hands out only whole messages. An impossible
   length or unknown version closes the connection, since the rest of the stream can't be trusted.
 - **TCP_NODELAY** on both ends: without it, Nagle's algorithm can hold back a 30-byte order
   while it waits to batch it with more data.
 - **One session per pipeline** (per algo per day): order ids are numbered per session, as on a real
-  exchange, so TWAP and VWAP can both start at 1. Each session has its own matching engine,
-  and its resting orders are cancelled when it disconnects.
+  exchange, so TWAP and VWAP can both start at 1. All sessions trade against **one shared book**
+  (they can trade with each other), and a session's resting orders are cancelled when it disconnects.
+  With `--fill-model touch` each session instead has its own fill-at-touch engine, as before Phase 1.
 - **Asynchronous reports**: an order's ACK and FILL arrive later and are picked up as soon as the socket is readable
   (the order sockets share the market-data `poll()`). Open orders count toward the strategy's
   progress and the risk limits, so nothing is sent twice. At the end of each day `Pipeline::settle()`
@@ -173,11 +183,13 @@ of latency. Share of orders filled late, measured on this machine (WSL2, loopbac
 
 | replay rate | time per tick | late fills |
 |------------:|--------------:|-----------:|
-| full speed  | ~0            | 100% (1 run in 3 aborts: known bug B6) |
-| 20,000/s    | 50 µs         | ~65%       |
-| 10,000/s    | 100 µs        | 30–46% over 5 runs |
-| 2,000/s     | 500 µs        | ~2%        |
-| 500/s       | 2 ms          | 1–58 orders of 858 (0.1–7%) over 6 runs |
+| full speed  | ~0            | 100% (some runs abort: known bug B6) |
+| 20,000/s    | 50 µs         | 61–68%     |
+| 10,000/s    | 100 µs        | 20–46% over 15 runs |
+| 2,000/s     | 500 µs        | 0–2%       |
+| 500/s       | 2 ms          | 0–58 orders of 858 (0–7%) |
+
+(Phase 0 and Phase 1 runs, both fill models. Late fills vary a lot from run to run on this VM.)
 
 ## Latency (`--latency`)
 
@@ -208,6 +220,13 @@ Measured on this machine (WSL2, RelWithDebInfo = `-O2 -g`), in nanoseconds, medi
 | order send | 60 | 610 | 22,700 | 60,000 |
 | tick-to-trade | 180 | 920 | 40,600 | 108,000 |
 | order round trip | 90 | 1,130 | 69,600 | 183,000 |
+
+**Upgrade Phase 1 update** (same machine, `results/analysis.md`):
+- With pre-faulted buffers, in-process tick-to-trade with `--fill-model touch` is p50 151 / p99 271 ns (was 921).
+  The old p99 was set by a handful of page faults: 8 deterministic ~2 µs faults per replay.
+- With the order book (default), it is p50 691 / p99 1,113 ns. The difference is the per-tick rebuild of the
+  synthetic depth, which in-process runs on the same path. Order send itself is p50 100 ns.
+- Two processes at 10k/s: tick-to-trade p50 ~32 µs, TCP send ~13–16 µs in both models.
 
 What the numbers say:
 
@@ -284,13 +303,20 @@ Data:
 - Yahoo reports the first bar of each day (09:15) with volume 0.
 
 Fill model:
-- Every order fills in full at the touch: there is no queue position, no market impact and no volume cap,
-  so a 5,000-share order costs the same as a 10-share one. Results compare *schedules* (when to
-  trade), not market impact.
-- The strategies only send market orders. The exchange supports resting limit orders, but no strategy uses them yet.
+- **The order book's depth is synthetic.** Minute bars have no order book, so on every tick the exchange
+  posts made-up liquidity around the bid/ask (default 5 levels per side, each `max(100 shares, 1% of the
+  bar's volume)`). It is a model, not historical depth, and results under it depend on its parameters
+  (see `results/analysis.md`).
+- Liquidity taken is back on the next tick: there is no lasting market impact. Resting orders have no
+  queue position against the (unknown) real queue and fill only when the price moves through them.
+- With the default depth, 5,000 shares a day in children of ~76 shares rarely exhausts the first level,
+  so costs are within 0.1 bp of the original fill-at-touch model. Thinner depth or larger orders show the difference.
+- The strategies only send market orders. The exchange supports resting limits, IOC and FOK, but no strategy uses them yet.
+- `--fill-model touch` keeps the original model (every order fills in full at the touch) as a regression
+  mode; it reproduces the Phase 0 results byte for byte.
 
 Not built:
-- Cancel/replace, order persistence and recovery after a crash, retransmission requests for lost UDP
+- A client cancel/replace message (the matching engine has the cancel primitive), order persistence and recovery after a crash, retransmission requests for lost UDP
   packets, more than one symbol, and multiple threads (each process is one thread).
 - Latency was measured in a WSL2 VM over loopback. It shows the shape of the costs (code vs kernel),
   not the absolute numbers a production server would achieve.
@@ -299,7 +325,8 @@ Not built:
 
 ```
 include/, src/   one header + source per box, plus the networking layer
-tests/           15 test executables (ctest), including real UDP/TCP over localhost
+tests/           17 test executables (ctest), including real UDP/TCP over localhost
+bench/           bench_book.cpp: order book micro-benchmarks
 tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
@@ -315,3 +342,5 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Phase 5: TCP order entry, one session per pipeline
 - [x] Phase 6: latency measurement
 - [x] Phase 7: post-trade analysis and write-up
+- [x] Upgrade Phase 0: audit and verified baseline (`docs/BASELINE.md`)
+- [x] Upgrade Phase 1: shared limit order book and matching engine (`IMPLEMENTATION_PROGRESS.md`)

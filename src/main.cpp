@@ -46,6 +46,8 @@ struct Options {
     std::string   algo     = "both";
     AlgoConfig    algo_cfg;
     bool          latency  = false;
+    FillModel     fill_model = FillModel::Book;  // in-process exchange model (--orders sim)
+    BookConfig    book;
 };
 
 constexpr const char* kUsage = R"(usage: mini_oms [options]
@@ -81,6 +83,8 @@ std::optional<Options> parse_args(int argc, char** argv) {
         const std::string key = argv[i];
         if (key == "-h" || key == "--help") {
             std::fputs(kUsage, stdout);
+            std::fputs(cli::kBookUsage, stdout);
+            std::fputs("                     (with --orders tcp the exchange's own --fill-model applies)\n", stdout);
             return std::nullopt;
         }
         if (key == "--latency") {  // a flag: takes no value
@@ -90,6 +94,7 @@ std::optional<Options> parse_args(int argc, char** argv) {
         if (i + 1 >= argc) throw std::invalid_argument("missing value for " + key);
         const std::string val = argv[++i];
 
+        if (cli::book_option(key, val, o.fill_model, o.book)) continue;
         if (key == "--feed") {
             if (val != "file" && val != "udp") throw std::invalid_argument("--feed must be file or udp");
             o.feed = val;
@@ -139,16 +144,40 @@ std::optional<Options> parse_args(int argc, char** argv) {
     return o;
 }
 
-// How each pipeline reaches the exchange. Empty = in-process ExchangeSim.
-GatewayFactory gateway_factory(const Options& o) {
-    if (o.orders != "tcp") return {};
-    const std::uint16_t port = o.order_port;
-    return [port] { return std::make_unique<TcpOrderGateway>("127.0.0.1", port); };
+// The in-process shared order book, if this run uses one (--orders sim --fill-model book).
+std::unique_ptr<MatchingEngine> make_engine(const Options& o) {
+    if (o.orders == "tcp" || o.fill_model != FillModel::Book) return nullptr;
+    return std::make_unique<MatchingEngine>(o.book);
+}
+
+// How each pipeline reaches the exchange:
+//   tcp                 a TcpOrderGateway per pipeline (the exchange process decides the model)
+//   sim + book          a BookGateway per pipeline, all sessions on one shared engine
+//   sim + touch         empty: each Pipeline builds its own ExchangeSim (the original model)
+GatewayFactory gateway_factory(const Options& o, MatchingEngine* engine) {
+    if (o.orders == "tcp") {
+        const std::uint16_t port = o.order_port;
+        return [port] { return std::make_unique<TcpOrderGateway>("127.0.0.1", port); };
+    }
+    if (engine) return [engine] { return std::make_unique<BookGateway>(*engine); };
+    return {};
 }
 
 std::string orders_label(const Options& o) {
     return o.orders == "tcp" ? "tcp 127.0.0.1:" + std::to_string(o.order_port) + ", one session per pipeline"
                              : "in-process simulator";
+}
+
+// Book mode only (touch-mode output stays byte-identical to the Phase 0 baseline).
+void print_engine(const MatchingEngine* e) {
+    if (!e) return;
+    const EngineStats& b = e->stats();
+    const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    std::printf("\n== exchange: %s\n", describe(e->config()).c_str());
+    std::printf("book  trades %llu  shares %lld (%lld against synthetic depth)  rejects %llu  cancels %llu"
+                "  (expired %llu, self-trade %llu)\n",
+                u(b.trades), static_cast<long long>(b.participant_qty), static_cast<long long>(b.synthetic_qty),
+                u(b.rejects), u(b.cancels), u(b.expired), u(b.self_trade_cancels));
 }
 
 // ---- market data source -----------------------------------------------------
@@ -216,7 +245,8 @@ void run_periodic(const Options& o) {
     l.max_loss = 10'000 * kPaisePerRupee;              // Rs 10,000
 
     PeriodicStrategy strategy(Side::Buy, 50, 10);  // 10 shares every 50 ticks
-    const GatewayFactory make_gateway = gateway_factory(o);
+    const std::unique_ptr<MatchingEngine> engine = make_engine(o);
+    const GatewayFactory make_gateway = gateway_factory(o, engine.get());
 
     std::unique_ptr<LatencyRecorder> latency;
     if (o.latency) latency = std::make_unique<LatencyRecorder>();
@@ -286,6 +316,7 @@ void run_periodic(const Options& o) {
                     rupees(avg_buy).c_str(), rupees(m.vwap()).c_str(), cost_bps(Side::Buy, avg_buy, m.vwap()));
     }
 
+    print_engine(engine.get());
     p.oms().write_fills_csv("results/fills.csv");
     std::printf("\nfills written to results/fills.csv\n");
     if (latency) report_latency(*latency);
@@ -298,7 +329,8 @@ void run_algos(const Options& o) {
     if (o.algo == "both" || o.algo == "twap") algos.push_back(Algo::Twap);
     if (o.algo == "both" || o.algo == "vwap") algos.push_back(Algo::Vwap);
 
-    AlgoSession session(o.algo_cfg, algos, gateway_factory(o));
+    const std::unique_ptr<MatchingEngine> engine = make_engine(o);
+    AlgoSession session(o.algo_cfg, algos, gateway_factory(o, engine.get()));
     std::unique_ptr<LatencyRecorder> latency;
     if (o.latency) {
         latency = std::make_unique<LatencyRecorder>();
@@ -320,6 +352,7 @@ void run_algos(const Options& o) {
     }
 
     print_algo_results(session);
+    print_engine(engine.get());
 
     const std::vector<std::string> written = write_algo_results(session, "results");
     std::printf("\nwritten: ");

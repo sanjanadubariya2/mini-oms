@@ -3,6 +3,13 @@
 namespace oms {
 
 void ExchangeSim::on_tick(const Tick& t) {
+    // Never trade on a tick the feed handler would reject: stale/duplicate seq, or a bad
+    // price (bug B1 - an ask of 0 used to make every resting buy "cross").
+    const SeqNum seq = t.seq;
+    const Price bid = t.bid, ask = t.ask, last = t.last;
+    if ((has_seq_ && seq <= last_seq_) || bid <= 0 || ask < bid || last <= 0) return;
+    has_seq_ = true;
+    last_seq_ = seq;
     has_market_ = true;
     bid_ = t.bid;
     ask_ = t.ask;

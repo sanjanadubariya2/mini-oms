@@ -116,9 +116,58 @@ void test_decode_checks_type_and_enums() {
     CHECK_THROWS(decode_new_order(*d.next()));
 }
 
+// Version 2 fields: time in force on orders; leaves qty and reason on reports.
+void test_v2_fields_round_trip() {
+    static_assert(sizeof(NewOrderMsg) == 31 && sizeof(ExecReportMsg) == 46);
+    CHECK(kOeVersion == 2);
+    StreamDecoder d;
+    Order o = order(9, Side::Buy, 100, 50'000);
+    o.tif = TimeInForce::Fok;
+    const auto a = bytes(encode_new_order(o));
+    d.feed(a.data(), a.size());
+    CHECK(decode_new_order(*d.next()).tif == TimeInForce::Fok);
+
+    ExecReport r{ExecType::Cancelled, 9, 40, 0, 123};
+    r.leaves_qty = 0;
+    r.reason = ExecReason::IocRemainder;
+    const auto b = bytes(encode_exec_report(r));
+    d.feed(b.data(), b.size());
+    const ExecReport back = decode_exec_report(*d.next());
+    CHECK(back.type == ExecType::Cancelled && back.last_qty == 40 && back.reason == ExecReason::IocRemainder);
+
+    ExecReport f{ExecType::Fill, 9, 60, 50'000, 124};
+    f.leaves_qty = 40;
+    const auto c = bytes(encode_exec_report(f));
+    d.feed(c.data(), c.size());
+    CHECK(decode_exec_report(*d.next()).leaves_qty == 40);
+}
+
+void test_v2_bad_enums_throw() {
+    StreamDecoder d;
+    NewOrderMsg bad_tif = encode_new_order(order(1, Side::Buy, 10));
+    std::memset(&bad_tif.tif, 9, 1);
+    const auto a = bytes(bad_tif);
+    d.feed(a.data(), a.size());
+    CHECK_THROWS(decode_new_order(*d.next()));
+
+    ExecReportMsg bad_reason = encode_exec_report(ExecReport{ExecType::Reject, 1, 0, 0, 0});
+    std::memset(&bad_reason.reason, 200, 1);
+    const auto b = bytes(bad_reason);
+    d.feed(b.data(), b.size());
+    CHECK_THROWS(decode_exec_report(*d.next()));
+
+    ExecReportMsg bad_type = encode_exec_report(ExecReport{ExecType::Reject, 1, 0, 0, 0});
+    std::memset(&bad_type.exec_type, 9, 1);
+    const auto c = bytes(bad_type);
+    d.feed(c.data(), c.size());
+    CHECK_THROWS(decode_exec_report(*d.next()));
+}
+
 }  // namespace
 
 int main() {
+    test_v2_fields_round_trip();
+    test_v2_bad_enums_throw();
     test_round_trip();
     test_one_byte_at_a_time();
     test_many_messages_in_one_read();

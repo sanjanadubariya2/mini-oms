@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "prefault.h"
 
 #include "exchange_sim.h"
 
@@ -20,9 +21,13 @@ Pipeline::Pipeline(Strategy& strategy, RiskLimits limits, std::unique_ptr<OrderG
 }
 
 void Pipeline::reserve(std::size_t max_orders) {
-    oms_.reserve(max_orders);
-    sent_ns_.reserve(max_orders);
-    reports_.reserve(1'024);  // reports picked up in one go; more than this only grows the buffer once
+    // Up to 4 fills per order on average before the fill log grows: the touch model fills
+    // each order once; the book can split a child across levels and ticks.
+    oms_.reserve(max_orders, 4 * max_orders);
+    // Reserved and pre-faulted (prefault.h), so the first write to each page does not happen
+    // on the hot path.
+    prefault(sent_ns_, max_orders);
+    prefault(reports_, 1'024);  // reports picked up in one go; more than this only grows the buffer once
 }
 
 void Pipeline::run(const std::vector<Tick>& ticks) {

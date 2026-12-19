@@ -2,16 +2,27 @@
 # Reproducible baseline: builds three configurations, runs every test suite, captures the
 # deterministic outputs, and repeats the latency / packet-loss / late-fill measurements.
 #
-#   bash tools/run_baseline.sh            # from the project root, in WSL/Linux
-#   REPS=5 bash tools/run_baseline.sh     # repetitions per timing measurement (default 5)
+#   bash tools/run_baseline.sh                       # from the project root, in WSL/Linux
+#   REPS=5 bash tools/run_baseline.sh                # repetitions per timing measurement (default 5)
+#   FILL_MODEL=book OUT=results/phase1/book bash tools/run_baseline.sh
 #
-# Writes results/baseline/ (raw outputs + summary.md). Runs the programs in a scratch
-# directory, so the committed results/ files are not touched.
+# FILL_MODEL: touch (default: the Phase 0 fill model) or book (the limit order book).
+# OUT: where raw outputs + summary.md go (default results/runs/$FILL_MODEL). results/baseline/
+# is the frozen Phase 0 reference; this script refuses to overwrite it. Runs the programs in
+# a scratch directory, so the committed results/ files are not touched.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT=$ROOT/results/baseline
+FILL_MODEL=${FILL_MODEL:-touch}
+OUT=${OUT:-$ROOT/results/runs/$FILL_MODEL}
+case $OUT in /*) ;; *) OUT=$ROOT/$OUT ;; esac
 REPS=${REPS:-5}
+REF=$ROOT/results/baseline/deterministic/SHA256SUMS   # Phase 0, touch model
+if [ "$(cd "$(dirname "$OUT")" 2>/dev/null && pwd)/$(basename "$OUT")" = "$ROOT/results/baseline" ]; then
+  echo "refusing to overwrite the frozen Phase 0 baseline in results/baseline" >&2; exit 2
+fi
+case $FILL_MODEL in touch|book) ;; *) echo "FILL_MODEL must be touch or book" >&2; exit 2 ;; esac
+FM="--fill-model $FILL_MODEL"
 
 RUN=$(mktemp -d)
 trap 'rm -rf "$RUN"' EXIT
@@ -38,6 +49,7 @@ log() { printf '\n### %s\n' "$*"; }
   echo "compiler:  $(g++ --version | head -1)"
   echo "cmake:     $(cmake --version | head -1)"
   echo "reps:      $REPS"
+  echo "fill model: $FILL_MODEL"
 } > "$OUT/environment.txt"
 cat "$OUT/environment.txt"
 
@@ -59,15 +71,15 @@ run_in() { local cfg=$1; shift; (cd "$RUN" && mkdir -p results && "$ROOT/${DIR[$
 # ---------------------------------------------------------------- deterministic outputs
 log "deterministic replay (file feed, in-process exchange)"
 D=$OUT/deterministic
-run_in RelWithDebInfo mini_oms > "$D/twap_vwap_stdout.txt"
+run_in RelWithDebInfo mini_oms $FM > "$D/twap_vwap_stdout.txt"
 cp "$RUN"/results/{algo_days.csv,fills_twap.csv,fills_vwap.csv} "$D/"
-run_in RelWithDebInfo mini_oms --algo periodic > "$D/periodic_stdout.txt"
+run_in RelWithDebInfo mini_oms $FM --algo periodic > "$D/periodic_stdout.txt"
 cp "$RUN/results/fills.csv" "$D/fills_periodic.csv"
 (cd "$D" && sha256sum ./*.txt ./*.csv > SHA256SUMS)
 
 for cfg in "${CONFIGS[@]}"; do
   for i in 1 2; do
-    run_in "$cfg" mini_oms > "$RUN/again.txt"
+    run_in "$cfg" mini_oms $FM > "$RUN/again.txt"
     if cmp -s "$RUN/again.txt" "$D/twap_vwap_stdout.txt" && cmp -s "$RUN/results/fills_twap.csv" "$D/fills_twap.csv" \
        && cmp -s "$RUN/results/fills_vwap.csv" "$D/fills_vwap.csv"; then
       echo "$cfg run $i: identical" | tee -a "$D/replay_check.txt"
@@ -76,18 +88,26 @@ for cfg in "${CONFIGS[@]}"; do
     fi
   done
 done
+if [ "$FILL_MODEL" = touch ]; then
+# the frozen Phase 0 outputs, byte for byte
+if (cd "$D" && sha256sum -c --quiet "$REF") > /dev/null 2>&1; then
+  echo "matches the Phase 0 baseline checksums (results/baseline)" | tee -a "$D/replay_check.txt"
+else
+  echo "DIFFERS from the Phase 0 baseline checksums (results/baseline)" | tee -a "$D/replay_check.txt"
+fi
 # the committed reference from Phase 3 (CRLF, no final newline in the original)
 if diff --strip-trailing-cr <(cat "$ROOT/results/phase3.txt"; echo) "$D/twap_vwap_stdout.txt" > /dev/null; then
   echo "matches results/phase3.txt" | tee -a "$D/replay_check.txt"
 else
   echo "DIFFERS from results/phase3.txt" | tee -a "$D/replay_check.txt"
 fi
+fi
 
 # ---------------------------------------------------------------- in-process latency
 for cfg in "${CONFIGS[@]}"; do
   log "in-process latency: $cfg x $REPS"
   for i in $(seq "$REPS"); do
-    run_in "$cfg" mini_oms --latency > /dev/null
+    run_in "$cfg" mini_oms $FM --latency > /dev/null
     cp "$RUN/results/latency.csv" "$OUT/latency/inproc_${cfg}_$i.csv"
   done
 done
@@ -100,7 +120,7 @@ net_run() {
       > "$OUT/net/$name.txt" 2>&1) &
   local trader=$!
   sleep 0.5
-  (cd "$RUN" && timeout 120 "$ROOT/build/exchange" --rate "$rate" $ex > "$OUT/net/${name}_exchange.txt" 2>&1)
+  (cd "$RUN" && timeout 120 "$ROOT/build/exchange" $FM --rate "$rate" $ex > "$OUT/net/${name}_exchange.txt" 2>&1)
   wait "$trader"
   [ -f "$RUN/results/latency.csv" ] && mv "$RUN/results/latency.csv" "$OUT/net/${name}_latency.csv"
   printf '%-22s %s | %s\n' "$name" "$(grep -h '^feed' "$OUT/net/$name.txt")" \

@@ -45,6 +45,8 @@ struct Options {
     long long     seed       = 1;
     std::uint16_t order_port = 31001;   // 0 = no order entry
     int           linger_sec = 5;
+    FillModel     fill_model = FillModel::Book;
+    BookConfig    book;
 };
 
 constexpr const char* kUsage = R"(usage: exchange [options]
@@ -69,11 +71,13 @@ std::optional<Options> parse_args(int argc, char** argv) {
         const std::string key = argv[i];
         if (key == "-h" || key == "--help") {
             std::fputs(kUsage, stdout);
+            std::fputs(cli::kBookUsage, stdout);
             return std::nullopt;
         }
         if (i + 1 >= argc) throw std::invalid_argument("missing value for " + key);
         const std::string val = argv[++i];
 
+        if (cli::book_option(key, val, o.fill_model, o.book)) continue;
         if (key == "--data") o.data = val;
         else if (key == "--host") o.host = val;
         else if (key == "--port-a") o.port_a = cli::port(val, key);
@@ -112,13 +116,18 @@ int main(int argc, char** argv) {
         MdPublisher pub(lines, static_cast<std::uint64_t>(o.seed));
 
         std::unique_ptr<OrderServer> server;
-        if (o.order_port != 0) server = std::make_unique<OrderServer>(o.order_port);
+        if (o.order_port != 0) server = std::make_unique<OrderServer>(o.order_port, "127.0.0.1", o.fill_model, o.book);
 
         std::printf("market data  %zu ticks from %s to %s:%u%s at %s\n", ticks.size(), o.data.c_str(),
                     o.host.c_str(), o.port_a, o.port_b ? (" and :" + std::to_string(o.port_b)).c_str() : "",
                     o.rate ? (std::to_string(o.rate) + " ticks/s").c_str() : "full speed");
         std::printf("order entry  %s\n",
                     server ? ("tcp 127.0.0.1:" + std::to_string(o.order_port)).c_str() : "off");
+        if (server) {
+            std::printf("fill model   %s\n", o.fill_model == FillModel::Book
+                                                  ? describe(o.book).c_str()
+                                                  : "touch: every order fills in full at the touch, one engine per session");
+        }
         std::fflush(stdout);
 
         // Pace against an absolute schedule so jitter doesn't accumulate.
@@ -154,6 +163,14 @@ int main(int argc, char** argv) {
             std::printf("  order entry  sessions %llu  orders %llu  fills %llu  rejects %llu  protocol errors %llu%s\n",
                         u(s.sessions_opened), u(s.orders), u(s.fills), u(s.rejects), u(s.protocol_errors),
                         server->sessions() ? "  (some sessions still connected at exit)" : "");
+            if (const MatchingEngine* e = server->engine()) {
+                const EngineStats& b = e->stats();
+                std::printf("  book         trades %llu  participant shares %lld (vs synthetic depth %lld)  cancels %llu"
+                            "  expired %llu  self-trade cancels %llu  orders in book at exit (incl. synthetic) %zu\n",
+                            u(b.trades), static_cast<long long>(b.participant_qty),
+                            static_cast<long long>(b.synthetic_qty), u(b.cancels), u(b.expired),
+                            u(b.self_trade_cancels), e->book().orders());
+            }
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

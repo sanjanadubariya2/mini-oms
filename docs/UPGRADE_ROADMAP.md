@@ -10,8 +10,8 @@ step by step), **P** = plausible, not demonstrated.
 
 | id | where | problem | trigger | impact | how verified | fix in |
 |---|---|---|---|---|---|---|
-| B1 | `pipeline.cpp:122` | `gateway_->on_market_tick(t)` runs **before** `FeedHandler` validates the tick | a crossed/zero-price or stale tick, e.g. `ask = 0` | in-process `ExchangeSim` takes the bad price; with `ask = 0` every resting buy limit "crosses" and fills | C (latent: CSV ticks are clean and algos use market orders only) | Phase 1 |
-| B2 | `exchange_sim.cpp:24-41` | duplicate `cl_ord_id` (and id 0) accepted | two `NewOrder` with the same id | both ACKed and filled; cancel-by-id would be ambiguous | C | Phase 1 |
+| B1 | `pipeline.cpp:122` | `gateway_->on_market_tick(t)` runs **before** `FeedHandler` validates the tick | a crossed/zero-price or stale tick, e.g. `ask = 0` | in-process `ExchangeSim` takes the bad price; with `ask = 0` every resting buy limit "crosses" and fills | C (latent: CSV ticks are clean and algos use market orders only) | **fixed in Phase 1**: `ExchangeSim` and `MatchingEngine` ignore stale seqs and bad prices; tests `exchange_sim`, `matching_engine` |
+| B2 | `exchange_sim.cpp:24-41` | duplicate `cl_ord_id` (and id 0) accepted | two `NewOrder` with the same id | both ACKed and filled; cancel-by-id would be ambiguous | C | **fixed in Phase 1 (book mode)**: REJECT `DuplicateId` per session per trading day; test `matching_engine`. The touch regression mode keeps the old behaviour on purpose (byte-identical baseline) |
 | B3 | `risk.cpp:33-36` | notional of a limit order is priced at `limit_px`, but a marketable limit fills at the touch; no price band | sell limit at Rs 0.01 for 1,000 sh | notional check passes at Rs 10, while the order executes at about Rs 1,250 a share | C | Phase 3 |
 | B4 | `tcp_gateway.cpp:11-13`, `execution.cpp:7` | `send_order` throws when the connection is closed or `send` fails. The OMS has already registered the order as NEW | exchange closes a session mid-day | exception unwinds through `MdReceiver::run`, ending the run with OMS state inconsistent | C | Phase 2 |
 | B5 | `tcp.cpp:110-117` | `send_all` blocks in `poll(…, 5000)` on `EAGAIN`; a `poll` interrupted by a signal (`EINTR`) is treated as a timeout | a client that stops reading its socket | the single-threaded exchange stalls every session and the UDP feed for up to 5 s per flush | C | Phase 2 |
@@ -37,17 +37,17 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 
 ## 2. Technical debt and missing functionality
 
-**Exchange model** (blocks a realistic simulator; Phase 1):
+**Exchange model** (Phase 1 addressed the first three points in `--fill-model book`; they remain true of the `touch` regression mode):
 - Unlimited liquidity: every order fills in full at the touch. There's no depth, no queue position and no partial fills.
 - `ExchangeSim::resting_` is a `std::vector` scanned on every tick (O(n)). It has no id index and no cancel.
 - One `ExchangeSim` per TCP session: sessions never trade with each other or share a book.
 - `Tick` carries no bid/ask sizes, so any depth has to be synthetic.
 
 **Protocol and order model** (Phases 1–2):
-- Execution reports: `ExecType` has only ACK/FILL/REJECT, with no CANCELLED/EXPIRED or cancel-reject.
-- `ExecReport` / `ExecReportMsg` carry no `leaves_qty`, `cum_qty`, exchange order id, exec id, reject reason or event sequence number.
-- Messages: there is no cancel or replace request, no logon, heartbeat or sequence numbers, and no time-in-force.
-- Order state: `OrderStatus` has no CANCELLED/EXPIRED. Only REJECT releases open quantity in the OMS.
+- Execution reports: ~~no CANCELLED~~ (Phase 1 added CANCELLED with a reason, incl. `Expired`); still no cancel-reject.
+- `ExecReport` / `ExecReportMsg`: Phase 1 added `leaves_qty` and a reason code. Still no `cum_qty`, exchange order id, exec id or event sequence number.
+- Messages: there is no cancel or replace request, no logon, heartbeat or sequence numbers. Time-in-force was added in Phase 1 (DAY/IOC/FOK).
+- Order state: Phase 1 added CANCELLED (releases the open remainder). The engine has a cancel primitive (`MatchingEngine::cancel_order`), but no client cancel message on the wire yet.
   A partially filled market order with no cancel would stay open forever, which inflates `open_*_qty` and stalls the schedule.
 - Error handling: the gateway throws instead of reporting a disconnect, and the exchange has blocking sends (B4–B6).
 
@@ -70,12 +70,12 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 | phase | scope | status |
 |---|---|---|
 | 0 | Audit, verified baseline, documentation | **done** (this audit) |
-| 1 | **Deterministic limit order book and matching engine**: price-time priority, market/limit, multi-level sweeps, partial fills, cancel by id, time-in-force, synthetic depth model, original fill model kept as a regression mode; fixes B1, B2 | **assigned, next** |
-| 2 | *Proposed:* order-entry protocol v2: cancel/replace messages, CANCELLED/EXPIRED reports with `leaves_qty`/`cum_qty`, reject reasons, session logon/heartbeat/sequence numbers; non-blocking send queue on the exchange; fixes B4, B5, B6 | proposed |
+| 1 | **Deterministic limit order book and matching engine**: price-time priority, market/limit, multi-level sweeps, partial fills, cancel by id, time-in-force, synthetic depth model, original fill model kept as a regression mode; fixes B1, B2 | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md |
+| 2 | *Proposed:* order-entry protocol v3: cancel/replace messages and cancel-reject (the engine primitive exists), `cum_qty`/exchange order id, session logon/heartbeat/sequence numbers; non-blocking send queue on the exchange; fixes B4, B5, B6 | proposed |
 | 3 | *Proposed:* risk upgrades: price bands, notional at max(limit, touch), cancel-all on kill switch, order-rate throttle; fixes B3 | proposed |
 | 4 | *Proposed:* feed robustness: sequence window, hard hold bound, per-line RNG, allocation-free pending buffer, snapshot recovery; fixes B7, B8 | proposed |
 | 5 | *Proposed:* threading: feed thread → strategy thread over a lock-free SPSC ring, core pinning, before/after latency | proposed |
-| 6 | *Proposed:* passive and participation algos: limit orders resting in the book, POV, end-of-window urgency (P5) | proposed |
+| 6 | *Proposed:* passive and participation algos: limit orders resting in the book, POV, end-of-window urgency (P5). Needs a better passive-fill model than Phase 1's (no queue position, no trade-through volume) | proposed |
 
 Later phases are proposals only. Each phase is scoped when it is assigned, and each must re-run
 `tools/run_baseline.sh` and compare against [BASELINE.md](BASELINE.md).

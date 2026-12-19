@@ -1,4 +1,5 @@
 #include "oms.h"
+#include "prefault.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -9,9 +10,12 @@
 
 namespace oms {
 
-void OMS::reserve(std::size_t orders) {
-    orders_.reserve(orders);
-    fills_.reserve(orders);
+void OMS::reserve(std::size_t orders, std::size_t fills) {
+    // Reserved and pre-faulted (prefault.h): the first write to a fresh page costs a page
+    // fault (~2 us measured on WSL2), and without this it would land on whichever order first
+    // crosses a 4 KiB boundary.
+    prefault(orders_, orders);
+    prefault(fills_, fills == 0 ? orders : fills);
 }
 
 const Order& OMS::on_new_order(const OrderIntent& intent, TimestampNs now) {
@@ -21,6 +25,7 @@ const Order& OMS::on_new_order(const OrderIntent& intent, TimestampNs now) {
     o.type = intent.type;
     o.qty = intent.qty;
     o.limit_px = intent.limit_px;
+    o.tif = intent.tif;
     o.status = OrderStatus::New;
     o.created_ns = now;
 
@@ -47,6 +52,20 @@ void OMS::on_exec_report(const ExecReport& r) {
             open_qty(o.side) -= o.remaining();  // release what will now never fill
             o.status = OrderStatus::Rejected;
             ++stats_.rejects;
+            return;
+
+        case ExecType::Cancelled:
+            // The exchange gave up on the rest of the order (IOC remainder, FOK, cancel,
+            // expiry, disconnect). last_qty is the cancelled quantity: it must be exactly
+            // what the OMS still thinks is open, or the two sides disagree.
+            if (o.status != OrderStatus::Acked && o.status != OrderStatus::PartiallyFilled) {
+                return anomaly("CANCELLED for an order that is not ACKED / PARTIALLY_FILLED", r);
+            }
+            if (r.last_qty != o.remaining()) return anomaly("CANCELLED qty differs from the open quantity", r);
+            open_qty(o.side) -= o.remaining();  // release what will now never fill
+            o.status = OrderStatus::Cancelled;
+            ++stats_.cancels;
+            stats_.cancelled_qty += r.last_qty;
             return;
 
         case ExecType::Fill: {

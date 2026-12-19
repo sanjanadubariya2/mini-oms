@@ -52,6 +52,8 @@ struct DayResult {
     std::uint64_t     anomalies    = 0;
     std::uint64_t     late_fills   = 0;  // orders filled on a later tick than decided (network latency)
     std::uint64_t     unsettled    = 0;  // orders still open at the end of the day
+    std::uint64_t     cancels       = 0;  // orders whose remainder the exchange cancelled (book model)
+    Qty               cancelled_qty = 0;
     std::vector<Fill> fills;
 };
 

@@ -1,0 +1,7 @@
+stage,count,p50_ns,p90_ns,p99_ns,p999_ns,max_ns,mean_ns
+feed handler,4875,30,30,31,70,8326,28
+strategy,4875,30,50,60,140,17474,40
+risk check,858,30,30,31,70,70,27
+order send,858,60,70,180,9900,9900,77
+tick-to-trade,858,181,200,320,10010,10010,200
+order round trip,858,90,100,220,9960,9960,107

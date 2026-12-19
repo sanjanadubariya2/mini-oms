@@ -1,6 +1,7 @@
 // AlgoSession: per-day pipelines driven by a tick stream.
 
 #include "check.h"
+#include "matching_engine.h"
 #include "session.h"
 #include "time_util.h"
 
@@ -83,9 +84,55 @@ void test_day_without_window_ticks_is_skipped() {
     CHECK(s.results(0)[0].skipped == "no ticks in the window");
 }
 
+// Two identical TWAPs on one thin shared book: each bucket's first child takes the only
+// level, the second runs short and retries. Which pipeline acts first on a tick varies, so
+// neither is always the one left short. Run twice: same replay, same result.
+std::vector<DayResult> two_twaps_on_a_thin_book(std::vector<DayResult>* second) {
+    BookConfig b;
+    b.depth_levels = 1;
+    b.depth_bps = 0;
+    b.depth_min_qty = 100;
+    MatchingEngine engine(b);
+    AlgoSession s(config(), {Algo::Twap, Algo::Twap}, [&] { return std::make_unique<BookGateway>(engine); });
+    for (const Tick& t : synthetic_days(4)) s.on_tick(t);
+    s.finish();
+    *second = s.results(1);
+    return s.results(0);
+}
+
+void test_shared_book_competition_is_shared_out() {
+    std::vector<DayResult> b1, b2;
+    const std::vector<DayResult> a1 = two_twaps_on_a_thin_book(&b1);
+    const std::vector<DayResult> a2 = two_twaps_on_a_thin_book(&b2);
+    std::uint64_t short_a = 0, short_b = 0;
+    for (std::size_t d = 0; d < a1.size(); ++d) {
+        CHECK(a1[d].filled == 1'000 && b1[d].filled == 1'000);  // both still complete
+        CHECK(a1[d].avg_px == a2[d].avg_px && b1[d].avg_px == b2[d].avg_px);  // deterministic
+        CHECK(a1[d].cancels == a2[d].cancels && b1[d].cancels == b2[d].cancels);
+        short_a += a1[d].cancels;
+        short_b += b1[d].cancels;
+    }
+    CHECK(short_a > 0 && short_b > 0);  // the first pipeline does not always win
+}
+
+// No liquidity at all: the day has orders but no fills, which is reported as such
+// (no average price, left out of the means) rather than as a price of zero.
+void test_day_without_fills() {
+    BookConfig b;
+    b.depth_levels = 0;  // nobody to trade with
+    MatchingEngine engine(b);
+    AlgoSession s(config(), {Algo::Twap}, [&] { return std::make_unique<BookGateway>(engine); });
+    for (const Tick& t : synthetic_days(1)) s.on_tick(t);
+    s.finish();
+    const DayResult& r = s.results(0)[0];
+    CHECK(r.skipped.empty() && r.filled == 0 && r.orders > 0 && r.cancels == r.orders && r.avg_px == 0);
+}
+
 }  // namespace
 
 int main() {
+    test_shared_book_competition_is_shared_out();
+    test_day_without_fills();
     test_one_result_per_algo_per_day();
     test_vwap_front_loads_when_mornings_are_busy();
     test_day_without_window_ticks_is_skipped();

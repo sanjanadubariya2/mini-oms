@@ -35,7 +35,8 @@ public:
     Pipeline(const Pipeline&) = delete;             // Execution holds references
     Pipeline& operator=(const Pipeline&) = delete;  // into this object
 
-    // Space for this many orders, so the hot path never allocates.
+    // Space for this many orders, allocated and pre-faulted, so the hot path neither allocates
+    // nor page-faults. Call before the first tick.
     void reserve(std::size_t max_orders);
 
     // Times every stage into `recorder` (nullptr = no timing, no clock reads).

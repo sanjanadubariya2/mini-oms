@@ -177,3 +177,112 @@ output is byte-identical across repeat runs and -O0/-O2/-O3, and a SHA-256 file 
 - **Never block in a single-threaded event loop (B5).** One client that stops reading could stall the whole exchange for 5 s.
 - **Lifecycle races (B6).** The exchange exited when no session was connected, between one day's session and the next.
   It was reproduced 1 time in 3, only at full speed.
+
+## Upgrade Phase 1: the limit order book (concepts to explain)
+
+Everything here is the *simulated* exchange in this repo. Say so in the interview: "I built a price-time priority
+book; the depth other traders would provide is a model, because minute bars have no order book."
+
+**What is price-time priority?**
+Better price first; at the same price, earlier order first. A buy at 1319.10 trades before a buy at 1319.05; two
+buys at 1319.05 trade in arrival order. The trade happens at the **resting (maker) order's price**: an aggressive
+buy limit at 1320 that meets an ask at 1319.05 pays 1319.05. Most equity exchanges, NSE's included, match like this
+at their core, with many extra rules around it that this simulator does not have.
+
+**Walk me through matching a market buy for 250 shares.**
+Look at the best ask level (`asks_.begin()`). Walk its FIFO from the head: each order gives
+`min(its leaves, what I still need)` at its price. A filled maker is unlinked and its slot freed; an emptied level
+is erased and the walk moves to the next ask. Stop when filled or the book is empty. A market order never rests,
+so anything left is cancelled (IOC remainder) and reported as CANCELLED with the quantity.
+
+**Why `std::map` for price levels and not `unordered_map`?**
+Matching needs levels *in price order*: best first, then next best. `unordered_map` has O(1) lookup but no order,
+so finding the next best price is a scan. `std::map` gives `begin()` = best price in O(1), insert in O(log L), and
+**stable nodes**: a pointer to a level stays valid until that level is erased. I store that `Level*` in each order's
+slot, so cancelling never searches the tree. L is small here (about 10 synthetic levels plus participants), so
+log L is 3–4 comparisons.
+
+**What would you use in a real low-latency engine?**
+Usually a flat array "ladder" indexed by `(price − base) / tick`: O(1) everything, cache-friendly, no tree. It
+needs a bounded price band and recentring when the price drifts. I chose the map because the price moves ~5% over
+my week of data and correctness came first; the benchmark gives the numbers to argue about. Mention you'd measure
+before switching.
+
+**Why an intrusive linked list per level instead of `std::deque` or `std::list`?**
+- `deque`: O(1) at the ends, but cancelling from the middle is O(n).
+- `list`: O(1) cancel with a saved iterator, but one heap allocation per order.
+- Intrusive list: `prev`/`next` live inside the order's slot in a preallocated `vector`, so add/cancel are O(1) with no
+  allocation, and freed slots are reused via a free list.
+
+**What is a generational id?**
+Order id = `(generation << 32) | (slot + 1)`. Lookup is an array index plus one compare. When a slot is freed its
+generation increments, so a stale id (an old order whose slot now holds a new order) fails the check instead of
+cancelling someone else's order. It's the ABA problem solved without a hash map.
+
+**Iterator invalidation: what can go wrong?**
+- `std::map`: erasing a level invalidates only iterators/pointers to *that* level. Others are untouched.
+- `std::vector`: growing it reallocates and invalidates **all** references. So the book holds *indices* into `slots_`,
+  never references, across any call that can add an order, and reserves capacity up front.
+- A classic bug: erasing from a map while iterating it. The sweep takes `begin()` afresh after each erase.
+
+**How did you keep it allocation-free?**
+`std::pmr`: a `monotonic_buffer_resource` over one preallocated buffer, with an `unsynchronized_pool_resource` on
+top that recycles freed map nodes. Order slots, outboxes and scratch vectors are reserved. A test replaces global
+`operator new` and proves zero allocations over thousands of orders after warm-up. It caught a real case: the OMS
+fill log was sized at one fill per order, but on a book one order can fill in several pieces.
+
+**DAY, IOC, FOK?**
+- DAY: rests until filled, cancelled, or the trading day ends (expired at the first tick of a new date).
+- IOC (immediate or cancel): trade what you can now, cancel the rest. Market orders here are treated as IOC.
+- FOK (fill or kill): all of it now, or nothing. Checked with a read-only pre-walk (`fillable`) before trading, so
+  a FOK never partially fills.
+
+**What is self-trade prevention?**
+A firm must not trade with itself (it creates fake volume and can be manipulation). If a session's incoming order
+would hit its own resting order, the engine cancels the resting one and continues. Real exchanges offer several
+policies (cancel newest, cancel oldest, cancel both); this one implements cancel-resting only.
+
+**Why checked arithmetic, when the numbers are small?**
+`price × qty` in paise is an `int64`. Rs 1 crore × 1 crore shares would overflow, and signed overflow is undefined
+behaviour in C++. The engine rejects any order whose worst-case notional would not fit (`__builtin_mul_overflow`),
+so every multiplication after validation is safe. The constructor also checks that the configured maximums fit.
+
+**How does the synthetic liquidity work, and what's wrong with it?**
+Every tick, the engine removes last tick's synthetic orders and posts 5 levels per side from the tick's bid/ask,
+each `max(100, 1% of the bar's volume)` shares. Weaknesses to admit:
+- It's invented: real depth varies by time of day and reacts to your orders.
+- No persistent impact: liquidity you take reappears on the next tick.
+- No queue position: a passive order fills only when the price moves through it, never by trading volume at its price.
+- Results move with the parameters, so I report a sensitivity table rather than one number.
+
+**What changed when two algos shared one book?**
+They compete for the same liquidity on the same tick. The first version always ran TWAP before VWAP, so on a thin
+book TWAP took everything. Now the first mover per tick comes from a hash of the tick's sequence number:
+deterministic (same replay, same result) and fair over time. A plain alternation would have been unfair, because a
+5-minute bucket with an even number of ticks would give every bucket start to the same algo. The new test proves
+the fix: it fails with the old fixed order.
+
+**Why keep the old fill model?**
+Regression safety. `--fill-model touch` reproduces the Phase 0 outputs byte for byte (checked by SHA-256). If a
+result changes under `book`, I know it's the model, not a refactoring bug.
+
+**A regression the benchmark caught: one byte, one page fault.**
+Adding `tif` (1 byte) grew `Order` from 56 to 64 bytes because of alignment padding. 64 × 64 = 4,096, so each
+pipeline's 64th order of the day now started a fresh 4 KiB page, and the first write to a fresh page is a page fault
+(~2 µs on WSL2). Order-send p99 went from ~0.6 to ~1.8 µs in touch mode, with p50 unchanged. To find it:
+- I built the old commit and the new code, and ran them back to back on the same machine, to rule out machine drift.
+- I dumped every sample: 8 → 13 slow orders, at the **same order indices every run**. Deterministic outliers point to
+  memory, not scheduling.
+- I worked out the struct sizes, which gave the page arithmetic.
+
+The fix is standard low-latency practice: **pre-fault** reserved memory at day start, so every page is mapped
+before trading. My first attempt (`resize()` then `clear()`) fixed the OMS but **not** the order book: the
+benchmark still showed one slow `add` every ~46 calls, which is one per page of 88-byte slots. The likely cause: freshly
+mapped pages already read as zero, so zero-filling them can be optimised away and then no page is ever touched (I
+measured the effect but did not confirm the exact mechanism in the generated code). The reliable version (`include/prefault.h`)
+writes one byte per page through a `volatile` pointer. A test counts minor faults with `getrusage`: filling 8 MiB
+takes 2,048 faults after `reserve()` and 0 after `prefault()`. Lessons:
+- `reserve()` gives you address space, not resident memory.
+- "I fixed it" needs a measurement that would show it isn't fixed.
+- p99 over 858 samples is the 9th-worst sample, so a handful of deterministic events can move it.
+- Check `sizeof` when you add a field.

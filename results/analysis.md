@@ -10,13 +10,13 @@ All benchmarks (market VWAP, arrival mid), average fill prices, quantities and o
 
 | algo | days | vs VWAP mean bps | sd bps | vs arrival mean bps | spread bps | timing bps | tracking pp |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| TWAP | 6 | -3.3 | 2.0 | -26.6 | +0.40 | -3.7 | 5.0 |
-| VWAP | 6 | -2.9 | 4.2 | -26.3 | +0.40 | -3.3 | 6.8 |
+| TWAP | 6 | -3.2 | 2.0 | -26.6 | +0.40 | -3.6 | 5.0 |
+| VWAP | 6 | -2.9 | 4.2 | -26.2 | +0.40 | -3.2 | 6.8 |
 
 - **spread bps**: buys fill at the ask, which is half a (synthetic) spread above the price the market VWAP is built from, so every buy starts this far behind. **timing bps** is the rest: whether the algo happened to buy more when the price was low.
 - **tracking pp**: average gap, in percentage points, between the share of the order done and the share of the day's volume traded so far. This is what a VWAP algo tries to keep at zero.
 
-VWAP minus TWAP cost, day by day: mean +0.3 bps, t = 0.21 over 6 days. VWAP tracked the volume curve more closely on 2 of 6 days (VWAP minus TWAP tracking gap: +1.8 pp; positive = VWAP further from the market's volume curve).
+VWAP minus TWAP cost, day by day: mean +0.3 bps, t = 0.22 over 6 days. VWAP tracked the volume curve more closely on 2 of 6 days (VWAP minus TWAP tracking gap: +1.8 pp; positive = VWAP further from the market's volume curve).
 
 ## Per day
 
@@ -25,16 +25,16 @@ VWAP minus TWAP cost, day by day: mean +0.3 bps, t = 0.21 over 6 days. VWAP trac
 | 2026-12-10 | TWAP | 1300.47 | 1296.58 | +30.0 | +0.4 | +29.6 | -130.0 | 8.7 | 0 |
 | 2026-12-11 | TWAP | 1282.89 | 1283.36 | -3.7 | +0.4 | -4.1 | +4.6 | 2.0 | 0 |
 | 2026-12-11 | VWAP | 1283.55 | 1283.36 | +1.5 | +0.4 | +1.1 | +9.7 | 9.7 | 0 |
-| 2026-12-14 | TWAP | 1282.83 | 1283.12 | -2.3 | +0.4 | -2.6 | -71.7 | 3.3 | 0 |
-| 2026-12-14 | VWAP | 1282.56 | 1283.12 | -4.4 | +0.4 | -4.8 | -73.8 | 4.7 | 0 |
-| 2026-12-15 | TWAP | 1276.11 | 1276.68 | -4.5 | +0.4 | -4.9 | -31.9 | 8.9 | 0 |
+| 2026-12-14 | TWAP | 1282.84 | 1283.12 | -2.2 | +0.4 | -2.6 | -71.7 | 3.3 | 0 |
+| 2026-12-14 | VWAP | 1282.58 | 1283.12 | -4.2 | +0.4 | -4.6 | -73.7 | 4.7 | 0 |
+| 2026-12-15 | TWAP | 1276.12 | 1276.68 | -4.4 | +0.4 | -4.8 | -31.9 | 8.9 | 0 |
 | 2026-12-15 | VWAP | 1276.38 | 1276.68 | -2.3 | +0.4 | -2.7 | -29.8 | 6.2 | 0 |
-| 2026-12-16 | TWAP | 1253.66 | 1254.32 | -5.3 | +0.4 | -5.7 | -128.7 | 7.1 | 0 |
-| 2026-12-16 | VWAP | 1253.00 | 1254.32 | -10.5 | +0.4 | -10.9 | -133.9 | 11.4 | 0 |
+| 2026-12-16 | TWAP | 1253.67 | 1254.32 | -5.2 | +0.4 | -5.6 | -128.6 | 7.1 | 0 |
+| 2026-12-16 | VWAP | 1253.01 | 1254.32 | -10.4 | +0.4 | -10.8 | -133.8 | 11.4 | 0 |
 | 2026-12-17 | TWAP | 1236.02 | 1236.54 | -4.2 | +0.4 | -4.6 | -25.7 | 2.8 | 0 |
-| 2026-12-17 | VWAP | 1236.47 | 1236.54 | -0.6 | +0.4 | -1.0 | -22.0 | 1.9 | 0 |
-| 2026-12-18 | TWAP | 1253.64 | 1253.60 | +0.3 | +0.4 | -0.1 | +93.7 | 6.1 | 0 |
-| 2026-12-18 | VWAP | 1253.45 | 1253.60 | -1.2 | +0.4 | -1.6 | +92.2 | 6.9 | 0 |
+| 2026-12-17 | VWAP | 1236.48 | 1236.54 | -0.5 | +0.4 | -0.9 | -21.9 | 1.9 | 0 |
+| 2026-12-18 | TWAP | 1253.65 | 1253.60 | +0.4 | +0.4 | +0.0 | +93.8 | 6.1 | 0 |
+| 2026-12-18 | VWAP | 1253.46 | 1253.60 | -1.1 | +0.4 | -1.5 | +92.3 | 6.9 | 0 |
 
 ## Charts
 
@@ -81,4 +81,81 @@ Packet loss at 5% per line (seeds 1–3): one line loses 125–137 of 2,625 tick
 
 Late fills (of 858 orders): full speed 100% (1 run in 3 aborted, bug B6), 20k/s 65%, 10k/s 30–46% (5 runs), 2k/s 2.1%,
 500/s 1–58 (6 runs).
+### Upgrade Phase 1: shared limit order book, 2026-12-19 (working tree on top of ea53a4b)
+
+Same machine and method as Phase 0 (`tools/run_baseline.sh`, now with `FILL_MODEL=touch|book`). Raw data:
+[phase1/touch/](phase1/touch/), [phase1/book/](phase1/book/), [phase1/bench/](phase1/bench/),
+[phase1/sensitivity/](phase1/sensitivity/).
+
+**Correctness:** 17/17 test suites pass in Debug, RelWithDebInfo and Release (0 compiler warnings). `--fill-model touch`
+reproduces all six Phase 0 SHA-256 checksums and `results/phase3.txt`. Book mode is byte-identical across 6 runs
+(2 × 3 build types). `tools/analyze.py` recomputes the book-mode run and matches it to the paisa.
+
+**The book is synthetic.** Depth is modelled (default 5 levels per side, `max(100 sh, 1% of bar volume)` each), not
+historical. The cost numbers below say what happens *under that assumption*.
+
+Cost vs market VWAP, mean over the 6 days both algos ran (bps, lower is better; TWAP sd ≈ 2.0, VWAP sd ≈ 4.2 in every scenario):
+
+| scenario (5,000 sh/day, children ≤ 500) | TWAP | VWAP | orders (T / V) | orders cut short by the book |
+|---|---:|---:|---:|---:|
+| touch (Phase 0 model) | −3.25 | −2.92 | 462 / 396 | – |
+| book, default depth | −3.20 | −2.86 | 462 / 396 | 0 |
+| book, 50 sh per level | −2.86 | −2.42 | 464 / 400 | 6 |
+| book, 20 sh per level | −2.59 | −2.39 | 650 / 673 | 465 |
+| book, 1 level of 50 sh | −3.28 | −2.88 | 1,312 / 1,168 | 1,634 |
+
+- With the default depth, children average ~76 shares, which rarely exhausts the 100-share first level: 1,030 trades
+  for 858 orders, costs within 0.06 bp of touch. The default assumption barely binds at this order size.
+- Thinner levels make orders sweep deeper: up to +0.7 bp (TWAP, 20 sh/level). The difference is smaller than the
+  day-to-day sd (2–4 bp) over 6 days, so it is a model effect, not a statistically established one.
+- A single thin level costs nothing extra but **triples the order count**: the remainder is cancelled (IOC) and
+  re-sent on the next tick at the new touch. Cost moves from price to delay and message count.
+- 50,000 sh/day (children ≤ 5,000): touch −3.24 / −2.92, book −2.80 / −2.69. Both models leave TWAP at 342,424 of
+  350,000 because of 50 risk rejects (notional limit), which is not the book.
+- `analyze.py`'s "spread" column is still half the synthetic bid/ask spread. Under the book, depth-sweeping cost
+  lands in the "timing" column.
+
+In-process tick-to-trade (file feed), nanoseconds, median of 5 runs (p99 range over runs in brackets):
+
+| build | Phase 0 p50 / p99 | Phase 1 touch p50 / p99 | Phase 1 book p50 / p99 |
+|---|---:|---:|---:|
+| Debug | 531 / 2,505 (2,054–2,565) | 501 / 822 (791–931) | 7,104 / 9,678 (7,885–10,501) |
+| RelWithDebInfo | 181 / 921 (881–1,282) | 151 / 271 (211–290) | 691 / 1,113 (1,042–1,593) |
+| Release | 170 / 801 (712–882) | 180 / 320 (300–331) | 741 / 1,533 (1,222–1,884) |
+
+- **Touch p99 fell ~3×** (921 → 271 ns). Pre-faulting removed deterministic page faults on the hot path: Phase 0 had 8
+  per replay, a first Phase 1 build 13 (`Order` grew 56 → 64 B). Order-send samples over 1 µs went from 8 to 0.
+- **Book tick-to-trade p50 is ~0.5 µs above touch** because, in-process, it includes `on_market_tick`. That rebuilds
+  the synthetic depth (cancel and re-insert 10 orders through the matcher) on every tick. Order send itself (validate,
+  match, reports) is p50 100 ns vs 40 ns. Debug is 7 µs because unoptimised `std::map` / `pmr` code is slow. Use the
+  optimised builds for latency.
+- Allocation: still zero heap allocations after warm-up in both models (`hot_path` tests).
+
+Two processes at 10,000 ticks/s (RelWithDebInfo, median of 5 runs), µs:
+
+| | Phase 0 | Phase 1 touch | Phase 1 book |
+|---|---:|---:|---:|
+| tick-to-trade p50 / p99 | 40.6 / 108 | 33.0 / 94 | 32.2 / 82 |
+| TCP send p50 | 22.7 | 15.5 | 13.3 |
+| late fills (5 runs) | 30–46% | 22–29% | 20–29% |
+
+The exchange's matching cost is invisible next to the kernel's TCP path. The differences between columns are within
+run-to-run variation on this VM.
+
+Packet loss (5% per line, seeds 1–3): identical to Phase 0 in both models (126 / 137 / 125 lost on one line, 8 / 3 / 8 with A+B).
+Full-speed runs (rate 0) aborted in 1 of 2 sets, the known exchange-lifetime bug B6.
+
+Order book micro-benchmark (`bench_book`, Release, n = 100,000, 100 price levels per side; second run in brackets):
+
+| operation | ns/op | M ops/s | p50 | p99 |
+|---|---:|---:|---:|---:|
+| `OrderBook::add` (resting) | 40.1 (41.1) | 24.9 | 60 | 80 |
+| `OrderBook::cancel` (random order) | 93.6 (125.1) | 10.7 | 141 | 491 |
+| `OrderBook::match` (market, 1–3 makers) | 115.7 (115.4) | 8.6 | 141 | 611 |
+| `MatchingEngine::add_order` (validation + match + reports) | 424.7 (444.9) | 2.4 | 331 | 1,072 |
+
+Per-sample percentiles include one clock read (~20 ns). Maxima of tens of µs to several ms are preemption on the VM,
+plus, probably, client-id index rehashing in the engine benchmark (it grows to 400k ids; not confirmed). Per-tick cost with R resting
+participant limits that do not cross: legacy `ExchangeSim` scans them all, 75 ns at R = 10 → 739 µs at R = 100,000.
+The book costs 540–660 ns at every R (it rebuilds synthetic depth and never touches orders the price does not reach).
 <!-- measurements:end -->

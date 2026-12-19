@@ -6,7 +6,7 @@ process; it never connects to a real market. One phase at a time, and each phase
 | phase | title | status | completed |
 |---|---|---|---|
 | 0 | Audit and verified baseline | **done** | 2026-12-19 |
-| 1 | Limit order book and matching engine | next (assigned) | – |
+| 1 | Limit order book and matching engine (shared book) | **done** | 2026-12-19 |
 | 2–6 | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
@@ -64,9 +64,94 @@ regression can be told apart from an existing bug.
 - Network results (late fills, loss timing) depend on scheduling and vary run to run. Compare ranges.
 - Single symbol, 7 days of 1-minute bars with a synthetic spread.
 
+## Phase 1: limit order book and matching engine (done)
+
+**Problem.** The exchange gave unlimited liquidity at the touch: every order filled in full at one price, sessions never
+interacted, and nothing could partially fill, rest with priority, or be cancelled. Execution cost could not depend on
+size or on liquidity.
+
+**Assessment of the previous implementation.** `ExchangeSim` stored resting limits in a `std::vector` scanned on
+every tick (O(R)), had no id index, no cancel, no time-in-force, no partial fills. It accepted duplicate ids (B2) and
+traded on unvalidated ticks (B1). There was one engine per TCP session.
+
+**Design** (details and the data-structure comparison: [docs/architecture.md §13](docs/architecture.md))
+- `OrderBook` (`order_book.h`):
+  - price levels in `std::pmr::map` (bids descending, asks ascending);
+  - a FIFO per level as an intrusive doubly linked list through a preallocated slot vector;
+  - generational order ids (O(1) lookup and cancel, stale ids detected).
+- `MatchingEngine` (`matching_engine.h`):
+  - **one shared book for all sessions** (the user's decision);
+  - validation with reject reasons, market/limit, DAY/IOC/FOK;
+  - multi-level sweeps at the maker's price, partial fills;
+  - IOC/market remainders and an unfillable FOK cancelled with reasons;
+  - DAY orders expire at the trading-day change;
+  - self-trade prevention (cancel resting); session close cancels that session's orders;
+  - checked arithmetic (worst-case notional must fit in `int64`).
+- Synthetic depth, a model rather than data:
+  - replaced on every tick, `depth_levels` levels per side from the tick's bid/ask, each `max(depth_min_qty, volume × depth_bps / 10⁴)`;
+  - submitted through the matcher, so a participant's resting limit that the market moved through fills at its own price.
+- `--fill-model touch|book` on both programs (default book); `touch` is the unchanged `ExchangeSim`.
+- Protocol v2: `tif` on NewOrder (31 B), `leaves_qty` + `reason` on ExecReport (46 B); new ExecType/OrderStatus CANCELLED.
+- OMS: CANCELLED releases exactly the open remainder (otherwise it is an anomaly).
+
+**Decisions and trade-offs**
+- **`std::map` over a flat price ladder.** It is correct for any price path, with stable nodes, and L is small (~10
+  levels). The cost is an O(log L) insert and pointer chasing. A ladder is the next step if the benchmark says so.
+- **Generational slot ids over `unordered_map<id, Order*>`**: no hashing on cancel; ABA-safe.
+- **`std::pmr` pool over a preallocated arena** for map nodes and the client-id index: no `operator new` in steady state.
+- **First mover per tick drawn from a hash of the tick seq** (`AlgoSession::on_tick`). Within one process TWAP and VWAP
+  compete for the same depth. A fixed order let TWAP take all of a thin book; plain alternation aliases with
+  even-length buckets. A test fails with the old fixed order.
+- **B2 fixed only in book mode.** The touch mode keeps the old behaviour so the baseline stays byte-identical.
+- **Pre-faulting (`prefault.h`)**: found by the regression comparison (below), applied to the OMS, pipeline and book buffers.
+
+**Fixes made along the way** (each with a test)
+- B1 (both models): stale/duplicate/bad-price ticks are ignored by the exchange.
+- B2 (book): duplicate client ids are rejected.
+- The fill log was sized at one fill per order; partial fills overflowed it and allocated on the hot path (`hot_path` caught it).
+- A day with zero fills printed −10,000 bp and was averaged in. It is now reported as "no fills" and excluded, and the CSV leaves the cost empty.
+- `analyze.py` assumed one fill per order; `baseline_summary.py` assumed fixed order counts (462/396).
+- **Latency regression:** adding `tif` grew `Order` 56 → 64 B, so the 64th order of a day hit a fresh page (page fault
+  ~2 µs). Touch p99 tripled. A back-to-back comparison against the Phase 0 commit confirmed it was code, not machine
+  drift; per-sample dumps showed deterministic indices. `resize()+clear()` turned out not to fix it for the book's
+  slots. The volatile per-page write in `prefault()` does: 0 faults in a `getrusage` test.
+
+**Tests** (17 suites, all pass in Debug / RelWithDebInfo / Release, 0 warnings)
+- New `order_book` (13 tests, incl. a 20,000-step randomised comparison with a naive reference book).
+- New `matching_engine` (17 tests): market order at one level / several levels, partial fill from insufficient
+  liquidity, resting limit, price-time priority, cancel of a resting order, duplicate id, invalid price and quantity,
+  deterministic replay. Also IOC, FOK, DAY expiry, session close, self-trade, synthetic depth, bad/stale ticks, checked
+  arithmetic, and Pipeline + BookGateway partial fills completing a schedule.
+- Extended:
+  - `oms`: cancel transitions and anomalies;
+  - `order_protocol`: v2 fields, bad enums;
+  - `tcp`: two sessions trading on the shared book, disconnect cancels resting orders, TCP == in-process for both models;
+  - `session`: fair competition on a shared book, a day with no fills;
+  - `hot_path`: zero allocations with two pipelines on one book; `prefault()` leaves 0 page faults.
+
+**Measurements** ([results/analysis.md](results/analysis.md), raw in `results/phase1/`)
+
+| metric | Phase 0 | Phase 1 touch | Phase 1 book |
+|---|---:|---:|---:|
+| in-process tick-to-trade p50 / p99, RelWithDebInfo (ns) | 181 / 921 | 151 / 271 | 691 / 1,113 |
+| two-process tick-to-trade p50 / p99 at 10k/s (µs) | 40.6 / 108 | 33.0 / 94 | 32.2 / 82 |
+| late fills at 10k/s (5 runs) | 30–46% | 22–29% | 20–29% |
+| TWAP / VWAP cost vs VWAP, 6 days (bp) | −3.25 / −2.92 | identical (checksums) | −3.20 / −2.86 |
+| per-tick cost with 100,000 resting limits (ns) | 739,216 (ExchangeSim) | same | 551 |
+| `OrderBook` add / cancel / match (Release, ns/op) | – | – | 40 / 94–125 / 116 |
+
+**Limitations** (simulated behaviour, not exchange behaviour)
+- Synthetic depth is invented (not calibrated to NSE data) and is replaced every tick, so there is no persistent impact.
+- Passive orders have no queue position against the real queue and fill only when the bid/ask moves through them
+  (no trade-through volume model).
+- No client cancel/replace message on the wire yet (the engine has `cancel_order`). The STP policy is cancel-resting only.
+- One symbol. No auctions, price bands, circuit breakers, lot sizes or any other NSE rule.
+- In-process, the book's per-tick depth rebuild is ~0.5 µs on the tick-to-trade path (p50 151 → 691 ns).
+- Two-process book results can differ from in-process because order *arrival* at the exchange depends on timing.
+- Default-depth results are within 0.06 bp of touch at the current order size. The model binds only with thinner depth or larger orders.
+
 ## Outstanding
 
-- [ ] Phase 1: limit order book (`ExchangeSim` replacement with selectable regression mode), fixes B1, B2.
-- [ ] B3–B8 and P1–P5 are assigned to proposed phases in the roadmap.
-- [ ] Commit Phase 0 (not done by the assistant): `git add -A && git commit -m "Upgrade Phase 0: audit and verified baseline"`,
-      optionally `git tag baseline-phase0`.
+- [x] Phase 0 committed (`ea53a4b`).
+- [ ] Commit Phase 1 (left to the user).
+- [ ] B3–B8, P1–P5: proposed phases 2–6 in the roadmap. B6 reproduced again (1 of 2 full-speed runs).

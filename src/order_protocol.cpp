@@ -33,6 +33,7 @@ NewOrderMsg encode_new_order(const Order& o) {
     m.ord_type = o.type;
     m.qty = o.qty;
     m.limit_px = o.limit_px;
+    m.tif = o.tif;
     return m;
 }
 
@@ -44,6 +45,8 @@ ExecReportMsg encode_exec_report(const ExecReport& r) {
     m.last_qty = r.last_qty;
     m.last_px = r.last_px;
     m.ts_ns = r.ts_ns;
+    m.leaves_qty = r.leaves_qty;
+    m.reason = r.reason;
     return m;
 }
 
@@ -51,19 +54,27 @@ Order decode_new_order(const MsgView& v) {
     const NewOrderMsg m = copy_out<NewOrderMsg>(v, OeType::NewOrder);
     if (m.side != Side::Buy && m.side != Side::Sell) throw std::runtime_error("bad side");
     if (m.ord_type != OrderType::Market && m.ord_type != OrderType::Limit) throw std::runtime_error("bad order type");
+    if (m.tif != TimeInForce::Day && m.tif != TimeInForce::Ioc && m.tif != TimeInForce::Fok) {
+        throw std::runtime_error("bad time in force");
+    }
     Order o;
     o.id = m.cl_ord_id;
     o.side = m.side;
     o.type = m.ord_type;
     o.qty = m.qty;
     o.limit_px = m.limit_px;
+    o.tif = m.tif;
     return o;
 }
 
 ExecReport decode_exec_report(const MsgView& v) {
     const ExecReportMsg m = copy_out<ExecReportMsg>(v, OeType::ExecReport);
-    if (m.exec_type != ExecType::Ack && m.exec_type != ExecType::Fill && m.exec_type != ExecType::Reject) {
+    if (m.exec_type != ExecType::Ack && m.exec_type != ExecType::Fill && m.exec_type != ExecType::Reject &&
+        m.exec_type != ExecType::Cancelled) {
         throw std::runtime_error("bad exec type");
+    }
+    if (static_cast<std::uint8_t>(m.reason) >= static_cast<std::uint8_t>(ExecReason::Count_)) {
+        throw std::runtime_error("bad exec reason");
     }
     ExecReport r;
     r.type = m.exec_type;
@@ -71,6 +82,8 @@ ExecReport decode_exec_report(const MsgView& v) {
     r.last_qty = m.last_qty;
     r.last_px = m.last_px;
     r.ts_ns = m.ts_ns;
+    r.leaves_qty = m.leaves_qty;
+    r.reason = m.reason;
     return r;
 }
 

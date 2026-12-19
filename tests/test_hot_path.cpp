@@ -7,8 +7,12 @@
 // touch new pages, or wander into the kernel: rare but large latency spikes.
 
 #include "check.h"
+
+#include <sys/resource.h>
 #include "latency.h"
+#include "matching_engine.h"
 #include "pipeline.h"
+#include "prefault.h"
 #include "strategy.h"
 #include "time_util.h"
 
@@ -76,6 +80,78 @@ void test_steady_state_allocates_nothing() {
     CHECK(allocations == 0);
 }
 
+// The same with the shared limit order book: two pipelines (two sessions) on one engine,
+// synthetic depth rebuilt on every tick, partial fills and IOC cancels. The book's map
+// nodes and id index live in a pool over a preallocated arena, so none of it reaches
+// operator new once warm.
+void test_book_steady_state_allocates_nothing() {
+    const std::vector<Tick> day = ticks(6'000);
+    BookConfig c;
+    c.depth_levels = 3;
+    c.depth_min_qty = 4;  // 12 shares visible per side: 10-share children often sweep two levels
+    MatchingEngine engine(c);
+
+    const auto schedule = [] {
+        return ScheduleStrategy(Side::Buy, build_schedule(50'000, 9 * 3600 + 15 * 60, 60, std::vector<Qty>(105, 1)),
+                                11 * 3600, 10);
+    };
+    ScheduleStrategy s1 = schedule(), s2 = schedule();
+    RiskLimits limits;
+    limits.max_position = 50'000;
+    Pipeline p1(s1, limits, std::make_unique<BookGateway>(engine));
+    Pipeline p2(s2, limits, std::make_unique<BookGateway>(engine));
+    p1.reserve(8'192);
+    p2.reserve(8'192);
+
+    const std::size_t warm = 500;
+    for (std::size_t i = 0; i < warm; ++i) {
+        p1.on_tick(day[i]);
+        p2.on_tick(day[i]);
+    }
+    const std::size_t orders_before = p1.oms().stats().orders + p2.oms().stats().orders;
+    const std::size_t allocations_before = g_allocations;
+    for (std::size_t i = warm; i < day.size(); ++i) {
+        p1.on_tick(day[i]);
+        p2.on_tick(day[i]);
+    }
+    const std::size_t allocations = g_allocations - allocations_before;
+    const std::size_t orders = p1.oms().stats().orders + p2.oms().stats().orders - orders_before;
+
+    CHECK(orders > 4'000);
+    CHECK(p1.oms().stats().cancels + p2.oms().stats().cancels > 0);  // partial fills really happened
+    CHECK(p1.oms().stats().anomalies == 0 && p2.oms().stats().anomalies == 0);
+    if (allocations != 0) std::fprintf(stderr, "book hot path allocated %zu times over %zu orders\n", allocations, orders);
+    CHECK(allocations == 0);
+}
+
+// prefault() really maps the pages: filling a prefaulted vector up to its capacity takes
+// (almost) no page faults. Counted with getrusage's minor-fault counter. A reserve()-only
+// vector is the control: on a kernel without transparent huge pages it faults once per
+// 4 KiB page (printed, not asserted, since huge pages change the count).
+long minor_faults() {
+    rusage u{};
+    getrusage(RUSAGE_SELF, &u);
+    return u.ru_minflt;
+}
+
+void test_prefault_maps_the_pages() {
+    constexpr std::size_t n = 1u << 20;  // 8 MiB of int64
+    std::vector<std::int64_t> control;
+    control.reserve(n);
+    long before = minor_faults();
+    for (std::size_t i = 0; i < n; ++i) control.push_back(static_cast<std::int64_t>(i));
+    const long control_faults = minor_faults() - before;
+
+    std::vector<std::int64_t> v;
+    prefault(v, n);
+    before = minor_faults();
+    for (std::size_t i = 0; i < n; ++i) v.push_back(static_cast<std::int64_t>(i));
+    const long faults = minor_faults() - before;
+    std::fprintf(stderr, "page faults filling 8 MiB: reserve only %ld, prefaulted %ld\n", control_faults, faults);
+    CHECK(v.capacity() >= n && v.size() == n && v[n - 1] == static_cast<std::int64_t>(n - 1));
+    CHECK(faults < 16);
+}
+
 // The counter itself works: a vector that grows must allocate.
 void test_counter_counts() {
     const std::size_t before = g_allocations;
@@ -89,5 +165,7 @@ void test_counter_counts() {
 int main() {
     test_counter_counts();
     test_steady_state_allocates_nothing();
+    test_book_steady_state_allocates_nothing();
+    test_prefault_maps_the_pages();
     return check_summary("hot_path");
 }

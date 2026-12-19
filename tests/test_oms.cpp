@@ -8,6 +8,7 @@ using namespace oms;
 ExecReport ack(OrderId id) { return ExecReport{ExecType::Ack, id, 0, 0, 0}; }
 ExecReport reject(OrderId id) { return ExecReport{ExecType::Reject, id, 0, 0, 0}; }
 ExecReport fill(OrderId id, Qty q, Price px) { return ExecReport{ExecType::Fill, id, q, px, 0}; }
+ExecReport cancelled(OrderId id, Qty q) { return ExecReport{ExecType::Cancelled, id, q, 0, 0}; }
 
 OrderId new_order(OMS& o, Side side, Qty qty) {
     return o.on_new_order(OrderIntent{side, OrderType::Market, qty, 0}, 0).id;
@@ -97,9 +98,47 @@ void test_position_and_pnl() {
     CHECK(o.stats().bought_qty == 30 && o.stats().sold_qty == 30);
 }
 
+// The exchange cancels the unfilled rest of an order (IOC remainder, expiry, ...).
+void test_cancel_releases_the_remainder() {
+    OMS o;
+    const OrderId id = new_order(o, Side::Buy, 100);
+    o.on_exec_report(ack(id));
+    o.on_exec_report(fill(id, 30, 10'000));
+    CHECK(o.view(0).open_buy_qty == 70);
+    o.on_exec_report(cancelled(id, 70));
+    CHECK(o.find(id)->status == OrderStatus::Cancelled && !o.find(id)->is_open());
+    CHECK(o.find(id)->filled_qty == 30);
+    CHECK(o.view(0).open_buy_qty == 0 && o.view(0).position == 30);
+    CHECK(o.stats().cancels == 1 && o.stats().cancelled_qty == 70 && o.stats().anomalies == 0);
+    CHECK(o.open_orders() == 0);
+
+    // Cancelled straight after the ACK (nothing filled) is fine too.
+    const OrderId id2 = new_order(o, Side::Sell, 20);
+    o.on_exec_report(ack(id2));
+    o.on_exec_report(cancelled(id2, 20));
+    CHECK(o.view(0).open_sell_qty == 0 && o.stats().cancels == 2);
+}
+
+void test_bad_cancels_are_anomalies() {
+    OMS o;
+    const OrderId id = new_order(o, Side::Buy, 100);
+    o.on_exec_report(cancelled(id, 100));  // before the ACK
+    CHECK(o.stats().anomalies == 1 && o.find(id)->status == OrderStatus::New);
+    o.on_exec_report(ack(id));
+    o.on_exec_report(fill(id, 40, 10'000));
+    o.on_exec_report(cancelled(id, 100));  // more than is still open
+    CHECK(o.stats().anomalies == 2 && o.find(id)->status == OrderStatus::PartiallyFilled);
+    o.on_exec_report(fill(id, 60, 10'000));
+    o.on_exec_report(cancelled(id, 0));    // after it filled
+    CHECK(o.stats().anomalies == 3 && o.find(id)->status == OrderStatus::Filled);
+    CHECK(o.view(0).open_buy_qty == 0);
+}
+
 }  // namespace
 
 int main() {
+    test_cancel_releases_the_remainder();
+    test_bad_cancels_are_anomalies();
     test_lifecycle_and_partial_fills();
     test_reject_releases_open_qty();
     test_anomalies_are_ignored();

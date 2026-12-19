@@ -40,10 +40,26 @@ FEED = re.compile(r"lost (\d+)")
 LATE = re.compile(r"late fills: (\d+) of (\d+)")
 
 
+ROW = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d+/\d+\s+(\d+)\s", re.M)  # date  filled/qty  orders
+
+
+def algo_late(text: str, algo: str) -> tuple[int, int]:
+    """(late orders, orders) for one algo's table in a mini_oms stdout. The late-fill line is
+    printed only when nonzero; the order count comes from the table (it is not fixed: with the
+    order book a partial fill can make the schedule send an extra order)."""
+    m = re.search(rf"^== {algo} .*?(?=^== |\Z)", text, re.S | re.M)
+    if not m:
+        return 0, 0
+    section = m.group(0)
+    orders = sum(int(x) for x in ROW.findall(section))
+    late = LATE.search(section)
+    return (int(late.group(1)), int(late.group(2))) if late else (0, orders)
+
+
 def net_line(path: Path) -> tuple[str, list[tuple[int, int]]]:
     text = path.read_text()
     feed = next((ln for ln in text.splitlines() if ln.startswith("feed")), "feed ?")
-    return feed, [(int(a), int(b)) for a, b in LATE.findall(text)]
+    return feed, [algo_late(text, "TWAP"), algo_late(text, "VWAP")]
 
 
 def main() -> int:
@@ -87,11 +103,9 @@ def main() -> int:
             err = next((ln for ln in p.read_text().splitlines() if "error" in ln), "no output")
             md.append(f"| {n} | – | – | – | run failed: `{err.strip()}` |")
             continue
-        # A late-fill line is printed only when nonzero; the totals per algo are fixed (462 / 396).
-        tw = late[0] if len(late) > 0 and late[0][1] == 462 else next(((a, b) for a, b in late if b == 462), (0, 462))
-        vw = next(((a, b) for a, b in late if b == 396), (0, 396))
-        tot = tw[0] + vw[0]
-        md.append(f"| {n} | {tw[0]} / 462 | {vw[0]} / 396 | {tot} / 858 | {tot / 858:.1%} |")
+        (tw, tw_n), (vw, vw_n) = late
+        tot, tot_n = tw + vw, tw_n + vw_n
+        md.append(f"| {n} | {tw} / {tw_n} | {vw} / {vw_n} | {tot} / {tot_n} | {tot / max(tot_n, 1):.1%} |")
     md.append("")
 
     runs = [read_latency(p) for p in sorted((base / "net").glob("rate10000_*_latency.csv"))]

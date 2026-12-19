@@ -31,6 +31,8 @@ add_library(oms_core
   src/tcp_gateway.cpp
   src/order_server.cpp
   src/latency.cpp
+  src/order_book.cpp
+  src/matching_engine.cpp
 )
 target_include_directories(oms_core PUBLIC include)
 target_compile_options(oms_core PUBLIC -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
@@ -45,8 +47,12 @@ target_link_libraries(exchange PRIVATE oms_core)
 
 # One executable per test file: tests/test_<name>.cpp
 enable_testing()
-foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp order_protocol tcp latency hot_path)
+foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp order_protocol tcp latency hot_path order_book matching_engine)
   add_executable(test_${name} tests/test_${name}.cpp)
   target_link_libraries(test_${name} PRIVATE oms_core)
   add_test(NAME ${name} COMMAND test_${name})
 endforeach()
+
+# Micro-benchmarks (not tests): ./build/bench_book
+add_executable(bench_book bench/bench_book.cpp)
+target_link_libraries(bench_book PRIVATE oms_core)

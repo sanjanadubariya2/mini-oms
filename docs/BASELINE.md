@@ -1,5 +1,9 @@
 # Baseline (Phase 0)
 
+> **Frozen Phase 0 reference.** Later phases compare against these numbers; they are not updated. Phase 1 measurements:
+> `results/analysis.md` and `results/phase1/`. Re-run with `FILL_MODEL=touch|book OUT=<dir> bash tools/run_baseline.sh`
+> (the script refuses to overwrite `results/baseline/`).
+
 The verified reference point for every later upgrade. All numbers on this page were measured on
 2026-12-19 by `tools/run_baseline.sh` at commit `21df30e`, plus the Phase 0 tooling and docs (no C++
 source changes). Raw outputs are in [`results/baseline/`](../results/baseline/); the generated summary is

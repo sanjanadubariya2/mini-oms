@@ -8,6 +8,8 @@
 //   NEW --ACK--> ACKED --FILL--> PARTIALLY_FILLED --FILL--> FILLED
 //    |             |                    |
 //    +--REJECT-----+-------REJECT-------+--> REJECTED
+//                  |                    |
+//                  +------CANCELLED-----+--> CANCELLED  (remainder cancelled by the exchange)
 
 #include "types.h"
 
@@ -24,6 +26,8 @@ struct OmsStats {
     std::uint64_t fills     = 0;
     std::uint64_t rejects   = 0;
     std::uint64_t anomalies = 0;   // reports that broke the state machine
+    std::uint64_t cancels   = 0;   // orders whose remainder the exchange cancelled
+    Qty           cancelled_qty  = 0;
     Qty           bought_qty     = 0;
     Qty           sold_qty       = 0;
     Price         buy_notional   = 0;  // sum(px * qty) over buy fills
@@ -32,8 +36,10 @@ struct OmsStats {
 
 class OMS {
 public:
-    // Space for this many orders and fills, so the hot path never allocates.
-    void reserve(std::size_t orders);
+    // Space for this many orders and fills (fills = 0: one per order), allocated and pre-faulted,
+    // so the hot path neither allocates nor page-faults. With the limit order book one order can
+    // fill in several pieces. Call before the first order.
+    void reserve(std::size_t orders, std::size_t fills = 0);
 
     // Registers a new order in state NEW and returns it with its id assigned.
     // The reference is valid until the next on_new_order().
