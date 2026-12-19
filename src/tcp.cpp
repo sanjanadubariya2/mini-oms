@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <stdexcept>
 #include <system_error>
@@ -139,6 +140,119 @@ std::uint16_t TcpSocket::local_port() const {
     socklen_t len = sizeof a;
     if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len) < 0) throw_errno("getsockname");
     return ntohs(a.sin_port);
+}
+
+// ---------------------------------------------------------------- BufferedConn
+
+namespace {
+long sys_send(int fd, const void* data, std::size_t len) { return ::send(fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT); }
+long sys_recv(int fd, void* buf, std::size_t cap) { return ::recv(fd, buf, cap, MSG_DONTWAIT); }
+const IoOps kRealIo{sys_send, sys_recv};
+}  // namespace
+
+const IoOps& real_io() { return kRealIo; }
+
+BufferedConn::BufferedConn(TcpSocket s, std::size_t max_queued, const IoOps* io)
+    : socket_(std::move(s)), max_queued_(max_queued), io_(io ? io : &kRealIo) {
+    out_.reserve(4'096);
+}
+
+void BufferedConn::close() {
+    if (closed_) return;
+    closed_ = true;
+    out_.clear();
+    head_ = 0;
+    TcpSocket gone = std::move(socket_);  // closes the fd when `gone` goes out of scope
+}
+
+// Sends from p until the kernel stops taking bytes. False if the connection failed.
+bool BufferedConn::send_some(const unsigned char* p, std::size_t len, std::size_t& sent) {
+    sent = 0;
+    while (sent < len) {
+        const long n = io_->send(socket_.fd(), p + sent, len - sent);
+        if (n > 0) {
+            if (static_cast<std::size_t>(n) < len - sent) ++stats_.partial_writes;
+            sent += static_cast<std::size_t>(n);
+            stats_.bytes_out += static_cast<std::uint64_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            ++stats_.interrupted;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            ++stats_.would_block;
+            return true;  // the rest waits for POLLOUT
+        }
+        return false;  // EPIPE, ECONNRESET, or a 0-byte send: treat as gone
+    }
+    return true;
+}
+
+bool BufferedConn::write(const void* data, std::size_t len) {
+    if (closed_) return false;
+    const auto* p = static_cast<const unsigned char*>(data);
+    std::size_t sent = 0;
+    if (!wants_write()) {  // nothing queued: try the kernel directly, keeping message order
+        if (!send_some(p, len, sent)) {
+            close();
+            return false;
+        }
+        if (sent == len) return true;
+    }
+    if (queued() + (len - sent) > max_queued_) {  // the peer stopped reading: give up on it
+        close();
+        return false;
+    }
+    if (head_ > 0 && head_ == out_.size()) {
+        out_.clear();
+        head_ = 0;
+    }
+    out_.insert(out_.end(), p + sent, p + len);
+    stats_.queued_peak = std::max<std::uint64_t>(stats_.queued_peak, queued());
+    return true;
+}
+
+bool BufferedConn::flush() {
+    if (closed_) return false;
+    if (!wants_write()) return true;
+    std::size_t sent = 0;
+    if (!send_some(out_.data() + head_, out_.size() - head_, sent)) {
+        close();
+        return false;
+    }
+    head_ += sent;
+    if (head_ == out_.size()) {
+        out_.clear();
+        head_ = 0;
+    } else if (head_ >= 65'536) {  // reclaim the front now and then
+        out_.erase(out_.begin(), out_.begin() + static_cast<std::ptrdiff_t>(head_));
+        head_ = 0;
+    }
+    return true;
+}
+
+std::size_t BufferedConn::read(std::vector<unsigned char>& out, std::size_t max) {
+    if (closed_) return 0;
+    unsigned char buf[8'192];
+    std::size_t total = 0;
+    while (total < max) {
+        const long n = io_->recv(socket_.fd(), buf, sizeof buf);
+        if (n > 0) {
+            out.insert(out.end(), buf, buf + n);
+            total += static_cast<std::size_t>(n);
+            stats_.bytes_in += static_cast<std::uint64_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            ++stats_.interrupted;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        close();  // 0 = orderly close by the peer; anything else = reset or error
+        break;
+    }
+    return total;
 }
 
 }  // namespace oms

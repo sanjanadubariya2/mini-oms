@@ -23,6 +23,13 @@ public:
     std::uint64_t bad() const { return bad_; }        // ticks with invalid prices dropped
     std::uint64_t applied() const { return applied_; }
 
+    // Phase 3: the feed below cannot vouch for the data (a gap it could not recover). Ticks
+    // are still applied, but MarketState.valid stays false and on_tick() returns false, so
+    // the strategy does not run, until the feed is trusted again.
+    void set_data_stale(bool stale);
+    bool data_stale() const { return data_stale_; }
+    std::uint64_t stale_ticks() const { return stale_ticks_; }  // applied while stale
+
 private:
     MarketState   state_;
     bool          seen_any_ = false;
@@ -30,6 +37,8 @@ private:
     std::uint64_t stale_    = 0;
     std::uint64_t bad_      = 0;
     std::uint64_t applied_  = 0;
+    bool          data_stale_ = false;
+    std::uint64_t stale_ticks_ = 0;
 };
 
 }  // namespace oms

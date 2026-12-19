@@ -25,7 +25,7 @@ bool FeedHandler::on_tick(const Tick& t) {
 
     // 3. Normalize into MarketState.
     const Qty volume = t.volume;
-    state_.valid = true;
+    state_.valid = !data_stale_;
     state_.ts_ns = t.ts_ns;
     state_.bid = bid;
     state_.ask = ask;
@@ -33,7 +33,16 @@ bool FeedHandler::on_tick(const Tick& t) {
     state_.cum_volume += volume;
     state_.cum_notional += last * volume;
     ++applied_;
+    if (data_stale_) {
+        ++stale_ticks_;
+        return false;
+    }
     return true;
+}
+
+void FeedHandler::set_data_stale(bool stale) {
+    data_stale_ = stale;
+    state_.valid = !stale && applied_ > 0;
 }
 
 }  // namespace oms

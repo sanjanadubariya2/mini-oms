@@ -1,0 +1,15 @@
+arbiter  no loss      Skip (no recovery)        5.5 ns/packet  delivered 2000000/2000000  lost 0  recovered 0
+arbiter  no loss      Hold + FeedRecovery       6.2 ns/packet  delivered 2000000/2000000  lost 0  recovered 0
+arbiter  5%+5% loss   Skip (no recovery)        5.3 ns/packet  delivered 1994958/2000000  lost 5042  recovered 0
+arbiter  5%+5% loss   Hold + FeedRecovery       6.0 ns/packet  delivered 2000000/2000000  lost 0  recovered 5042
+md recovery over tcp  retransmit 1 tick(s)   p50    99.5 us  p99   282.5 us  max   679.0 us  (n=200, first request opens the connection)
+md recovery over tcp  retransmit 10 tick(s)  p50   100.7 us  p99   309.7 us  max   481.4 us  (n=200, first request opens the connection)
+md recovery over tcp  retransmit 100 tick(s) p50    98.8 us  p99   342.5 us  max   700.8 us  (n=200, first request opens the connection)
+md recovery over tcp  retransmit 1000 tick(s) p50   155.9 us  p99   411.9 us  max  3140.8 us  (n=200, first request opens the connection)
+md recovery over tcp  snapshot               p50    96.8 us  p99   426.9 us  max   712.1 us  (n=200, first request opens the connection)
+journal append (report record, 95 B)  fsync none   p50      1012 ns  p99      4138 ns  max     619967 ns  (n=100000)
+journal append (report record, 95 B)  fsync always p50   2450878 ns  p99   4493783 ns  max    6046658 ns  (n=300)
+pipeline link cut -> Live (reconnect + logon + resume, nothing live)  p50    75.9 us  p99   148.0 us  max   148.9 us  (n=50)
+reconnect+status reconciliation of   1 UNCERTAIN order(s)  p50    91.7 us  p99   156.4 us  max   173.9 us  (n=30)
+reconnect+status reconciliation of  10 UNCERTAIN order(s)  p50   170.4 us  p99   204.2 us  max   207.3 us  (n=30)
+reconnect+status reconciliation of 100 UNCERTAIN order(s)  p50   330.3 us  p99   395.5 us  max   397.0 us  (n=30)

@@ -2,6 +2,7 @@
 #include "prefault.h"
 
 #include "exchange_sim.h"
+#include "journal.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -18,6 +19,37 @@ Pipeline::Pipeline(Strategy& strategy, RiskLimits limits, std::unique_ptr<OrderG
       risk_(limits),
       execution_(oms_, *gateway_) {
     reports_.reserve(64);
+    seen_epoch_ = gateway_->link().epoch;
+}
+
+const char* to_string(LinkPhase p) {
+    switch (p) {
+        case LinkPhase::Live: return "live";
+        case LinkPhase::Outage: return "outage";
+        case LinkPhase::Reconciling: return "reconciling";
+        case LinkPhase::Failed: return "failed";
+    }
+    return "?";
+}
+
+void Pipeline::set_journal(OrderJournal* journal) {
+    journal_ = journal;
+    execution_.set_journal(journal);
+}
+
+ReplayResult Pipeline::restore(const std::string& path, OrderJournal* journal) {
+    if (oms_.order_count() != 0) throw std::logic_error("restore() needs a fresh pipeline");
+    ReplayResult r = replay_journal(path, oms_);
+    set_journal(journal);
+    recovery_.restored_orders = r.new_orders;
+    sent_ns_.assign(oms_.order_count(), 0);  // keeps sent_ns_[id - 1] aligned with new ids
+    if (oms_.open_orders() > 0) {
+        // We were down for an unknown time: whatever was live may have filled or been cancelled.
+        enter_outage();
+        seen_epoch_ = 0;  // the gateway's current logon is "new" to us: reconcile against it
+    }
+    check_connection();
+    return r;
 }
 
 void Pipeline::reserve(std::size_t max_orders) {
@@ -60,7 +92,7 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
     }
     if (!intent) return;
     ++intents_;
-    if (disconnected_) return;  // nowhere to send it, and live orders are uncertain
+    if (phase_ != LinkPhase::Live) return;  // nothing new while live orders may be uncertain
 
     const bool was_killed = risk_.killed();
     const bool pass = risk_.check(*intent, m, pos) == RiskResult::Pass;
@@ -112,19 +144,78 @@ void Pipeline::deliver_reports() {
             latency_->record(Stage::OrderRoundTrip, received - sent_ns_[static_cast<std::size_t>(r.order_id - 1)]);
         }
     }
-    for (const ExecReport& r : reports_) oms_.on_exec_report(r);
+    for (const ExecReport& r : reports_) {
+        if (journal_) journal_->report(r);  // write-ahead: journalled before it changes the OMS
+        oms_.on_exec_report(r);
+    }
     check_connection();  // reports read before a disconnect are applied first
 }
 
-void Pipeline::check_connection() {
-    if (disconnected_ || gateway_->connected()) return;
-    disconnected_ = true;
+void Pipeline::enter_outage() {
+    if (journal_) journal_->uncertain();
     oms_.mark_all_uncertain();  // they may have filled, or not: we can no longer hear about it
+    if (phase_ == LinkPhase::Live) {
+        ++recovery_.outages;
+        outage_start_ns_ = mono_ns();
+    }
+    phase_ = LinkPhase::Outage;
+}
+
+void Pipeline::start_reconcile() {
+    phase_ = LinkPhase::Reconciling;
+    reconcile_start_ns_ = mono_ns();
+    for (const OrderId id : oms_.uncertain_ids()) {  // what the replay did not already settle
+        gateway_->request_status(id);
+        ++recovery_.status_requests;
+    }
+}
+
+// The link state machine. Runs after every batch of reports, so a disconnect is noticed
+// after the reports read before it were applied, and reconciliation starts only after the
+// exchange's replay (which arrives before LogonAck) was applied.
+void Pipeline::check_connection() {
+    if (phase_ == LinkPhase::Failed) return;
+    const LinkInfo l = gateway_->link();
+    if (phase_ == LinkPhase::Live) {
+        if (l.state == LinkState::Up) return;  // the common case: one virtual call
+        enter_outage();
+    }
+    if (l.state == LinkState::Failed) {
+        phase_ = LinkPhase::Failed;
+        return;
+    }
+    if (l.state != LinkState::Up) {
+        if (phase_ == LinkPhase::Reconciling) phase_ = LinkPhase::Outage;  // dropped again mid-way
+        return;
+    }
+    if (phase_ == LinkPhase::Outage) {
+        if (l.epoch == seen_epoch_) return;  // still the old logon (cannot happen once it dropped)
+        seen_epoch_ = l.epoch;
+        if (!l.resumed) {
+            // A fresh exchange session cannot tell us what happened to our live orders.
+            // Never guess, never resubmit: stop.
+            phase_ = LinkPhase::Failed;
+            return;
+        }
+        start_reconcile();
+    }
+    if (phase_ == LinkPhase::Reconciling && gateway_->status_pending() == 0) {
+        if (oms_.uncertain_orders() > 0) {  // the exchange's answers did not settle every order
+            phase_ = LinkPhase::Failed;
+            return;
+        }
+        const std::int64_t now = mono_ns();
+        recovery_.last_reconcile_ns = now - reconcile_start_ns_;
+        recovery_.last_outage_ns = outage_start_ns_ ? now - outage_start_ns_ : 0;
+        ++recovery_.reconciliations;
+        phase_ = LinkPhase::Live;
+    }
 }
 
 bool Pipeline::cancel(OrderId id) {
     check_connection();
-    if (disconnected_ || !oms_.request_cancel(id)) return false;
+    if (phase_ != LinkPhase::Live || !oms_.request_cancel(id)) return false;
+    if (journal_) journal_->cancel(id);
     gateway_->cancel_order(id);
     deliver_reports();
     return true;
@@ -133,10 +224,11 @@ bool Pipeline::cancel(OrderId id) {
 bool Pipeline::replace(OrderId id, Qty new_qty, Price new_px) {
     check_connection();
     const Order* o = oms_.find(id);
-    if (disconnected_ || o == nullptr || !o->is_open()) return false;
+    if (phase_ != LinkPhase::Live || o == nullptr || !o->is_open()) return false;
     const MarketState& m = feed_.state();
     if (risk_.check_replace(*o, new_qty, new_px, m, oms_.view(m.last)) != RiskResult::Pass) return false;
     if (!oms_.request_replace(id, new_qty, new_px)) return false;
+    if (journal_) journal_->replace(id, new_qty, new_px);
     gateway_->replace_order(id, new_qty, new_px);
     deliver_reports();
     return true;

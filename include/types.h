@@ -49,7 +49,9 @@ enum class OrderStatus : std::uint8_t {
 };
 // Exchange events. Wire values are appended only. CancelReject travels as its own message
 // (CancelRejectMsg, like FIX's OrderCancelReject) but is decoded into an ExecReport.
-enum class ExecType : std::uint8_t { Ack, Fill, Reject, Cancelled, Replaced, CancelReject };
+// Status (Phase 3): the exchange's current view of one order, answering an order-status request
+// during reconciliation. Not an event: it carries the order's last exec id and is never replayed.
+enum class ExecType : std::uint8_t { Ack, Fill, Reject, Cancelled, Replaced, CancelReject, Status };
 // Which request a CancelReject answers (FIX CxlRejResponseTo analogue).
 enum class ResponseTo : std::uint8_t { None, Cancel, Replace };
 
@@ -77,6 +79,7 @@ enum class ExecReason : std::uint8_t {
     TooLateToCancel,  // cancel/replace reject: the order is already filled or done
     UnknownOrder,     // cancel/replace reject: the exchange never saw this client order id
     InvalidReplace,   // replace reject: new qty <= filled, a market order, or bad terms
+    NotReceived,      // status: the exchange has no record of this client order id (it never arrived)
     Count_            // number of values, keep last
 };
 
@@ -242,6 +245,7 @@ inline const char* to_string(ExecType t) {
         case ExecType::Cancelled: return "CANCELLED";
         case ExecType::Replaced: return "REPLACED";
         case ExecType::CancelReject: return "CANCEL_REJECT";
+        case ExecType::Status: return "STATUS";
     }
     return "UNKNOWN";
 }
@@ -272,6 +276,7 @@ inline const char* to_string(ExecReason r) {
         case ExecReason::TooLateToCancel: return "too_late_to_cancel";
         case ExecReason::UnknownOrder:  return "unknown_order";
         case ExecReason::InvalidReplace: return "invalid_replace";
+        case ExecReason::NotReceived:   return "not_received";
         case ExecReason::Count_:        break;
     }
     return "unknown";

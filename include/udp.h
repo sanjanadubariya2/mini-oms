@@ -20,6 +20,15 @@ public:
 
     // Unbound socket that sends every datagram to dest_ip:dest_port.
     static UdpSocket sender(const std::string& dest_ip, std::uint16_t dest_port);
+    // Multicast (Phase 3). The receiver joins `group` on interface `iface` and binds the
+    // group's port (SO_REUSEADDR, so several processes can listen). The sender sends to the
+    // group through `iface` with loopback on and TTL 1. With iface 127.0.0.1 nothing leaves
+    // the machine: that is all this simulator uses.
+    static UdpSocket multicast_receiver(const std::string& group, std::uint16_t port,
+                                        const std::string& iface = "127.0.0.1", int rcvbuf_bytes = 4 << 20);
+    static UdpSocket multicast_sender(const std::string& group, std::uint16_t port,
+                                      const std::string& iface = "127.0.0.1");
+    static bool is_multicast(const std::string& ip);
 
     UdpSocket(UdpSocket&& other) noexcept;
     UdpSocket& operator=(UdpSocket&& other) noexcept;

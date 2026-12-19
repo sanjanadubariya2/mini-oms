@@ -1,0 +1,3 @@
+journal /tmp/tmp.r6hs2hL5bT/journal/20261210_twap.journal: ok
+records 198  orders 66  reports 132  good bytes 15460  torn tail 0  resume exec id 132
+rebuilt OMS: orders 66  fills 66  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold

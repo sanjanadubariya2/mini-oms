@@ -1,0 +1,13 @@
+20261210_twap.journal
+20261211_twap.journal
+20261211_vwap.journal
+20261214_twap.journal
+20261214_vwap.journal
+20261215_twap.journal
+20261215_vwap.journal
+20261216_twap.journal
+20261216_vwap.journal
+20261217_twap.journal
+20261217_vwap.journal
+20261218_twap.journal
+20261218_vwap.journal

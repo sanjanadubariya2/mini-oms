@@ -12,12 +12,12 @@ step by step), **P** = plausible, not demonstrated.
 |---|---|---|---|---|---|---|
 | B1 | `pipeline.cpp:122` | `gateway_->on_market_tick(t)` runs **before** `FeedHandler` validates the tick | a crossed/zero-price or stale tick, e.g. `ask = 0` | in-process `ExchangeSim` takes the bad price; with `ask = 0` every resting buy limit "crosses" and fills | C (latent: CSV ticks are clean and algos use market orders only) | **fixed in Phase 1**: `ExchangeSim` and `MatchingEngine` ignore stale seqs and bad prices; tests `exchange_sim`, `matching_engine` |
 | B2 | `exchange_sim.cpp:24-41` | duplicate `cl_ord_id` (and id 0) accepted | two `NewOrder` with the same id | both ACKed and filled; cancel-by-id would be ambiguous | C | **fixed in Phase 1 (book mode)**: REJECT `DuplicateId` per session per trading day; test `matching_engine`. The touch regression mode keeps the old behaviour on purpose (byte-identical baseline) |
-| B3 | `risk.cpp:33-36` | notional of a limit order is priced at `limit_px`, but a marketable limit fills at the touch; no price band | sell limit at Rs 0.01 for 1,000 sh | notional check passes at Rs 10, while the order executes at about Rs 1,250 a share | C | Phase 3 |
-| B4 | `tcp_gateway.cpp:11-13`, `execution.cpp:7` | `send_order` throws when the connection is closed or `send` fails. The OMS has already registered the order as NEW | exchange closes a session mid-day | exception unwinds through `MdReceiver::run`, ending the run with OMS state inconsistent | C | **partly, Phase 2**: a disconnect seen by `poll_reports` marks live orders UNCERTAIN and the pipeline stops sending (test `order_lifecycle`). A send that fails before the disconnect is seen still throws: Phase 3 |
-| B5 | `tcp.cpp:110-117` | `send_all` blocks in `poll(…, 5000)` on `EAGAIN`; a `poll` interrupted by a signal (`EINTR`) is treated as a timeout | a client that stops reading its socket | the single-threaded exchange stalls every session and the UDP feed for up to 5 s per flush | C | Phase 3 |
-| B6 | `exchange_main.cpp:139` | linger loop exits as soon as `sessions() == 0`, even though more sessions (later days) are still to come | `--rate 0` (full speed) | `mini_oms` fails with "connect …:31001: Connection refused" | **R** (1 of 3 full-speed runs) | Phase 3 |
+| B3 | `risk.cpp:33-36` | notional of a limit order is priced at `limit_px`, but a marketable limit fills at the touch; no price band | sell limit at Rs 0.01 for 1,000 sh | notional check passes at Rs 10, while the order executes at about Rs 1,250 a share | C | Phase 3' (proposed risk phase) |
+| B4 | `tcp_gateway.cpp:11-13`, `execution.cpp:7` | `send_order` throws when the connection is closed or `send` fails. The OMS has already registered the order as NEW | exchange closes a session mid-day | exception unwinds through `MdReceiver::run`, ending the run with OMS state inconsistent | C | **fixed in Phase 3 (session mode)**: a failed send marks the link Down; nothing throws, live orders go UNCERTAIN and are reconciled after reconnecting (tests `session_recovery`, `journal`). The anonymous (pre-Phase 3) mode keeps the old behaviour |
+| B5 | `tcp.cpp:110-117` | `send_all` blocks in `poll(…, 5000)` on `EAGAIN`; a `poll` interrupted by a signal (`EINTR`) is treated as a timeout | a client that stops reading its socket | the single-threaded exchange stalls every session and the UDP feed for up to 5 s per flush | C | **fixed in Phase 3**: `BufferedConn` on both ends never blocks; unsent bytes wait for POLLOUT; a peer whose queue passes `max_queued` is dropped (test `session_recovery`: scripted EINTR / EAGAIN / short writes / slow consumer) |
+| B6 | `exchange_main.cpp:139` | linger loop exits as soon as `sessions() == 0`, even though more sessions (later days) are still to come | `--rate 0` (full speed) | `mini_oms` fails with "connect …:31001: Connection refused" | **R** (1 of 3 full-speed runs) | **fixed in Phase 3**: the exchange leaves the linger loop only after 0.5 s with no order session and no recovery client. 10 of 10 full-speed runs succeeded (`results/phase3/net/b6_rate0`); that is evidence, not proof, since the race is timing-dependent |
 | B7 | `md_publisher.cpp:8-20` | one RNG shared by both lines; a draw is consumed only when `drop_prob > 0` | `--drop-a 0.05 --seed 1` vs `--drop-a 0.05 --drop-b 0.05 --seed 1` | line A's loss pattern depends on line B's setting. `uniform_real_distribution` also differs between standard libraries | C | Phase 4 |
-| B8 | `feed_arbiter.cpp:15-37` | no sanity window on sequence numbers; hold timer restarted on in-order delivery (`:25`) | one stray valid packet with seq = next + 2,000 | the genuine packet with that seq is later dropped as a duplicate. The "10 ms" hold is not a hard bound: a hole that is partly filled waits again | C | Phase 3 |
+| B8 | `feed_arbiter.cpp:15-37` | no sanity window on sequence numbers; hold timer restarted on in-order delivery (`:25`) | one stray valid packet with seq = next + 2,000 | the genuine packet with that seq is later dropped as a duplicate. The "10 ms" hold is not a hard bound: a hole that is partly filled waits again | C | **fixed in Phase 3**: seqs more than `max_ahead` (1,000,000) ahead are dropped and counted; the wait is measured from each held tick's arrival (tests `md_recovery`) |
 | B9 | README / INTERVIEW | "order round trip" described as send → ACK, and "strategy" as excluding `OMS::view` | – | wrong interpretation of measured numbers | C | **fixed in Phase 0 (docs)** |
 | B10 | README / INTERVIEW | outdated measurements: A/B loss "~3", 2k/s late "0.2%", 500/s "identical", round trip "~40 µs" | – | wrong claims | R | **fixed in Phase 0 (docs)** |
 
@@ -46,14 +46,14 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 **Protocol and order model** (Phases 1–2):
 - Execution reports: ~~no CANCELLED~~ (Phase 1 added CANCELLED with a reason, incl. `Expired`); ~~no cancel-reject~~ (Phase 2: CANCEL_REJECT, REPLACED, exch order id, exec id, cum qty).
 - `ExecReport` / `ExecReportMsg`: Phase 1 added `leaves_qty` and a reason code. Still no `cum_qty`, exchange order id, exec id or event sequence number.
-- Messages: ~~no cancel or replace request~~ (Phase 2, protocol v3); still no logon, heartbeat or message sequence numbers (Phase 3). Time-in-force was added in Phase 1 (DAY/IOC/FOK).
+- Messages: ~~no cancel or replace request~~ (Phase 2, protocol v3); ~~no logon, heartbeat~~ (Phase 3, protocol v4: logon, heartbeat, status request, replay by exec id). There is still no per-message sequence number: replay is keyed on exec ids. Time-in-force was added in Phase 1 (DAY/IOC/FOK).
 - Order state: ~~Phase 1 added CANCELLED; no client cancel on the wire~~ Phase 2 added the full lifecycle (PENDING_NEW … UNCERTAIN, see architecture.md §5) with cancel/replace end to end.
   Market and IOC remainders are cancelled by the exchange, so they no longer stay open.
-- Error handling: the gateway throws instead of reporting a disconnect, and the exchange has blocking sends (B4–B6).
+- Error handling: ~~the gateway throws instead of reporting a disconnect, and the exchange has blocking sends (B4–B6)~~ (Phase 3).
 
 **Risk** (Phase 3): no price band; notional uses the limit price (B3); the kill switch can't cancel resting orders; no order-rate throttle.
 
-**Feed** (Phase 4): `FeedArbiter` holds packets in a `std::map` (allocates while recovering a gap); B7/B8; no retransmission or snapshot recovery.
+**Feed** (Phase 4): `FeedArbiter` holds packets in a `std::map` (allocates while recovering a gap); B7. ~~B8; no retransmission or snapshot recovery~~ (Phase 3).
 
 **Build / tooling**:
 - No sanitizer build option (ASan/UBSan), no `-Werror` in CI, no CI at all.
@@ -61,7 +61,7 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 - `tools/analyze.py` overwrote `results/analysis.md`, so hand-recorded measurements were lost (fixed in Phase 0: a preserved section).
 
 **Tests**:
-- No test drives cancel-on-disconnect with a resting order and checks it is gone.
+- ~~No test drives cancel-on-disconnect with a resting order and checks it is gone.~~ (Phase 1 `tcp`, Phase 3 `session_recovery`)
 - No test for the full-speed race (B6).
 - No fuzz test of `StreamDecoder` beyond the hand-written corrupt cases.
 
@@ -72,7 +72,7 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 | 0 | Audit, verified baseline, documentation | **done** (this audit) |
 | 1 | **Deterministic limit order book and matching engine**: price-time priority, market/limit, multi-level sweeps, partial fills, cancel by id, time-in-force, synthetic depth model, original fill model kept as a regression mode; fixes B1, B2 | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md |
 | 2 | **Order lifecycle** (as assigned): nine OMS states, cancel/replace/cancel-reject on the wire (protocol v3), client / exchange order ids and exec ids, cum/leaves, duplicate-report detection, reservations kept while requests are pending, replace priority rules in the book, risk check on replace, UNCERTAIN on disconnect (partly mitigates B4) | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md |
-| 3 | **Market-data and order-session recovery** (as assigned, replaces the proposals below where they overlap): multicast option, gap detection with TCP retransmission and snapshot recovery, stale-data marking; logon/heartbeat, partial I/O and EINTR/EAGAIN handling, bounded reconnect, exchange-side dedup, reconciliation, journal + restart replay; fixes B4, B5, B6 and the arbiter issues in B8 | assigned next |
+| 3 | **Market-data and order-session recovery** (as assigned, replaces the proposals below where they overlap): multicast option, gap detection with TCP retransmission and snapshot recovery, stale-data marking; logon/heartbeat, partial I/O and EINTR/EAGAIN handling, bounded reconnect, exchange-side dedup, reconciliation, journal + restart replay; fixes B4, B5, B6 and the arbiter issues in B8 | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md |
 | 3' | *Proposed (renumber when assigned):* risk upgrades: price bands, notional at max(limit, touch), cancel-all on kill switch, order-rate throttle; fixes B3 | proposed |
 | 4 | *Proposed:* feed robustness: per-line RNG (B7) and an allocation-free pending buffer. The sequence window, hold bound and snapshot recovery moved into Phase 3 | proposed |
 | 5 | *Proposed:* threading: feed thread → strategy thread over a lock-free SPSC ring, core pinning, before/after latency | proposed |
@@ -91,3 +91,10 @@ Later phases are proposals only. Each phase is scoped when it is assigned, and e
   unseeded randomness, and the matching order must be stable.
 - **Keep the hot path allocation-free.** `test_hot_path` must still pass, so book containers need preallocation or pooling.
 - **Label synthetic depth as synthetic.** The data has no order book; any depth is a model.
+
+### Found and fixed during Phase 3
+
+| id | where | problem | how found | fix |
+|---|---|---|---|---|
+| B11 | `order_server.cpp` (new code) | a duplicate-ClOrdID REJECT was written before the original order's queued ACK/FILL, so the OMS saw REJECT first and rejected the live order | `test_session_recovery` (first run) | flush the session's queued reports before the duplicate reject |
+| B12 | `md_recovery.cpp` (new code) | livelock: a hole the server could not fill (not yet published, or a snapshot older than the hole) went Retransmit → refused → Snapshot (too old) → Live → same hole again, about 9,000 requests/s | `bench_recovery` hung at 99% CPU | a snapshot older than the last missing seq is refused → Stale, retried at `snapshot_retry_ns`; regression test `test_unfillable_hole_does_not_loop` |

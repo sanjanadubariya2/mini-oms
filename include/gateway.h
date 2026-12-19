@@ -3,6 +3,7 @@
 #include "types.h"
 
 #include <cstddef>
+#include <cstdint>
 
 #include <vector>
 
@@ -15,6 +16,16 @@ namespace oms {
 //                    reports come back whenever the exchange sends them.
 //
 // Execution and the OMS work the same with either.
+enum class LinkState : std::uint8_t { Up, Down, Failed };
+struct LinkInfo {
+    LinkState     state   = LinkState::Up;
+    std::uint64_t epoch   = 0;
+    bool          resumed = true;
+};
+inline const char* to_string(LinkState s) {
+    return s == LinkState::Up ? "up" : s == LinkState::Down ? "down" : "failed";
+}
+
 class OrderGateway {
 public:
     virtual ~OrderGateway() = default;
@@ -26,9 +37,17 @@ public:
     virtual void replace_order(OrderId id, Qty new_qty, Price new_px) = 0;
     // Room for this many orders, so the hot path does not allocate. Optional.
     virtual void reserve(std::size_t /*orders*/) {}
-    // False once the connection to the exchange is gone: reports can no longer arrive and the
-    // OMS cannot know what happened to its live orders. In-process gateways never disconnect.
-    virtual bool connected() const { return true; }
+    // The order link (Phase 3). Up: orders can go out. Down: lost, reconnecting. Failed: gave up.
+    // epoch changes on every successful (re)logon; resumed says whether the last logon re-attached
+    // the same exchange session (every missed report replayed) or not (e.g. the exchange
+    // restarted), in which case live orders cannot be reconciled. In-process gateways are always Up.
+    virtual LinkInfo link() const { return LinkInfo{}; }
+    bool connected() const { return link().state == LinkState::Up; }
+    // Reconciliation: ask the exchange for an order's current state (answered by a STATUS report).
+    virtual void request_status(OrderId /*id*/) {}
+    virtual std::size_t status_pending() const { return 0; }  // requests not answered yet
+    // Timers: heartbeats, liveness, reconnect. Called from poll_reports; also callable on its own.
+    virtual void service() {}
 
     // Appends every report that has arrived since the last call. Never blocks.
     virtual void poll_reports(std::vector<ExecReport>& out) = 0;

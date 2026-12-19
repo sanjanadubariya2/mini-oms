@@ -60,6 +60,16 @@ struct DayResult {
 // Makes the order gateway for one pipeline, e.g. a new TCP session.
 // Empty = fill in-process with an ExchangeSim.
 using GatewayFactory = std::function<std::unique_ptr<OrderGateway>()>;
+// Called for each new pipeline (e.g. to attach a journal): date (YYYYMMDD) and algo index.
+using PipelineHook = std::function<void(Pipeline& p, std::int32_t date, std::size_t algo_index)>;
+
+// Order-link recovery across every pipeline of the run (Phase 3).
+struct LinkSummary {
+    std::uint64_t outages         = 0;
+    std::uint64_t reconciliations = 0;
+    std::uint64_t failed          = 0;  // pipelines that ended the day halted
+    std::uint64_t status_requests = 0;
+};
 
 class AlgoSession {
 public:
@@ -67,6 +77,11 @@ public:
 
     // Every pipeline created from now on times its stages into `recorder`.
     void set_latency_recorder(LatencyRecorder* recorder) { latency_ = recorder; }
+    void set_pipeline_hook(PipelineHook hook) { on_pipeline_ = std::move(hook); }
+    // The market-data feed is (not) trustworthy right now: applies to every pipeline, current
+    // and future, until changed.
+    void set_market_stale(bool stale);
+    const LinkSummary& links() const { return links_; }
 
     // rx_ns: when the tick was read off the network (mono_ns), 0 if unknown.
     void on_tick(const Tick& t, std::int64_t rx_ns = 0);
@@ -96,6 +111,9 @@ private:
     std::vector<Algo>                   algos_;
     GatewayFactory                      make_gateway_;
     LatencyRecorder*                    latency_ = nullptr;
+    PipelineHook                        on_pipeline_;
+    bool                                market_stale_ = false;
+    LinkSummary                         links_;
     std::vector<std::vector<Tick>>      history_;  // completed days
     std::vector<Tick>                   today_;
     std::int32_t                        date_ = 0;

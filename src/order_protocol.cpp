@@ -114,6 +114,54 @@ Order decode_new_order(const MsgView& v) {
     return o;
 }
 
+LogonMsg encode_logon(const Logon& l) {
+    LogonMsg m{};
+    m.hdr = header<LogonMsg>(OeType::Logon);
+    m.session_key = l.session_key;
+    m.last_exec_id = l.last_exec_id;
+    m.heartbeat_ms = l.heartbeat_ms;
+    return m;
+}
+
+LogonAckMsg encode_logon_ack(const LogonAck& a) {
+    LogonAckMsg m{};
+    m.hdr = header<LogonAckMsg>(OeType::LogonAck);
+    m.status = a.status;
+    m.instance_id = a.instance_id;
+    m.replayed = a.replayed;
+    m.heartbeat_ms = a.heartbeat_ms;
+    return m;
+}
+
+HeartbeatMsg encode_heartbeat(std::int64_t ts_ns) {
+    HeartbeatMsg m{};
+    m.hdr = header<HeartbeatMsg>(OeType::Heartbeat);
+    m.ts_ns = ts_ns;
+    return m;
+}
+
+StatusRequestMsg encode_status_request(OrderId id) {
+    StatusRequestMsg m{};
+    m.hdr = header<StatusRequestMsg>(OeType::StatusRequest);
+    m.cl_ord_id = id;
+    return m;
+}
+
+Logon decode_logon(const MsgView& v) {
+    const LogonMsg m = copy_out<LogonMsg>(v, OeType::Logon);
+    return Logon{m.session_key, m.last_exec_id, m.heartbeat_ms};
+}
+
+LogonAck decode_logon_ack(const MsgView& v) {
+    const LogonAckMsg m = copy_out<LogonAckMsg>(v, OeType::LogonAck);
+    if (m.status != LogonStatus::New && m.status != LogonStatus::Resumed && m.status != LogonStatus::UnknownSession) {
+        throw std::runtime_error("bad logon status");
+    }
+    return LogonAck{m.status, m.instance_id, m.replayed, m.heartbeat_ms};
+}
+
+OrderId decode_status_request(const MsgView& v) { return copy_out<StatusRequestMsg>(v, OeType::StatusRequest).cl_ord_id; }
+
 OrderId decode_cancel_request(const MsgView& v) { return copy_out<CancelRequestMsg>(v, OeType::CancelRequest).cl_ord_id; }
 
 ReplaceRequest decode_replace_request(const MsgView& v) {
@@ -148,7 +196,7 @@ ExecReport decode_exec_report(const MsgView& v) {
     }
     const ExecReportMsg m = copy_out<ExecReportMsg>(v, OeType::ExecReport);
     if (m.exec_type != ExecType::Ack && m.exec_type != ExecType::Fill && m.exec_type != ExecType::Reject &&
-        m.exec_type != ExecType::Cancelled && m.exec_type != ExecType::Replaced) {
+        m.exec_type != ExecType::Cancelled && m.exec_type != ExecType::Replaced && m.exec_type != ExecType::Status) {
         throw std::runtime_error("bad exec type");
     }
     check_reason(m.reason);
@@ -188,7 +236,7 @@ std::optional<MsgView> StreamDecoder::next() {
     if (h.length < sizeof(OeHeader) || h.length > kOeMaxMessage) {
         throw std::runtime_error("impossible message length " + std::to_string(h.length));
     }
-    if (h.version != kOeVersion) throw std::runtime_error("unsupported protocol version " + std::to_string(h.version));
+    if (h.version != version_) throw std::runtime_error("unsupported protocol version " + std::to_string(h.version));
     if (buffered() < h.length) return std::nullopt;  // the rest hasn't arrived yet
 
     const MsgView v{h.type, buf_.data() + pos_, h.length};

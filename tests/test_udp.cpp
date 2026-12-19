@@ -40,7 +40,7 @@ void publish_all(MdPublisher& pub, bool send_end = true) {
 
 void test_single_line() {
     MdReceiver rx({0});
-    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0}}, 1);
+    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0, ""}}, 1);
     publish_all(pub);
 
     const Result r = receive(rx);
@@ -52,7 +52,7 @@ void test_single_line() {
 void test_line_b_covers_losses_on_line_a() {
     MdReceiver rx({0, 0});
     const auto ports = rx.ports();
-    MdPublisher pub({{"A", "127.0.0.1", ports[0], 0.3}, {"B", "127.0.0.1", ports[1], 0.0}}, 7);
+    MdPublisher pub({{"A", "127.0.0.1", ports[0], 0.3, ""}, {"B", "127.0.0.1", ports[1], 0.0, ""}}, 7);
     publish_all(pub);
     CHECK(pub.stats(0).dropped > 0);
 
@@ -65,7 +65,7 @@ void test_line_b_covers_losses_on_line_a() {
 void test_loss_on_both_lines_is_counted() {
     MdReceiver rx({0, 0});
     const auto ports = rx.ports();
-    MdPublisher pub({{"A", "127.0.0.1", ports[0], 0.5}, {"B", "127.0.0.1", ports[1], 0.5}}, 3);
+    MdPublisher pub({{"A", "127.0.0.1", ports[0], 0.5, ""}, {"B", "127.0.0.1", ports[1], 0.5, ""}}, 3);
     publish_all(pub);
 
     const Result r = receive(rx);
@@ -76,7 +76,7 @@ void test_loss_on_both_lines_is_counted() {
 
 void test_idle_timeout_when_end_of_session_is_lost() {
     MdReceiver rx({0});
-    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0}}, 1);
+    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0, ""}}, 1);
     publish_all(pub, /*send_end=*/false);
 
     const Result r = receive(rx, /*idle_ms=*/100);
@@ -89,7 +89,7 @@ void test_garbage_is_counted_not_delivered() {
     UdpSocket junk = UdpSocket::sender("127.0.0.1", rx.ports()[0]);
     const char hello[] = "not a market data packet";
     junk.send(hello, sizeof hello);
-    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0}}, 1);
+    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0, ""}}, 1);
     publish_all(pub);
 
     const Result r = receive(rx);
@@ -109,7 +109,7 @@ void test_poll_hook_shares_the_loop() {
     UdpSocket other = UdpSocket::receiver(0);
     UdpSocket poke = UdpSocket::sender("127.0.0.1", other.local_port());
 
-    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0}}, 1);
+    MdPublisher pub({{"A", "127.0.0.1", rx.ports()[0], 0.0, ""}}, 1);
     const char ping = 'x';
     poke.send(&ping, 1);
     publish_all(pub);

@@ -138,6 +138,14 @@ public:
     // False: CANCEL_REJECT with ResponseTo::Replace; the order keeps its old terms.
     bool replace_order(SessionId session, OrderId cl_id, Qty new_qty, Price new_px);
 
+    // Phase 3. The exchange's current view of one client order of the trading day: an ExecReport
+    // of type STATUS (exec_id = the last one sent for it; reason NotReceived if unknown). Not
+    // queued: the caller sends it.
+    ExecReport order_status(SessionId session, OrderId cl_id) const;
+    // Cancels every resting order of the session, oldest first, reporting each as CANCELLED with
+    // `why` into the session's outbox (cancel on disconnect). Returns how many.
+    std::size_t cancel_all(SessionId session, ExecReason why);
+
     // Appends the session's reports produced since the last call, oldest first.
     void poll_reports(SessionId session, std::vector<ExecReport>& out);
     bool has_reports(SessionId session) const;
@@ -166,6 +174,7 @@ private:
         Qty         qty     = 0;   // current total quantity (changes on replace)
         Price       px      = 0;   // current limit
         Qty         cum     = 0;   // filled so far
+        ExecId      last_exec = 0; // the last exec id reported for it
     };
     struct ClientKeyHash {
         std::size_t operator()(const ClientKey& k) const noexcept {
@@ -173,10 +182,11 @@ private:
         }
     };
 
-    void report(SessionId s, ExecType type, OrderId id, const ClientOrder& c, Qty last_qty, Price last_px, Qty leaves,
+    void report(SessionId s, ExecType type, OrderId id, ClientOrder& c, Qty last_qty, Price last_px, Qty leaves,
                 ExecReason why, ResponseTo to = ResponseTo::None);
-    void cancel_reject(SessionId s, OrderId id, const ClientOrder* c, ResponseTo to, ExecReason why);
+    void cancel_reject(SessionId s, OrderId id, ClientOrder* c, ResponseTo to, ExecReason why);
     ClientOrder* find_client(SessionId s, OrderId id);
+    const ClientOrder* find_client(SessionId s, OrderId id) const;
     void on_maker_fill(const BookEvent& e);
     // Matches `qty` of client order `c` as the taker, then rests (DAY limit) or cancels the rest.
     void execute(SessionId session, OrderId id, std::uint32_t ref, TimeInForce tif, Qty qty, ExecutionSummary& sum);

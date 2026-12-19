@@ -8,22 +8,29 @@ unless it says so.
 ## 1. Processes
 
 ```
-+------------- exchange process: ./build/exchange -------------------------+
-|  CSV replay -> UDP publisher              TCP order server -> matching   |
-|                     |                       (one session per connection) |
-|                     +--- each tick ---> MatchingEngine: ONE shared book  |
-|                                          (--fill-model book, default)    |
-|                                        or ExchangeSim per session (touch)|
-+-------+-------------------------------------------------^----------+-----+
-        | UDP, lines A + B                                | NewOrder | ACK / FILL / CANCELLED / REJECT
-        v                                                 |          v
-+-------+----- mini_oms process: ./build/mini_oms --------+----------+-----+
-|  [1] Feed Handler -> [2] Strategy -> [3] Risk -> [4] Execution     |     |
-|     A/B arbitration   TWAP / VWAP     limits,                      |     |
-|     gap detection     schedule        kill switch                  v     |
-|                           ^                                    [5] OMS   |
-|                           +- position, open orders, fills ---------+     |
-+--------------------------------------------------------------------------+
++------------- exchange process: ./build/exchange ---------------------------------+
+|  CSV replay --record--> MdRecoveryServer (ring of last N ticks)                  |
+|      |                       ^ TCP :31002 retransmit / snapshot                  |
+|      v                       |                TCP order server :31001          |
+|  UDP publisher               |                 sessions keyed by session_key,  |
+|      |                       |                 report log for replay, dedup,   |
+|      +--- each tick ---> MatchingEngine: ONE shared book (book, default)        |
+|                          or ExchangeSim per session (touch)                     |
++---+--------------------------+-----------------------^-----------------+--------+
+    | UDP lines A + B          | RetransmitRequest     | Logon/NewOrder/ | LogonAck/ExecReport/
+    | (unicast or multicast)   | SnapshotRequest       | Cancel/Replace/ | STATUS / Heartbeat
+    v                          | (on demand)           | Status/Heartbeat| (+ replay after logon)
++---+--------------------------+-----------------------+-----------------v--------+
+|  MdReceiver: A/B arbiter + FeedRecovery -----stale?----> FeedHandler.valid      |
+|  [1] Feed Handler -> [2] Strategy -> [3] Risk -> [4] Execution -> TcpOrderGateway|
+|                         ^                              |  (session state machine,|
+|                         |                              v   reconnect + backoff)  |
+|                         +-- position, open orders -- [5] OMS <- Pipeline link   |
+|                                                       |       phase: Live/Outage/|
+|                                                       v       Reconciling/Failed |
+|                                          OrderJournal (append-only, write-ahead) |
++-----------------------------------------------------------------------------------+
+mini_oms process: ./build/mini_oms
 ```
 
 There are two ways to run it:
@@ -40,6 +47,11 @@ original unlimited-liquidity model, kept as the regression mode: it reproduces t
 File mode is fully deterministic. UDP mode is deterministic in *which* packets are dropped (seeded
 RNG), but not in *timing*, so late fills vary from run to run (see §8).
 
+Phase 3 options (all off or backward compatible by default, except the order session, which now logs on):
+`--recovery-port` (mini_oms; the exchange serves on 31002 by default), `--mcast-a/--mcast-b/--mcast-iface`
+(both), `--order-session logon|anonymous`, `--heartbeat-ms`, `--journal DIR`, `--replay-journal FILE` (mini_oms),
+`--cancel-on-disconnect`, `--retransmit-window`, `--drop-orders-at` (fault injection) on the exchange. See §14.
+
 ## 2. Component map
 
 | Component | Header | Source | Responsibility |
@@ -49,10 +61,12 @@ RNG), but not in *timing*, so late fills vary from run to run (see §8).
 | Time helpers | `time_util.h` | – | IST date / seconds-of-day by integer arithmetic (no TZ database) |
 | Clock | `clock.h` | – | `mono_ns()` = `steady_clock` (CLOCK_MONOTONIC via vDSO) |
 | MD wire format | `md_protocol.h` | – | 48 B packet = 4 B header (magic, version, type) + `Tick`; `EndOfSession` control message |
-| UDP sockets | `udp.h` | `udp.cpp` | RAII non-blocking UDP socket |
+| UDP sockets | `udp.h` | `udp.cpp` | RAII non-blocking UDP socket; multicast sender/receiver (join on an interface, loopback, TTL 1) |
 | MD publisher | `md_publisher.h` | `md_publisher.cpp` | Sends each tick on lines A/B, seeded random drop per line, `end_session` ×3 |
-| MD receiver | `md_receiver.h` | `md_receiver.cpp` | `poll()` loop over line sockets + `PollHook` fds; stamps rx time; validates packets |
-| Feed arbiter | `feed_arbiter.h` | `feed_arbiter.cpp` | A/B merge: in-order, once per seq; holds early ticks ≤10 ms (`std::map`); counts lost / dup |
+| MD receiver | `md_receiver.h` | `md_receiver.cpp` | `poll()` loop over line sockets + `PollHook` fds + recovery connection; stamps rx time; validates packets; stale callback |
+| Feed arbiter | `feed_arbiter.h` | `feed_arbiter.cpp` | A/B merge: in-order, once per seq; holds early ticks (`std::map`); Skip policy (give up after 10 ms, hard bound per tick) or Hold policy (recovery decides); seq sanity window; counts lost / dup / recovered / overflows |
+| MD recovery | `md_recovery.h` | `md_recovery.cpp` | Phase 3: `FeedRecovery` state machine (Live / Retransmitting / Snapshotting / Stale), `MdRecoveryServer` (ring window, retransmit + snapshot over TCP), `MdRecoveryClient` |
+| Order journal | `journal.h` | `journal.cpp` | Phase 3: append-only, CRC-32 framed write-ahead log of OMS inputs; `replay_journal` rebuilds an OMS; torn-tail truncation; fsync policy |
 | [1] Feed handler | `feed_handler.h` | `feed_handler.cpp` | Seq gaps / stale, price sanity, maintains `MarketState` (incl. running VWAP) |
 | [2] Strategy | `strategy.h` | `strategy.cpp` | `Strategy` interface; `PeriodicStrategy` (Phase 2); `ScheduleStrategy` (TWAP/VWAP via cumulative schedule + catch-up) |
 | Analytics | `analytics.h` | `analytics.cpp` | Day split, bucket volumes for VWAP profile, window benchmarks, `cost_bps` |
@@ -62,21 +76,23 @@ RNG), but not in *timing*, so late fills vary from run to run (see §8).
 | [5] OMS | `oms.h` | `oms.cpp` | Order state machine, position, exact cost basis, realized/unrealized P&L, fill log |
 | Pipeline | `pipeline.h` | `pipeline.cpp` | Wires boxes 1–5 for one strategy; latency instrumentation; `settle()` |
 | Algo session | `session.h` | `session.cpp` | Per-day runner: builds TWAP/VWAP schedules, one `Pipeline` per algo per day, results/CSV output |
-| Order-entry protocol | `order_protocol.h` | `order_protocol.cpp` | v2: `NewOrderMsg` 31 B, `ExecReportMsg` 46 B, `StreamDecoder` (length-prefixed reassembly) |
+| Order-entry protocol | `order_protocol.h` | `order_protocol.cpp` | v4: orders, cancel/replace, reports (§3); session layer Logon / LogonAck / Heartbeat / StatusRequest; `StreamDecoder` (length-prefixed reassembly, version given at construction) |
 | Checked arithmetic | `checked.h` | – | `checked_mul` / `checked_add` (`__builtin_*_overflow`) |
 | Pre-faulting | `prefault.h` | – | `prefault(vector, n)`: reserve + one volatile write per page |
 | Order book | `order_book.h` | `order_book.cpp` | Price-time priority book: `pmr::map` levels, intrusive FIFO per level, generational order ids (§13) |
 | Matching engine | `matching_engine.h` | `matching_engine.cpp` | `MatchingEngine` (validation, DAY/IOC/FOK, sessions, synthetic depth, reports), `BookConfig`, `FillModel`, `BookGateway` (in-process `OrderGateway`) |
-| TCP sockets | `tcp.h` | `tcp.cpp` | RAII non-blocking TCP, `TCP_NODELAY`, `MSG_NOSIGNAL` |
-| TCP gateway | `tcp_gateway.h` | `tcp_gateway.cpp` | `OrderGateway` over TCP (client side) |
+| TCP sockets | `tcp.h` | `tcp.cpp` | RAII non-blocking TCP, `TCP_NODELAY`, `MSG_NOSIGNAL`; `BufferedConn` (bounded output queue, partial writes, EINTR/EAGAIN, injectable `IoOps` for tests) |
+| TCP gateway | `tcp_gateway.h` | `tcp_gateway.cpp` | `OrderGateway` over TCP (client side). Anonymous mode (pre-Phase 3) or session mode: logon, heartbeats + liveness, bounded exponential reconnect backoff, resume from last exec id, STATUS requests, never resends |
 | Touch fill model | `exchange_sim.h` | `exchange_sim.cpp` | `ExchangeSim`: fills at touch, rests non-crossing limits; also an in-process `OrderGateway`. The `touch` regression mode |
-| Order server | `order_server.h` | `order_server.cpp` | TCP listener, one `Session` (socket + decoder) per connection; book mode: each session is a `MatchingEngine` session on one shared engine; touch mode: each session owns an `ExchangeSim`. Disconnect cancels the session's resting orders |
+| Order server | `order_server.h` | `order_server.cpp` | TCP listener; connections (`Conn`) are separate from sessions (`SessionRec`, keyed by session_key, outlive connections): report log for replay, ClOrdID dedup, heartbeats + dead-peer detection, STATUS answers, take-over of a stale connection, cancel-on-disconnect (configurable), fault injection. Book mode: each session is a `MatchingEngine` session on one shared engine; touch mode: each session owns an `ExchangeSim` |
 | Latency | `latency.h` | `latency.cpp` | Preallocated per-stage sample buffers, nearest-rank percentiles, CSV |
 | CLI | `cli.h` | – | Option parsing helpers |
 | Programs | – | `main.cpp`, `exchange_main.cpp` | `mini_oms` and `exchange` entry points |
 | Analysis | – | `tools/analyze.py` | Recomputes benchmarks from raw bars + fills, cross-checks the C++ run, charts, `results/analysis.md` |
 | Data fetch | – | `tools/fetch_data.py` | yfinance 1-minute bars → `data/*.csv` |
 | Baseline | – | `tools/run_baseline.sh`, `tools/baseline_summary.py` | Reproducible build/test/benchmark capture (Phase 0) |
+| Paired A/B | – | `tools/paired_latency.sh` | HEAD vs working tree, alternating, same machine state (Phase 2) |
+| Recovery benchmarks | – | `bench/bench_recovery.cpp` | Arbiter cost, MD recovery round trip over TCP, journal append, reconnect and reconciliation time (Phase 3) |
 
 ## 3. Wire formats (simulated, not NSE/BSE formats)
 
@@ -101,8 +117,27 @@ negotiation and no support for mixed versions. Migration history: v1 → v2 (upg
 
 Field meanings: for CANCELLED, `last_qty` is the quantity cancelled; `leaves_qty` is what is still working after the
 event (0 once terminal); `order_qty`/`limit_px` are the order's *current* terms (they change on REPLACED). Exec ids
-come from one exchange-wide counter and only increase, so every report is unique and ordered within a session. There
-is still **no** session logon, heartbeat, message sequence number, order-status request or resend: those are Phase 3.
+come from one exchange-wide counter and only increase, so every report is unique and ordered within a session.
+
+**v3 → v4 (upgrade Phase 3): the session layer.** Existing messages are unchanged; v4 adds:
+
+| message | size | direction | fields |
+|---|---:|---|---|
+| `LogonMsg` | 24 | client → exchange | hdr, session_key u64 (non-zero), last_exec_id u64 (resume point; 0 = new), heartbeat_ms u32 |
+| `LogonAckMsg` | 21 | exchange → client | hdr, status (NEW / RESUMED / UNKNOWN_SESSION), instance_id u64 (changes when the exchange restarts), replayed u32, heartbeat_ms u32 |
+| `HeartbeatMsg` | 12 | both | hdr, ts_ns i64 |
+| `StatusRequestMsg` | 12 | client → exchange | hdr, cl_ord_id u64 |
+| `ExecReportMsg` type STATUS | 86 | exchange → client | the order's current exch id, last exec id, cum, leaves, terms; reason NOT_RECEIVED if the exchange never had it. Never logged or replayed |
+
+A client that does not send `Logon` first is an *anonymous* session and gets exactly the v3 behaviour (no dedup, no
+replay); a v3 peer is refused by the version check. The exchange answers `Logon` by replaying, in order, every logged
+report of that session with `exec_id > last_exec_id`, then `LogonAck`. Replay is by exec id, not by a per-message
+sequence number: exec ids already order a session's reports, so no second numbering was added.
+
+**Market-data recovery (TCP, its own version byte `kMdRecVersion = 1`, types 32+):** `RetransmitRequest`
+{req_id u32, from u64, count u32} (20 B) → count × `RecoveredTick` {req_id, Tick} (52 B) then `RetransmitDone`
+{req_id, status OK / OUT_OF_WINDOW / TOO_LARGE, count, first_kept, last_seq} (29 B); `SnapshotRequest` {req_id}
+(8 B) → `Snapshot` {req_id, status OK / EMPTY / UNAVAILABLE, Tick} (53 B).
 
 ## 4. Tick-to-trade flow
 
@@ -241,8 +276,15 @@ main
               └─ Execution { OMS&, OrderGateway& }   declared last: refers to members above
 exchange
  ├─ MdPublisher ── owns Line{UdpSocket}, mt19937_64
- └─ OrderServer ── owns listener TcpSocket, vector<unique_ptr<Session{TcpSocket, StreamDecoder, ExchangeSim | book SessionId}>>,
+ ├─ MdRecoveryServer ── owns listener, ring vector<Tick>, vector<unique_ptr<Conn{BufferedConn, StreamDecoder}>>
+ └─ OrderServer ── owns listener TcpSocket,
+                   vector<unique_ptr<SessionRec{key, log, seen ids, ExchangeSim | book SessionId, Conn* (non-owning)}>>,
+                   vector<unique_ptr<Conn{BufferedConn, StreamDecoder, SessionRec* (non-owning)}>>,
                    unique_ptr<MatchingEngine> (book mode)
+   Sessions outlive connections: a Conn and its SessionRec point at each other; detach() clears both pointers
+   before either is destroyed. MdReceiver owns MdRecoveryClient and FeedRecovery (which holds FeedArbiter& and
+   RecoveryChannel& into the same MdReceiver). main owns the OrderJournals; each Pipeline holds a raw pointer and
+   is destroyed (day end) before them.
 MatchingEngine ── owns arena buffer -> monotonic_buffer_resource -> unsynchronized_pool_resource (declared in that order),
                   OrderBook (maps on the pool), pmr client-id index, per-session outboxes
 ```
@@ -253,7 +295,10 @@ references into it. Nothing is shared between threads (§7).
 ## 7. Threading and I/O
 
 - **Both processes are single-threaded.** No locks, atomics or queues. Each process runs one event loop
-  (`poll` in `mini_oms`, `ppoll` in `exchange`).
+  (`poll` in `mini_oms`, `ppoll` in `exchange`). Phase 3 adds sockets to those loops (recovery connection, order
+  sessions, recovery server), not threads. Timers (heartbeats, reconnect backoff, recovery timeouts) are checked on
+  every loop pass; the receiver wakes every 1 ms while recovery is busy. Only `test_md_recovery` and
+  `bench_recovery` use a second thread, to run the recovery server while the receiver loop blocks.
 - All sockets are non-blocking. The trading side never blocks on the order socket in the hot path; only
   `settle()` at day end blocks (bounded at 2 s).
 - Because the exchange is single-threaded, publishing a tick and matching orders are serialised: an order that
@@ -266,7 +311,8 @@ references into it. Nothing is shared between threads (§7).
 | tick sequence | fixed (CSV) | fixed, minus dropped packets |
 | which packets drop | – | fixed by `--seed` (`mt19937_64`) |
 | when reports arrive vs ticks | same tick (synchronous) | depends on OS scheduling → late fills vary |
-| results | byte-identical every run and across -O0/-O2/-O3 (verified, `docs/BASELINE.md`) | identical to file mode at 500 ticks/s; differ at high rates |
+| results | byte-identical every run and across -O0/-O2/-O3 (verified, `docs/BASELINE.md`) | identical to file mode whenever no fill is late; any late fill can change a price (Phase 3: 18 two-process comparisons, every zero-late run identical, `results/phase3/net/identity_summary.txt`) |
+| recovered ticks (Phase 3) | – | the *data* is complete (lost 0), but a recovered tick is processed after the exchange has moved on, so decisions on it fill late |
 | shared book | same: engine state depends only on the call sequence; first mover per tick from a hash of seq | order *arrival* at the exchange depends on timing, so who trades first can differ |
 
 Nothing iterates an unordered container to produce output. `late_fill_orders()` uses an `unordered_set`
@@ -293,6 +339,10 @@ which replaces global `operator new`. This is how:
 Allocations that remain, all off the measured steady state:
 
 - `FeedArbiter::pending_` is a `std::map`, so each held packet allocates a node. This only happens after a gap.
+- Phase 3: `BufferedConn` queues bytes the kernel would not take (grows to the backlog, bounded by `max_queued`);
+  the exchange's per-session report log grows by one report per event (for replay); STATUS requests allocate an
+  id vector once per reconciliation. The journal appends without allocating (reused buffers) but makes one
+  `write()` per record: on by `--journal` only, and that syscall is on the trading path (§14).
 - `AlgoSession::today_` and `history_` grow per tick/day (`today_` is reserved at day start). Building schedules and `DayResult` allocates at day boundaries.
 - `StreamDecoder::buf_` grows to the largest backlog, then is reused.
 - `ExchangeSim::take_reports()` returns a new vector. It is used by tests only; the gateway path uses `poll_reports(out)`.
@@ -308,7 +358,7 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs, 17 test executables and `bench_book` link it. Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+programs, 21 test executables, `bench_book` and `bench_recovery` link it. Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). There are no
 sanitizer, coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
@@ -335,6 +385,10 @@ sanitizer, coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (
 | `order_book` | levels, FIFO, multi-level sweep, partial fills, cancel (head/middle/tail, stale generational ids), self-trade, `fillable`, 20,000-step randomised comparison with a naive reference book |
 | `matching_engine` | every Phase 1 scenario: market order at one / several levels, partial fill, resting limit, price-time priority, cancel, duplicate id, invalid price/qty, deterministic replay; IOC/FOK/DAY expiry, session close, synthetic depth, bad and stale ticks, checked arithmetic, Pipeline + BookGateway partial fills |
 | `order_lifecycle` | Phase 2: every OMS state transition and race in the table of §5, multiple partial fills and rounding, illegal transitions, UNCERTAIN; engine cancel / cancel-reject, unique exec ids, replace keeping vs losing priority, marketable replace, invalid replaces; touch cancel/replace; over real TCP: fill racing a cancel (touch, book full fill, book partial) and a replace round trip; `Pipeline::replace` risk check; disconnect → UNCERTAIN, nothing sent; 3,000-step seeded random workload with invariants after every step and engine/OMS traded-quantity agreement |
+
+| `session_recovery` | Phase 3 over real TCP: logon new / zero key refused; disconnect after a fill but before its report (replay, fill counted once, duplicate reports ignored); replay starts after the last seen exec id; disconnect before ACK (order reached the exchange: ACK + cancel-on-disconnect replayed); order sent while down never resent (STATUS → NOT_RECEIVED → REJECTED); STATUS of a resting order; duplicate ClOrdID refused, also across a reconnect; anonymous sessions unchanged; heartbeats detect a silent exchange and a silent client; bounded reconnect gives up; exchange restart → UNKNOWN_SESSION → pipeline halts, nothing resubmitted; a TWAP pipeline survives two drops with exchange and OMS fills equal; partial writes / EINTR / EAGAIN / slow consumer and partial reads / EOF through a scripted `IoOps` |
+| `journal` | CRC-32 check value; replaying a whole day's journal twice gives the same OMS twice; torn tail cut and appending resumes cleanly; mid-file corruption stops replay; wrong session / not a journal refused; fsync policy; trading-process restart over TCP twice (unread fill replayed once; an order journalled but never sent becomes REJECTED via NOT_RECEIVED), final journal replays to the same OMS |
+| `md_recovery` | arbiter hard wait bound and seq sanity window (B8); Hold policy; retransmit fills holes out of order; out-of-window → snapshot; stale until a snapshot works; timeouts and late answers; recovery buffer overflow; unfillable hole does not loop (regression); missing tail; stale data stops the strategy; over real UDP + TCP: one line dead, both lines lossy (all recovered), lost tail after end-of-session, out-of-window snapshot, unrecoverable gap → stale → trusted again; multicast A/B on loopback |
 
 ## 13. Exchange: the shared limit order book (upgrade Phase 1)
 
@@ -413,3 +467,117 @@ Rules (`BookConfig`, all on the command line: `--depth-levels`, `--depth-bps`, `
 The defaults are chosen to be plausible for a liquid large-cap, not calibrated to NSE order-book data. Results
 under `book` are **sensitive** to these parameters (`results/analysis.md`) and should be read as "what happens if
 depth looks like this", not as a forecast of real execution.
+
+
+## 14. Recovery (upgrade Phase 3)
+
+Everything here is a **simulation** of mechanisms real venues offer, run on 127.0.0.1. It is not NSE/BSE's
+retransmission or recovery protocol, not FIX session-level, and not certified against anything.
+
+### Transport reliability vs execution guarantees
+
+TCP guarantees that the bytes of *one connection* arrive in order, without loss or duplication, *while the connection
+lasts*. It says nothing about:
+
+- whether the exchange **processed** an order whose connection dropped after `send()` returned (the bytes may be in
+  the client's kernel buffer, on the wire, in the exchange's buffer, or acted on);
+- whether a report the exchange wrote was ever **read** by the client;
+- anything across **two connections**, or across a restart of either process;
+- a peer that is hung but whose kernel keeps the connection open (TCP keepalive takes minutes by default).
+
+So the application adds its own guarantees: an identity that survives connections (session_key), an ordered
+replayable record (exec ids + the exchange's report log), deduplication of client order ids, liveness (heartbeats),
+an explicit "I don't know" state (UNCERTAIN), a way to ask (STATUS), and a durable local record (the journal).
+
+### Order link: gateway state machine (`TcpOrderGateway`, session mode)
+
+```
+            connect + Logon{key, last_exec_id}
+  Down ───────────────────────────────────────> LoggingOn ── LogonAck ──> Up
+   ^  ^                                           |                       |
+   |  └─── backoff: initial·2^n, capped ──────────┘ refused / timeout     | EOF, error, garbage,
+   |        (n < max_attempts, else Failed)                               | 3 heartbeats silent
+   └──────────────────────────────────────────────────────────────────────┘
+```
+
+Every successful logon increments `epoch`. `resumed` is true only if the exchange answered RESUMED (or NEW when we
+never had a session) and its `instance_id` is unchanged. While Down, `send_order` / `cancel_order` /
+`replace_order` are **dropped and counted**, never queued: whatever the OMS did not get acknowledged becomes
+UNCERTAIN and is settled by asking.
+
+### Order link: pipeline phases (`Pipeline::check_connection`, after every batch of reports)
+
+```
+ Live ──link not Up──> Outage ──logon, resumed──> Reconciling ──every STATUS answered, none uncertain──> Live
+  (mark_all_uncertain)    |   (STATUS for each order still UNCERTAIN       |
+                          |    after the replay)                           ├─ still uncertain ──> Failed
+                          ├─ logon not resumed (exchange restarted /       └─ link drops again ──> Outage
+                          |   unknown session) ──> Failed
+                          └─ gateway Failed (gave up reconnecting) ──> Failed
+```
+
+No new intents are sent unless Live; cancels/replaces are refused. Failed is terminal for the pipeline: an operator
+decision, because the only automatic options left (resubmit, or assume) can duplicate an order or lose a position.
+
+How the exchange makes resumption safe: sessions outlive connections; every report goes into the session's log
+before it is sent; a logon replays everything after `last_exec_id` *before* `LogonAck`, so when the pipeline sees the
+new epoch, the replay has already been applied; a NewOrder with a ClOrdID the session already used is refused
+(REJECT DUPLICATE_ID, not logged) after any queued reports for the original, so it cannot overtake its ACK; a
+connection that takes over a session first has the old connection's unread input processed (orders the client
+sent before giving up on it).
+
+Cancel-on-disconnect (default on, `--cancel-on-disconnect 0` to keep orders resting): resting orders are cancelled
+when the connection drops, and the CANCELLED reports go into the log, so the client learns about them on replay.
+
+### Journal and restart
+
+Write-ahead: NewOrder (after the OMS assigns the id, before the send), Cancel / Replace (before the send), every
+report (before the OMS applies it, STATUS answers included), and Uncertain (the link dropped). Replay calls the same
+OMS functions in the same order, so the rebuilt OMS is identical (checked field by field in `test_journal`). Restart:
+
+1. replay the journal into a scratch OMS to find the resume point (highest exec id);
+2. connect and log on with that resume point; the exchange replays what was missed;
+3. `Pipeline::restore`: replay again into the pipeline's OMS, mark every live order UNCERTAIN (journalled);
+4. the normal Outage → Reconciling path: replayed reports, then STATUS for whatever is still uncertain;
+5. an order journalled but never sent gets NOT_RECEIVED → REJECTED. Nothing is resubmitted.
+
+Durability: `FsyncPolicy::None` (default) survives a process crash, not power loss; `Always` survives power loss.
+Measured on this machine (`results/phase3/bench`): None p50 ≈ 1.0 µs / p99 ≈ 4–5 µs per record on ext4, but ≈ 0.5 ms
+on `/mnt/c` (9p); Always p50 ≈ 2.5 ms / p99 ≈ 4.5–5.3 ms. Not done: group commit, replication, journal rotation,
+risk state (the kill switch restarts untripped; positions are rebuilt from fills, so position limits hold).
+
+### Market data: `FeedRecovery` (on top of the arbiter in Hold policy)
+
+```
+ Live ──hole waited ab_wait (A/B chance) ──> Retransmitting ──all ticks back──> Live
+   ^        └─ hole > max_retransmit ──┐        | refused / timeout / overflow / link lost
+   |                                   v        v
+   |                               Snapshotting ──snapshot ≥ hole──> Live  (gap counted lost)
+   |                                   | failed / timeout / snapshot older than the hole
+   |                                   v
+   └──────── snapshot retry OK ──── Stale ──(retry every snapshot_retry)──┐
+                                     ^____________________________________┘
+```
+
+- A hole is a range before the first held tick, or a missing tail once EndOfSession said the last seq.
+- While waiting, ticks behind the hole are **buffered** in the arbiter (bounded by `max_pending`; past it the oldest
+  hole is skipped, counted in `overflows`, and recovery resynchronises with a snapshot).
+- **Stale**: the feed cannot vouch for its data. `FeedHandler::set_data_stale(true)`: ticks still update the state,
+  but `MarketState.valid` is false and the strategy is not called, so no orders. Cleared when a snapshot applies.
+- A snapshot here is the latest tick (each tick is full top-of-book + bar volume): prices are restored exactly, the
+  volume of unrecovered ticks is lost and counted. A real incremental book feed would need a full book snapshot.
+- Without `--recovery-port`, nothing changes: Skip policy, holes given up after 10 ms, exactly as before.
+
+Measured: arbiter 5–7 ns per packet with or without recovery; a recovery round trip over loopback TCP p50 ≈ 100 µs,
+p99 ≈ 0.2–0.5 ms (1–1000 ticks or a snapshot); in two-process runs at 500 ticks/s with 5% loss on each line, every
+tick was recovered (lost 0) with recovery max 11–16 ms, against 3–8 ticks lost per run without it. The cost is
+latency: ticks behind a hole wait `ab_wait` (10 ms) plus a round trip; at 500 ticks/s late fills were as high or
+higher than without recovery, at 50 ticks/s far lower (`results/analysis.md`).
+
+### B-list items closed
+
+B4 (send on a dead connection threw): session mode marks the link Down instead. B5 (blocking `send_all`, up to 5 s):
+both ends use `BufferedConn`, never block, and drop a peer whose queue passes `max_queued`. B6 (exchange left the
+linger loop at the first moment with no session): it now waits for a 0.5 s quiet period with no order sessions and no
+recovery clients. B8 (arbiter): the gap wait is a hard bound per held tick, and implausible seqs are dropped. B7 (one
+RNG shared by both lines) is unchanged.

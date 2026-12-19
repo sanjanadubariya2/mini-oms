@@ -1,0 +1,10 @@
+market data  2625 ticks from data/RELIANCE_1m.csv to 127.0.0.1:30001 and 127.0.0.1:30002 at 500 ticks/s
+md recovery  tcp 127.0.0.1:31002, last 65536 ticks
+order entry  tcp 127.0.0.1:31001
+fill model   touch: every order fills in full at the touch, one engine per session
+done: replay took 5.25 s
+  line A       sent 2625  dropped 0  send errors 0
+  line B       sent 2625  dropped 0  send errors 0
+  order entry  sessions 13  orders 858  fills 858  rejects 0  protocol errors 0
+  sessions     logons 0  resumes 0  unknown 0  replayed reports 0  duplicate ids 0  status requests 0  dead peers 0  cancel-on-disconnect 0
+  md recovery  connections 0  retransmit requests 0  ticks resent 0  out of window 0  too large 0  snapshots 0

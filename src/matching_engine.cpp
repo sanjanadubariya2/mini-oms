@@ -85,7 +85,7 @@ void MatchingEngine::poll_reports(SessionId id, std::vector<ExecReport>& out) {
 
 bool MatchingEngine::has_reports(SessionId id) const { return id < sessions_.size() && !sessions_[id].outbox.empty(); }
 
-void MatchingEngine::report(SessionId s, ExecType type, OrderId id, const ClientOrder& c, Qty last_qty, Price last_px,
+void MatchingEngine::report(SessionId s, ExecType type, OrderId id, ClientOrder& c, Qty last_qty, Price last_px,
                             Qty leaves, ExecReason why, ResponseTo to) {
     if (!session_open(s)) return;  // synthetic owner, or a session that has gone
     ExecReport r;
@@ -102,12 +102,13 @@ void MatchingEngine::report(SessionId s, ExecType type, OrderId id, const Client
     r.order_qty = c.qty;
     r.limit_px = c.type == OrderType::Limit ? c.px : 0;
     r.response_to = to;
+    c.last_exec = r.exec_id;
     sessions_[s].outbox.push_back(r);
 }
 
-void MatchingEngine::cancel_reject(SessionId s, OrderId id, const ClientOrder* c, ResponseTo to, ExecReason why) {
-    static const ClientOrder kNone{};
-    const ClientOrder& co = c ? *c : kNone;
+void MatchingEngine::cancel_reject(SessionId s, OrderId id, ClientOrder* c, ResponseTo to, ExecReason why) {
+    ClientOrder none{};
+    ClientOrder& co = c ? *c : none;
     report(s, ExecType::CancelReject, id, co, 0, 0, co.resting ? co.qty - co.cum : 0, why, to);
     ++stats_.cancel_rejects;
 }
@@ -115,6 +116,47 @@ void MatchingEngine::cancel_reject(SessionId s, OrderId id, const ClientOrder* c
 MatchingEngine::ClientOrder* MatchingEngine::find_client(SessionId s, OrderId id) {
     const auto it = client_ids_.find(ClientKey{s, id});
     return it == client_ids_.end() ? nullptr : &clients_[it->second];
+}
+
+const MatchingEngine::ClientOrder* MatchingEngine::find_client(SessionId s, OrderId id) const {
+    const auto it = client_ids_.find(ClientKey{s, id});
+    return it == client_ids_.end() ? nullptr : &clients_[it->second];
+}
+
+ExecReport MatchingEngine::order_status(SessionId session, OrderId cl_id) const {
+    ExecReport r;
+    r.type = ExecType::Status;
+    r.order_id = cl_id;
+    r.ts_ns = now_;
+    const ClientOrder* c = find_client(session, cl_id);
+    if (c == nullptr) {
+        r.reason = ExecReason::NotReceived;
+        return r;
+    }
+    r.exch_order_id = c->exch_id;
+    r.exec_id = c->last_exec;
+    r.cum_qty = c->cum;
+    r.leaves_qty = c->resting ? c->qty - c->cum : 0;
+    r.order_qty = c->qty;
+    r.limit_px = c->type == OrderType::Limit ? c->px : 0;
+    return r;
+}
+
+std::size_t MatchingEngine::cancel_all(SessionId session, ExecReason why) {
+    if (!session_open(session)) return 0;
+    scratch_.clear();
+    book_.for_each_order([&](const BookOrder& o) {
+        if (o.session == session) scratch_.push_back(o);
+    });
+    std::sort(scratch_.begin(), scratch_.end(), [](const BookOrder& a, const BookOrder& b) { return a.seq < b.seq; });
+    for (const BookOrder& o : scratch_) {
+        book_.cancel(o.id);
+        ClientOrder& c = clients_[o.owner_ref];
+        c.resting = 0;
+        report(session, ExecType::Cancelled, o.cl_id, c, o.leaves, 0, 0, why);
+        ++stats_.cancels;
+    }
+    return scratch_.size();
 }
 
 // A participant's resting order traded: update what the exchange knows, then tell its owner.

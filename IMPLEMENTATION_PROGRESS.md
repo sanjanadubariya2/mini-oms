@@ -8,7 +8,7 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 0 | Audit and verified baseline | **done** | 2026-12-19 |
 | 1 | Limit order book and matching engine (shared book) | **done** | 2026-12-19 |
 | 2 | Order lifecycle: states, cancel/replace, protocol v3 | **done** | 2026-12-19 |
-| 3 | Market-data and order-session recovery | specified, not started | – |
+| 3 | Market-data and order-session recovery, journal, protocol v4 | **done** | 2026-12-19 |
 | 4+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
@@ -248,11 +248,113 @@ against the Phase 1 commit (`tools/paired_latency.sh`), not against the Phase 1 
 - Not FIX: the concepts follow FIX (ClOrdID, OrderID, ExecID, CumQty, LeavesQty, OrderCancelReject); the encoding,
   messages and session layer do not, and no compliance is claimed.
 
+## Phase 3: market-data and order-session recovery (done)
+
+**Problem.** Every failure was terminal or silent. A lost UDP packet on both lines was skipped after 10 ms and its
+data was gone; nothing could ask for it again. A dropped order connection made every live order UNCERTAIN for the
+rest of the day (or, if the send itself failed, threw out of the event loop: B4). The exchange could block for 5 s on
+one slow client (B5) and could exit while a client was between sessions (B6). A restarted trading process knew
+nothing about its orders. TCP's reliability ends with the connection, and nothing above it carried identity,
+ordering or "did this happen?" across connections or restarts.
+
+**Assessment of the previous implementation.** Reusable: exec ids that only increase (Phase 2) gave a natural replay
+key; UNCERTAIN and `apply_uncertain` already defined how to adopt the exchange's view of an order; the arbiter's
+`std::map` of held ticks was a ready recovery buffer; the single-threaded `poll` loops could take more sockets. Not
+reusable: `TcpSocket::send_all` (blocking), the exchange's per-connection `Session` (state died with the socket), the
+arbiter's "give up after 10 ms" (no way to wait for a retransmission), the gateway's `connected()` (no notion of
+reconnecting).
+
+**Design** (state machines and the TCP-vs-application argument: [docs/architecture.md §14](docs/architecture.md))
+- Protocol v4 (`order_protocol.h`): Logon {session_key, last_exec_id, heartbeat_ms}, LogonAck {NEW / RESUMED /
+  UNKNOWN_SESSION, instance_id, replayed}, Heartbeat, StatusRequest; ExecReport of type STATUS (reason NOT_RECEIVED).
+  A client that does not log on is an anonymous v3-style session.
+- `BufferedConn` (`tcp.h`): non-blocking writes with a bounded queue, partial writes, EINTR retry, EAGAIN → POLLOUT,
+  slow-consumer drop; `IoOps` lets tests script the kernel's answers.
+- Exchange `OrderServer`: sessions (`SessionRec`) separate from connections (`Conn`); per-session report log replayed
+  after `last_exec_id`; ClOrdID dedup (bitmap below 4M, hash set above); STATUS answers from the engine
+  (`MatchingEngine::order_status`, `ExchangeSim::order_status` with history); heartbeats and dead-peer detection;
+  connection take-over; cancel-on-disconnect into the log; `drop_connections()` fault injection.
+- Client `TcpOrderGateway` session mode: Down / LoggingOn / Up / Failed, bounded exponential backoff, liveness from
+  heartbeats, `link()` {state, epoch, resumed}, `request_status`, never resends.
+- `Pipeline` link phases Live / Outage / Reconciling / Failed; reconciliation = replay, then STATUS for whatever is
+  still UNCERTAIN; halts (Failed) when the session cannot be resumed or an order stays uncertain.
+- `OrderJournal` (`journal.h`): write-ahead records (NewOrder, Cancel, Replace, Report, Uncertain) with CRC-32 and a
+  torn-tail rule; `replay_journal` rebuilds the OMS; `Pipeline::restore` + resume point = restart path.
+- Market data: arbiter Hold policy, per-tick hard wait bound and seq sanity window (B8); `FeedRecovery`
+  (Live / Retransmitting / Snapshotting / Stale); `MdRecoveryServer` (ring of the last N ticks, retransmit and
+  snapshot over TCP) in the exchange; `MdRecoveryClient` in `MdReceiver`'s loop; stale → `FeedHandler` invalid → no
+  trading; tail recovery after EndOfSession. UDP multicast for both lines (`--mcast-*`).
+- Programs: exchange `--recovery-port` (default 31002), `--retransmit-window`, `--mcast-*`, `--cancel-on-disconnect`,
+  `--drop-orders-at`, B6 linger fix; mini_oms `--recovery-port`, `--mcast-*`, `--order-session`, `--heartbeat-ms`,
+  `--journal`, `--replay-journal`, and an `order links` summary line.
+
+**Decisions and trade-offs**
+- **Replay keyed on exec ids, not a new message sequence number.** Exec ids already order a session's reports; a
+  second numbering would have to be kept consistent with it. Cost: non-report messages (heartbeats, LogonAck) are not
+  replayable, which they don't need to be.
+- **Never resend; ask instead.** A blind resend after a reconnect is how orders get duplicated. The exchange dedups
+  anyway (defence in depth), but the client never relies on it.
+- **Halt rather than guess** when the exchange restarted (instance id changed / UNKNOWN_SESSION) or a STATUS answer
+  contradicts the OMS. Automatic resubmission or assumption could double a position.
+- **Write-ahead journal, fsync off by default.** Survives the process crash tested here; power-loss durability costs
+  ~2.5 ms per record on this disk, which would dominate tick-to-trade. Group commit is the usual answer; not done.
+- **The MD recovery waits for the other line first** (`ab_wait` 10 ms): most single-line losses are filled by A/B for
+  free. The price is latency on every hole.
+- **A snapshot older than the missing data is refused** (Stale, retried at a bounded rate). Found the hard way (B12).
+- **Recovery off by default on the trading side** (`--recovery-port 0`): without it the receiver behaves exactly as
+  in Phase 2, so the earlier two-process measurements stay comparable.
+
+**Tests** (21 suites, all pass in Debug / RelWithDebInfo / Release, 0 warnings)
+- New `session_recovery` (17 tests), `journal` (6), `md_recovery` (17): every scenario of the assignment. Names and
+  what each proves: [docs/architecture.md §12](docs/architecture.md). In every one the exchange's order and fill counts
+  equal the OMS's, and duplicate reports are counted, not applied.
+- Extended `order_protocol` (v4 round trips, bad LogonAck status, v3 peer refused); `test_udp` updated for the new
+  multicast field.
+- Two-process (results in `results/phase3/net/`): A/B 5% loss on both lines with recovery, 3 seeds → lost 0 (3–8
+  without recovery); single line 5% loss → 131 ticks recovered, lost 0; line A dead → no recovery needed; multicast
+  A/B with loss → lost 0; journal on → replays to an OMS with invariants holding; fault injection (all order
+  connections cut at 3 ticks of the replay) → 6 outages, 6 reconciled, 0 halted, every day 5000/5000, exchange orders = OMS
+  orders, 0 duplicate ids; the anonymous protocol with one cut stops that day's pipelines: 151 and 164 of 5000 filled. In all 18
+  runs exchange orders = mini_oms orders and duplicate ids = 0 (fill reports = orders except the book run: 1,010 for 831).
+- Regression: touch outputs match the Phase 0 checksums, book outputs match Phase 1 (all six files each).
+
+**Measurements** ([results/analysis.md](results/analysis.md), raw in `results/phase3/`). Machine under background
+load (WSL load average 3–5 on 4 vCPUs); comparisons are paired.
+
+| metric | before (Phase 2 `d4cadde`) | Phase 3 |
+|---|---:|---:|
+| in-process tick-to-trade p50 / p99, touch (ns, 8 pairs, paired median) | 176 / 346 | 176 / 326 |
+| in-process tick-to-trade p50 / p99, book (ns, 8 pairs) | 712 / 1,358 | 746 / 1,363 (paired Δp50 +15 ns, noise ±60) |
+| two-process tick-to-trade p50 at 10k ticks/s (µs, 4 pairs, anonymous vs logon+heartbeat) | 34.3 | 35.8 (per-pair Δ −4.8 … +6.5) |
+| arbiter cost per packet, A/B no loss (ns) | 4.8–5.5 (Skip) | 5.5–6.2 (Hold + recovery) |
+| A/B 5%+5% loss: ticks lost (two-process, 3 seeds) | 3–8 | 0 |
+| MD recovery round trip over TCP, 1–100 ticks / snapshot (µs, p50 / p99) | – | ~100 / 0.3–0.5 ms |
+| link cut → pipeline Live, nothing to reconcile (µs, p50 / p99) | never (halted) | 76–81 / 148–216 |
+| reconnect + STATUS for 1 / 10 / 100 orders (µs, p50) | – | 92 / 170–171 / 310–330 |
+| journal append, fsync none (ext4) p50 / p99 | – | 1.0–1.1 / 4.1–4.6 µs |
+| journal append, fsync always (ext4) p50 / p99 | – | 2.45–2.61 / 4.49–5.35 ms |
+| journal append on `/mnt/c` (9p), fsync none p50 | – | 0.5 ms |
+
+**Limitations** (simulated behaviour, not exchange behaviour)
+- Recovery restores data, not timing: a recovered tick is acted on after the exchange has moved on, so with loss the
+  two-process results are not identical to in-process (late fills), even at 50 ticks/s. At 500 ticks/s recovery
+  had as many or more late fills than skipping; at 50 ticks/s far fewer (2 vs 25).
+- Snapshot = latest top-of-book tick; the volume of unrecovered ticks is lost (VWAP profiles and market VWAP lose it).
+- One recovery server, one connection, no authentication, no rate limiting on the server side; the retransmit window
+  is a fixed ring.
+- The exchange's session state is in memory: an exchange restart loses it (by design here: the client halts). No
+  exchange-side journal, no failover.
+- Heartbeats are application-level only; no TCP keepalive tuning. Reconnect target is fixed (no backup gateway).
+- The journal does not store risk state (kill switch restarts untripped) and is never rotated or compacted;
+  `mini_oms --journal` starts each file afresh, and only the tests exercise the restore path. Torn tail vs mid-file
+  corruption cannot be told apart: replay stops at the first bad record and reports how many bytes it skipped.
+- B7 (one RNG for both lines) is still open. Not FIX, not NSE/BSE recovery protocols; no compliance is claimed.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
 - [x] Phase 1 committed (`7b796ab`).
-- [ ] Commit Phase 2 (left to the user).
+- [x] Phase 2 committed (`d4cadde`).
+- [ ] Commit Phase 3 (left to the user).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
-- [ ] Phase 3 (recovery): specified by the user, waiting for the go-ahead.
-- [ ] B3–B8, P1–P5: proposed phases 2–6 in the roadmap. B6 reproduced again (1 of 2 full-speed runs).
+- [ ] B3, B7, P1–P5: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10 full-speed runs ok).

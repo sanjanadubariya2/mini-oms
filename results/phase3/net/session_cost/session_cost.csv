@@ -1,0 +1,25 @@
+pair,mode,stage,p50_ns,p99_ns,late_fills
+1,anonymous,order send,11272,57401,293
+1,anonymous,tick-to-trade,34096,91468,293
+1,anonymous,order round trip,63243,214377,293
+1,logon,order send,13125,61340,256
+1,logon,tick-to-trade,37894,106037,256
+1,logon,order round trip,69154,191006,256
+2,anonymous,order send,10541,79614,318
+2,anonymous,tick-to-trade,34417,160011,318
+2,anonymous,order round trip,62341,256839,318
+2,logon,order send,10250,97249,298
+2,logon,tick-to-trade,33775,192063,298
+2,logon,order round trip,58313,274463,298
+3,anonymous,order send,10891,59366,256
+3,anonymous,tick-to-trade,31882,98852,256
+3,anonymous,order round trip,61480,180391,256
+3,logon,order send,13105,54285,290
+3,logon,tick-to-trade,38434,100616,290
+3,logon,order round trip,69178,183005,290
+4,anonymous,order send,12133,58754,243
+4,anonymous,tick-to-trade,35940,85597,243
+4,anonymous,order round trip,67010,165993,243
+4,logon,order send,10770,52292,249
+4,logon,tick-to-trade,31110,78964,249
+4,logon,order round trip,59700,180120,249

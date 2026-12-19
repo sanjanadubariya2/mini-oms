@@ -119,8 +119,17 @@ void AlgoSession::start_day() {
                                : std::make_unique<Pipeline>(*run.strategy, algo_limits(config_));
             run.pipeline->reserve(kReserveOrders);
             run.pipeline->set_latency_recorder(latency_);
+            run.pipeline->set_market_stale(market_stale_);
+            if (on_pipeline_) on_pipeline_(*run.pipeline, date_, runs_.size());  // runs_ is filled in algo order
         }
         runs_.push_back(std::move(run));
+    }
+}
+
+void AlgoSession::set_market_stale(bool stale) {
+    market_stale_ = stale;
+    for (Run& r : runs_) {
+        if (r.pipeline) r.pipeline->set_market_stale(stale);
     }
 }
 
@@ -135,7 +144,14 @@ void AlgoSession::end_day() {
         r.bench = bench;
 
         // Over TCP, the last reports may still be on their way.
-        if (run.pipeline) r.unsettled = run.pipeline->settle(kSettleTimeoutMs);
+        if (run.pipeline) {
+            r.unsettled = run.pipeline->settle(kSettleTimeoutMs);
+            const RecoveryStats& rs = run.pipeline->recovery();
+            links_.outages += rs.outages;
+            links_.reconciliations += rs.reconciliations;
+            links_.status_requests += rs.status_requests;
+            if (run.pipeline->phase() == LinkPhase::Failed) ++links_.failed;
+        }
 
         if (!bench.has_data) {
             r.skipped = "no ticks in the window";

@@ -123,6 +123,14 @@ void OMS::on_exec_report(const ExecReport& r) {
     }
     Order& o = *found;
 
+    // A STATUS answer is a snapshot, not an event: its exec id is the order's last one, so it
+    // must not go through duplicate detection.
+    if (r.type == ExecType::Status) {
+        apply_status(o, r);
+        refresh_reservation(o);
+        return;
+    }
+
     // 1. Duplicates: dropped before anything else looks at them.
     if (r.exec_id != 0) {
         if (r.exec_id <= o.last_exec_id) {
@@ -208,6 +216,9 @@ void OMS::on_exec_report(const ExecReport& r) {
             ++stats_.replaces;
             break;
 
+        case ExecType::Status:  // handled above
+            break;
+
         case ExecType::CancelReject: {
             const bool for_cancel = r.response_to == ResponseTo::Cancel;
             const bool for_replace = r.response_to == ResponseTo::Replace;
@@ -250,6 +261,7 @@ void OMS::apply_uncertain(Order& o, const ExecReport& r) {
         case ExecType::Replaced:
         case ExecType::Cancelled:
         case ExecType::CancelReject:
+        case ExecType::Status:
             break;
     }
     if (r.cum_qty != o.cum_qty) return anomaly("report cum qty disagrees with an UNCERTAIN order: still UNCERTAIN", r);
@@ -268,6 +280,76 @@ void OMS::apply_uncertain(Order& o, const ExecReport& r) {
     } else {
         o.status = o.cum_qty > 0 ? OrderStatus::PartiallyFilled : OrderStatus::Working;
     }
+}
+
+// The exchange's view of one order (Phase 3 reconciliation). For an UNCERTAIN order it settles
+// the state, provided the exchange's filled quantity equals what this OMS has applied: the
+// replay that precedes reconciliation delivers every fill, so a difference means a fill the OMS
+// can never see, and the order stays UNCERTAIN. For any other order it is only a check.
+void OMS::apply_status(Order& o, const ExecReport& r) {
+    ++stats_.status_reports;
+    if (r.exec_id > o.last_exec_id) o.last_exec_id = r.exec_id;
+    if (r.reason == ExecReason::NotReceived) {
+        if (o.cum_qty != 0 || (o.status != OrderStatus::Uncertain && o.status != OrderStatus::PendingNew)) {
+            ++stats_.status_mismatches;
+            become_uncertain(o);
+            return anomaly("STATUS says not received for an order with history", r);
+        }
+        // It never reached the exchange (lost with the connection). It will not arrive later:
+        // the old connection is closed and the exchange rejects a re-used id. Safe to end it.
+        o.status = OrderStatus::Rejected;
+        o.pending_qty = 0;
+        o.pending_px = 0;
+        ++stats_.rejects;
+        ++stats_.not_received;
+        ++stats_.reconciled;
+        return;
+    }
+    if (r.cum_qty != o.cum_qty) {
+        ++stats_.status_mismatches;
+        become_uncertain(o);
+        return anomaly("STATUS cum qty disagrees with the OMS: order stays UNCERTAIN", r);
+    }
+    if (r.exch_order_id != 0 && o.exch_order_id == 0) o.exch_order_id = r.exch_order_id;
+    if (o.status != OrderStatus::Uncertain) return;  // a check only, and it agreed
+    if (r.order_qty > 0) {  // the exchange's current terms win (a replace may or may not have happened)
+        o.qty = r.order_qty;
+        o.limit_px = r.limit_px;
+    }
+    o.pending_qty = 0;
+    o.pending_px = 0;
+    if (r.leaves_qty > 0) {
+        o.status = o.cum_qty > 0 ? OrderStatus::PartiallyFilled : OrderStatus::Working;
+    } else if (o.cum_qty == o.qty) {
+        o.status = OrderStatus::Filled;
+    } else if (r.exch_order_id == 0) {
+        o.status = OrderStatus::Rejected;
+        ++stats_.rejects;
+    } else {
+        o.status = OrderStatus::Cancelled;
+        ++stats_.cancels;
+        stats_.cancelled_qty += o.qty - o.cum_qty;
+    }
+    ++stats_.reconciled;
+}
+
+std::size_t OMS::uncertain_orders() const {
+    return static_cast<std::size_t>(std::count_if(orders_.begin(), orders_.end(),
+                                                  [](const Order& o) { return o.status == OrderStatus::Uncertain; }));
+}
+
+std::vector<OrderId> OMS::uncertain_ids() const {
+    std::vector<OrderId> ids;
+    for (const Order& o : orders_) {
+        if (o.status == OrderStatus::Uncertain) ids.push_back(o.id);
+    }
+    return ids;
+}
+
+ExecId OMS::max_exec_id() const {
+    ExecId m = 0;
+    for (const Order& o : orders_) m = std::max(m, o.last_exec_id);
+    return m;
 }
 
 // Position accounting with an exact cost basis.

@@ -1,0 +1,35 @@
+waiting for market data on udp 127.0.0.1:30001,127.0.0.1:30002 ...
+data  udp 127.0.0.1:30001,127.0.0.1:30002: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2626 B 2626  duplicates 2625  arrived early 0  lost 0  bad 0  end-of-session received
+orders  tcp 127.0.0.1:31001, one session per pipeline, anonymous
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-11     151/5000       2    1281.54    1283.36    1282.30    -14.2 bp     -5.9 bp
+            ^ 320 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-14    5000/5000      66    1282.83    1283.12    1292.10     -2.3 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.11    1276.68    1280.20     -4.5 bp    -31.9 bp
+2026-12-16    5000/5000      66    1253.68    1254.32    1270.00     -5.1 bp   -128.5 bp
+2026-12-17    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2026-12-18    5000/5000      66    1253.64    1253.60    1242.00     +0.3 bp    +93.7 bp
+mean                                                                 +0.0 bp    -42.9 bp
+late fills: 2 of 398 orders filled on a later tick than the one they were decided on
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11     164/5000       2    1281.51    1283.36    1282.30    -14.4 bp     -6.2 bp
+            ^ 320 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-14    5000/5000      66    1282.56    1283.12    1292.10     -4.4 bp    -73.8 bp
+2026-12-15    5000/5000      66    1276.38    1276.68    1280.20     -2.3 bp    -29.8 bp
+2026-12-16    5000/5000      66    1253.01    1254.32    1270.00    -10.4 bp   -133.8 bp
+2026-12-17    5000/5000      66    1236.47    1236.54    1239.20     -0.6 bp    -22.0 bp
+2026-12-18    5000/5000      66    1253.44    1253.60    1242.00     -1.3 bp    +92.1 bp
+mean                                                                 -5.6 bp    -28.9 bp
+late fills: 2 of 332 orders filled on a later tick than the one they were decided on
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -5.0 bp   VWAP -5.6 bp
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv

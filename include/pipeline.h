@@ -21,9 +21,34 @@
 #include "types.h"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace oms {
+
+class OrderJournal;
+struct ReplayResult;
+
+// Where the pipeline stands with its order link (Phase 3):
+//   Live         trading.
+//   Outage       the link dropped: every live order became UNCERTAIN; nothing is sent, and
+//                nothing is resent, while the gateway reconnects.
+//   Reconciling  logged on again and the exchange replayed what was missed; a STATUS request
+//                is out for every order still UNCERTAIN. Still nothing new is sent.
+//   Failed       halted for good: the session could not be resumed (the exchange restarted,
+//                or does not know us), the gateway gave up reconnecting, or an order is still
+//                uncertain after every status answer. An operator has to look.
+enum class LinkPhase : std::uint8_t { Live, Outage, Reconciling, Failed };
+const char* to_string(LinkPhase p);
+
+struct RecoveryStats {
+    std::uint64_t outages            = 0;
+    std::uint64_t reconciliations    = 0;  // completed: back to Live
+    std::uint64_t status_requests    = 0;
+    std::uint64_t restored_orders    = 0;  // from the journal
+    std::int64_t  last_outage_ns     = 0;  // link down -> back to Live (0 if never)
+    std::int64_t  last_reconcile_ns  = 0;  // logged on again -> back to Live
+};
 
 class Pipeline {
 public:
@@ -52,9 +77,18 @@ public:
     bool cancel(OrderId id);
     bool replace(OrderId id, Qty new_qty, Price new_px);
 
-    // True once the order connection has dropped: every live order became UNCERTAIN and
-    // nothing more is sent (Phase 3 adds reconnect and reconciliation).
-    bool disconnected() const { return disconnected_; }
+    // Not Live: the link is down, reconciling, or failed. Nothing new is sent.
+    bool disconnected() const { return phase_ != LinkPhase::Live; }
+    LinkPhase phase() const { return phase_; }
+    const RecoveryStats& recovery() const { return recovery_; }
+
+    // Phase 3. Journal everything that changes the OMS (journal.h). nullptr = no journal.
+    void set_journal(OrderJournal* journal);
+    // After a restart: rebuild the OMS from the journal at `path`, then treat every order
+    // still live as UNCERTAIN until reconciled with the exchange. Call before the first tick,
+    // with the gateway already logged on with resume point result.max_exec_id. `journal`
+    // (opened on the same file) receives the records written from here on.
+    ReplayResult restore(const std::string& path, OrderJournal* journal);
 
     // Hands every report that has arrived to the OMS. Never blocks.
     void poll_reports() { deliver_reports(); }
@@ -65,6 +99,8 @@ public:
     std::size_t settle(int timeout_ms);
 
     const FeedHandler& feed() const { return feed_; }
+    // The market-data feed cannot vouch for its data (FeedRecovery is Stale): no trading.
+    void set_market_stale(bool stale) { feed_.set_data_stale(stale); }
     const RiskGate& risk() const { return risk_; }
     const OMS& oms() const { return oms_; }
 
@@ -74,6 +110,8 @@ public:
 private:
     void deliver_reports();
     void check_connection();
+    void enter_outage();
+    void start_reconcile();
 
     Strategy&                     strategy_;
     std::unique_ptr<OrderGateway> gateway_;
@@ -88,7 +126,12 @@ private:
 
     std::uint64_t intents_ = 0;
     TimestampNs   kill_ts_ = 0;
-    bool          disconnected_ = false;
+    LinkPhase     phase_ = LinkPhase::Live;
+    std::uint64_t seen_epoch_ = 0;   // the gateway link epoch we last reconciled against
+    std::int64_t  outage_start_ns_ = 0;
+    std::int64_t  reconcile_start_ns_ = 0;
+    RecoveryStats recovery_;
+    OrderJournal* journal_ = nullptr;
 };
 
 }  // namespace oms

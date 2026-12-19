@@ -9,11 +9,14 @@
 // they arrive instead of waiting for the next market tick.
 
 #include "feed_arbiter.h"
+#include "md_recovery.h"
 #include "types.h"
 #include "udp.h"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace oms {
@@ -28,10 +31,29 @@ struct PollHook {
     std::function<void()>                      on_ready;  // called when any of them is readable
 };
 
+// One market-data line: unicast on 127.0.0.1:port, or a multicast group (Phase 3).
+struct MdLineSpec {
+    std::uint16_t port  = 0;
+    std::string   group;               // empty = unicast
+    std::string   iface = "127.0.0.1";
+};
+
+using StaleCallback = std::function<void(bool stale)>;
+
 class MdReceiver {
 public:
     // One socket per port, bound on 127.0.0.1. Port 0 picks a free port.
     explicit MdReceiver(const std::vector<std::uint16_t>& ports, std::int64_t gap_timeout_ns = 10'000'000);
+    MdReceiver(const std::vector<MdLineSpec>& lines, std::int64_t gap_timeout_ns);
+
+    // Phase 3: recover holes over TCP from the exchange's recovery server instead of skipping
+    // them (md_recovery.h). Without this the receiver behaves exactly as before.
+    void enable_recovery(const std::string& host, std::uint16_t port, const FeedRecoveryConfig& config = {});
+    // Called when the feed becomes stale (true) or trusted again (false), before the ticks of
+    // that moment are delivered.
+    void set_stale_callback(StaleCallback cb) { on_stale_ = std::move(cb); }
+    const FeedRecovery* recovery() const { return recovery_.get(); }
+    const MdRecoveryClient* recovery_client() const { return client_.get(); }
 
     // Receives until the session ends, calling on_tick for each tick in order.
     // The session ends on an EndOfSession message, or after idle_timeout_ms
@@ -56,6 +78,11 @@ private:
     std::uint64_t              bad_packets_ = 0;
     bool                       got_end_     = false;
     SeqNum                     end_seq_     = 0;
+    std::unique_ptr<MdRecoveryClient> client_;
+    std::unique_ptr<FeedRecovery>     recovery_;
+    std::int64_t                      end_grace_ns_;
+    StaleCallback                     on_stale_;
+    bool                              stale_ = false;
 };
 
 }  // namespace oms

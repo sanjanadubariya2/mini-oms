@@ -18,6 +18,7 @@ struct MdLineConfig {
     std::string   host      = "127.0.0.1";
     std::uint16_t port      = 30001;
     double        drop_prob = 0.0;  // 0..1, chance each tick is not sent on this line
+    std::string   mcast_iface;      // non-empty: `host` is a multicast group, sent via this interface
 };
 
 struct MdLineStats {

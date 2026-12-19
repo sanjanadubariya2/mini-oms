@@ -1,0 +1,18 @@
+4c4
+< 2026-12-11    5000/5000      66    1282.89    1283.36    1282.30     -3.7 bp     +4.6 bp
+---
+> 2026-12-11    5000/5000      66    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+6c6
+< 2026-12-15    5000/5000      66    1276.11    1276.68    1280.20     -4.5 bp    -31.9 bp
+---
+> 2026-12-15    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+10a11
+> late fills: 3 of 462 orders filled on a later tick than the one they were decided on
+21a23
+> late fills: 2 of 396 orders filled on a later tick than the one they were decided on
+24c26,28
+< TWAP -3.3 bp   VWAP -2.9 bp
+---
+> TWAP -3.2 bp   VWAP -2.9 bp
+> 
+> order links  outages 0  reconciled 0  halted 0  status requests 0

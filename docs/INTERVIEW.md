@@ -343,3 +343,99 @@ on the wire. In-process tick-to-trade: touch +16% at p50 (~40 ns), book +3% (p99
 benchmark scale (300,000 resting): p50 ×1.8, because each maker fill now touches a cold per-order record. Know the
 fix (derive cum and exchange id from the book entry) and why it was not worth doing at < 900 orders a day.
 Engine cancel ~1 µs, replace 0.75–1 µs p50 on a throttled laptop. Say "measured on battery, paired", not a clean number.
+
+## Upgrade Phase 3: market-data and order-session recovery (concepts to explain)
+
+**What changed, in one breath.** Before, every network failure was either fatal or silent. Now:
+- a lost UDP tick is recovered (from the other line, by retransmission over TCP, or from a snapshot), and if it
+  can't be recovered the feed is marked stale and nothing trades on it;
+- a dropped order connection is reconnected with backoff, logged on to the same exchange session, the missed
+  reports are replayed, and anything still in doubt is asked about (STATUS). Nothing is ever resent automatically;
+- every order event is written to a journal before it is sent, so a restarted process can rebuild its OMS.
+
+All of this is a simulation of the ideas (FIX session layer, exchange retransmission and snapshot services). It is
+not FIX and not NSE/BSE's actual recovery protocol.
+
+**TCP reliability is not an execution guarantee (the key answer).** TCP promises that bytes written on *one
+connection* arrive in order or the connection breaks. It says nothing about:
+- *what happened to bytes in flight when it breaks*: your order may or may not have reached the exchange; the fill
+  report the exchange sent may be in a kernel buffer that is now gone;
+- *what the peer did with them*: "delivered to the socket" is not "accepted by the matching engine";
+- *anything across connections or restarts*: a new connection starts with no memory.
+
+So the application needs its own identity and sequencing on top: a session key that outlives connections, exec ids
+to replay from ("send me everything after exec id 812"), client order ids the exchange deduplicates, and a way to
+ask "what is the state of order 17?" That is what FIX's session layer (MsgSeqNum, ResendRequest, OrderStatusRequest)
+exists for. Here, replay is keyed on exec ids instead of a separate message sequence number: they already order a
+session's reports.
+
+**Why never resend.** After a disconnect you do not know whether an in-flight order arrived. Resending risks a
+second order: a doubled position. Ask instead: replay tells you about everything the exchange did, STATUS answers
+`NOT_RECEIVED` for an order it never saw. The exchange also rejects a repeated client order id (defence in depth),
+but the client does not depend on it. If the exchange itself restarted (new instance id / UNKNOWN_SESSION), the
+answers can't be trusted, so the pipeline **halts** rather than guessing. Halting is a feature: a human decides.
+
+**UNCERTAIN orders and reservations.** During an outage live orders are UNCERTAIN: they keep their risk reservation
+(they may still fill) and nothing new is sent. Reconciliation resolves each one from replayed reports or STATUS.
+Trading resumes only when none are left.
+
+**The journal (write-ahead log).**
+- Record the intent *before* sending: if you crash after sending but before writing, you have an order you don't
+  know about. Write first, then send; on restart, any order in the journal without a final report is UNCERTAIN.
+- Records are length + type + payload + CRC-32. A crash mid-write leaves a torn last record; replay stops there and
+  truncates it. (Limitation: a corrupt record in the middle looks the same.)
+- Durability is a policy, not a yes/no: `write()` survives a process crash (the data is in the kernel's page cache);
+  only `fsync()` survives power loss. Measured: ~1 µs per record without fsync, ~2.5 ms with it on this disk. 2.5 ms
+  per order would dominate tick-to-trade, so the default is no fsync; the real-world answer is group commit (one
+  fsync for a batch) or a battery-backed / replicated log.
+- On `/mnt/c` (WSL's 9p filesystem) a plain write costs 0.5 ms. Where you put the file matters more than the code.
+
+**Market-data recovery: three tools, cheapest first.**
+1. A/B arbitration: the same feed on two lines, take whichever copy arrives first. Free, but both can lose the same
+   tick.
+2. Retransmission: ask a TCP service for the missing range. Exact, but a round trip (~0.1 ms here) plus the wait
+   for line B first (10 ms).
+3. Snapshot: if the range has aged out of the server's window, take the current state and skip the gap. You lose
+   the ticks in between (here: their volume). Stale: if neither works, mark the data unreliable and stop trading on
+   it.
+
+Recovery makes the data complete, not on time. A gap is only visible when the next tick arrives, then you wait for
+line B, then ask. Decisions on recovered ticks go out late: at 500 ticks/s (2 ms per tick) late fills were as high or
+higher with recovery than without; at 50 ticks/s, where the ~11 ms recovery fits inside one tick, recovery had far
+fewer (2 vs 25). The answer depends on how recovery time compares with the time between updates. Say this before
+they do.
+
+**A bug worth telling (B12, livelock).** The benchmark hung at 99% CPU. A snapshot older than the hole was being
+accepted as "recovery", the hole was still there, so it asked again, forever. Fix: a snapshot must reach the end of
+the hole or the feed goes stale, and retries are rate-limited. Lesson: every recovery loop needs a proof of
+progress or a bound. A regression test now pins it (`test_unfillable_hole_does_not_loop`).
+
+**A second one (B11).** A duplicate-id reject overtook the original order's ACK on the wire, because the reject was
+written directly while the ACK was still queued. Fix: flush the queue before writing the reject. Ordering on one
+connection is only guaranteed if *you* keep one output queue.
+
+**C++ points.**
+- `BufferedConn` (RAII): owns the socket and an outbound queue; handles partial writes, `EINTR` (retry), `EAGAIN`
+  (queue and ask `poll` for `POLLOUT`), and a bounded queue (a slow consumer is disconnected rather than growing
+  memory without limit or blocking the exchange: B5).
+- `IoOps`: send/recv as a small struct of function pointers, so tests can script "the kernel accepted 3 bytes" or
+  "EINTR twice" without a real network. Dependency injection without virtual calls on every send.
+- State machines as `enum class` + one function that moves between states (gateway: Down / LoggingOn / Up / Failed;
+  pipeline: Live / Outage / Reconciling / Failed; feed: Live / Retransmitting / Snapshotting / Stale).
+- Bounded everything: arbiter pending ticks, recovery window, retransmit count, reconnect attempts and backoff,
+  journal record size. Every unbounded buffer is a memory leak waiting for a bad day.
+- Packed wire structs with `static_assert` on size, decoded by `memcpy`; versioned protocol (v4), older peers
+  refused explicitly.
+
+**Numbers (results/analysis.md, under background load).**
+- Normal path: no measurable change (in-process touch p50 176 → 176 ns, paired); the session layer over TCP: no
+  consistent difference within ±6 µs.
+- A+B 5% loss: 3–8 ticks lost without recovery, 0 with; recovery ~11–16 ms per hole (mostly the 10 ms wait for B).
+- MD retransmit over TCP ~0.1 ms p50; reconnect to Live ~80 µs; reconnect + STATUS for 100 orders ~0.3 ms.
+- Fault injection (three cuts over the replay, two sessions each): 6 outages, 6 reconciled, every day fully filled,
+  exchange orders = OMS orders, 0 duplicates. The old protocol with one cut: that day's pipelines stopped at 151
+  and 164 of 5000.
+
+**Weak spots to own.** Exchange session state is in memory (an exchange restart → client halts, no failover). The
+journal doesn't store risk state (kill switch). Snapshot is top of book only. `mini_oms --journal` writes the
+journal; the restore path is exercised in tests (`test_journal`), not from the command line.

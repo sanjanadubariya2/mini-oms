@@ -9,6 +9,7 @@
 
 #include "cli.h"
 #include "csv_loader.h"
+#include "journal.h"
 #include "latency.h"
 #include "md_receiver.h"
 #include "pipeline.h"
@@ -18,6 +19,7 @@
 #include "types.h"
 
 #include <cstdio>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -26,6 +28,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -43,6 +47,13 @@ struct Options {
     int           wait_sec = 60;
     std::string   orders   = "auto";  // sim | tcp; auto = tcp with --feed udp, sim with --feed file
     std::uint16_t order_port = 31001;
+    std::string   order_session = "logon";  // logon (Phase 3 session layer) | anonymous
+    int           heartbeat_ms  = 500;
+    std::string   mcast_a, mcast_b;
+    std::string   mcast_iface   = "127.0.0.1";
+    std::uint16_t recovery_port = 0;        // 0 = no market-data recovery (holes are skipped)
+    std::string   journal_dir;              // empty = no journal
+    std::string   replay_journal;           // print the OMS rebuilt from this journal and exit
     std::string   algo     = "both";
     AlgoConfig    algo_cfg;
     bool          latency  = false;
@@ -57,10 +68,22 @@ market data:
   --port-a N         UDP port of line A for --feed udp (default 30001)
   --port-b N         UDP port of line B, 0 = no line B (default 0)
   --wait-sec N       give up if no UDP data arrives in N seconds (default 60)
+  --mcast-a GROUP    receive line A from this multicast group (with --port-a)
+  --mcast-b GROUP    receive line B from this multicast group (with --port-b)
+  --mcast-iface IP   interface to join on (default 127.0.0.1)
+  --recovery-port N  recover lost ticks from the exchange's TCP recovery service
+                     (retransmission, then snapshot; stale data stops trading).
+                     0 = off: holes are skipped after the A/B wait (default 0)
 orders:
   --orders WHERE     sim (fill in-process) | tcp (send to the exchange)
                      (default: tcp with --feed udp, sim with --feed file)
   --order-port N     exchange order-entry TCP port (default 31001)
+  --order-session S  logon: session layer with heartbeats, reconnect, replay and
+                     reconciliation (default) | anonymous: the pre-Phase 3 protocol
+  --heartbeat-ms N   order-session heartbeat interval, 0 = none (default 500)
+  --journal DIR      write an order event journal per pipeline into DIR (use a Linux
+                     filesystem: on /mnt/c each record costs ~0.5 ms instead of ~1 us)
+  --replay-journal F rebuild an OMS from journal F, print it, and exit
 strategy:
   --algo NAME        both | twap | vwap | periodic (default both)
   --side SIDE        buy | sell (default buy)
@@ -111,6 +134,23 @@ std::optional<Options> parse_args(int argc, char** argv) {
             o.orders = val;
         } else if (key == "--order-port") {
             o.order_port = cli::port(val, key);
+        } else if (key == "--order-session") {
+            if (val != "logon" && val != "anonymous") throw std::invalid_argument("--order-session must be logon or anonymous");
+            o.order_session = val;
+        } else if (key == "--heartbeat-ms") {
+            o.heartbeat_ms = static_cast<int>(cli::integer(val, key, 0, 60'000));
+        } else if (key == "--mcast-a") {
+            o.mcast_a = val;
+        } else if (key == "--mcast-b") {
+            o.mcast_b = val;
+        } else if (key == "--mcast-iface") {
+            o.mcast_iface = val;
+        } else if (key == "--recovery-port") {
+            o.recovery_port = cli::port(val, key, true);
+        } else if (key == "--journal") {
+            o.journal_dir = val;
+        } else if (key == "--replay-journal") {
+            o.replay_journal = val;
         } else if (key == "--algo") {
             if (val != "both" && val != "twap" && val != "vwap" && val != "periodic") {
                 throw std::invalid_argument("--algo must be both, twap, vwap or periodic");
@@ -157,15 +197,29 @@ std::unique_ptr<MatchingEngine> make_engine(const Options& o) {
 GatewayFactory gateway_factory(const Options& o, MatchingEngine* engine) {
     if (o.orders == "tcp") {
         const std::uint16_t port = o.order_port;
-        return [port] { return std::make_unique<TcpOrderGateway>("127.0.0.1", port); };
+        if (o.order_session == "anonymous") {
+            return [port] { return std::make_unique<TcpOrderGateway>("127.0.0.1", port); };
+        }
+        // One exchange session per pipeline; keys unique to this process run.
+        const std::uint64_t base = (static_cast<std::uint64_t>(::getpid()) << 32) ^
+                                   (static_cast<std::uint64_t>(std::time(nullptr)) << 8);
+        auto next = std::make_shared<std::uint64_t>(0);
+        const auto hb = static_cast<std::uint32_t>(o.heartbeat_ms);
+        return [port, base, next, hb] {
+            SessionConfig c;
+            c.session_key = base + ++*next;
+            c.heartbeat_ms = hb;
+            return std::make_unique<TcpOrderGateway>("127.0.0.1", port, c);
+        };
     }
     if (engine) return [engine] { return std::make_unique<BookGateway>(*engine); };
     return {};
 }
 
 std::string orders_label(const Options& o) {
-    return o.orders == "tcp" ? "tcp 127.0.0.1:" + std::to_string(o.order_port) + ", one session per pipeline"
-                             : "in-process simulator";
+    if (o.orders != "tcp") return "in-process simulator";
+    return "tcp 127.0.0.1:" + std::to_string(o.order_port) + ", one session per pipeline" +
+           (o.order_session == "logon" ? ", logon + heartbeat " + std::to_string(o.heartbeat_ms) + " ms" : ", anonymous");
 }
 
 // Book mode only (touch-mode output stays byte-identical to the Phase 0 baseline).
@@ -192,7 +246,8 @@ struct StreamInfo {
 
 // Calls on_tick for every tick from the chosen source, in sequence order.
 // For UDP, `hook` lets order sessions share the receive loop.
-StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const PollHook* hook = nullptr) {
+StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const PollHook* hook = nullptr,
+                        const StaleCallback& on_stale = {}) {
     StreamInfo info;
     const auto count = [&](const Tick& t, std::int64_t rx_ns) {
         if (info.ticks++ == 0) info.first_ts = t.ts_ns;
@@ -206,11 +261,18 @@ StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const Pol
         return info;
     }
 
-    std::vector<std::uint16_t> ports{o.port_a};
-    if (o.port_b != 0) ports.push_back(o.port_b);
-    MdReceiver rx(ports);
+    std::vector<MdLineSpec> lines{MdLineSpec{o.port_a, o.mcast_a, o.mcast_iface}};
+    if (o.port_b != 0) lines.push_back(MdLineSpec{o.port_b, o.mcast_b, o.mcast_iface});
+    MdReceiver rx(lines, 10'000'000);
+    if (o.recovery_port != 0) {
+        rx.enable_recovery("127.0.0.1", o.recovery_port);
+        rx.set_stale_callback(on_stale);
+    }
 
-    info.label = "udp 127.0.0.1:" + std::to_string(o.port_a) + (o.port_b ? "," + std::to_string(o.port_b) : "");
+    const auto where = [](const std::string& group, std::uint16_t port) {
+        return (group.empty() ? std::string("127.0.0.1") : group) + ":" + std::to_string(port);
+    };
+    info.label = "udp " + where(o.mcast_a, o.port_a) + (o.port_b ? "," + where(o.mcast_b, o.port_b) : "");
     std::fprintf(stderr, "waiting for market data on %s ...\n", info.label.c_str());
     if (!rx.run(count, o.wait_sec * 1'000, 2'000, hook)) {
         throw std::runtime_error("no market data within " + std::to_string(o.wait_sec) + " s (is ./build/exchange running?)");
@@ -224,6 +286,15 @@ StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const Pol
                   u(arb.duplicates()), u(arb.held()), u(arb.lost()), u(rx.bad_packets()),
                   rx.got_end_of_session() ? "end-of-session received" : "ended by idle timeout");
     info.feed_report = buf;
+    if (const FeedRecovery* r = rx.recovery()) {
+        const FeedRecoveryStats& s = r->stats();
+        std::snprintf(buf, sizeof buf,
+                      "\n      recovery: %llu tick(s) retransmitted (%llu request(s), %llu failed), %llu snapshot(s),"
+                      " %llu stale episode(s), recovery max %.1f ms, ended %s",
+                      u(s.recovered_ticks), u(s.retransmit_requests), u(s.retransmit_failed), u(s.snapshots_applied),
+                      u(s.stale_episodes), static_cast<double>(s.max_recovery_ns) / 1e6, to_string(r->state()));
+        info.feed_report += buf;
+    }
     return info;
 }
 
@@ -337,9 +408,22 @@ void run_algos(const Options& o) {
         session.set_latency_recorder(latency.get());
     }
 
+    std::vector<std::unique_ptr<OrderJournal>> journals;  // outlive their pipelines
+    if (!o.journal_dir.empty()) {
+        std::filesystem::create_directories(o.journal_dir);
+        session.set_pipeline_hook([&](Pipeline& p, std::int32_t date, std::size_t algo) {
+            const std::string path = o.journal_dir + "/" + std::to_string(date) + "_" +
+                                     algo_slug(session.algos()[algo]) + ".journal";
+            std::filesystem::remove(path);  // each run journals afresh
+            journals.push_back(std::make_unique<OrderJournal>(path, static_cast<std::uint64_t>(date) * 16 + algo));
+            p.set_journal(journals.back().get());
+        });
+    }
+
     const PollHook hook{[&](std::vector<int>& fds) { session.add_order_fds(fds); }, [&] { session.poll_reports(); }};
     const StreamInfo info =
-        stream_ticks(o, [&](const Tick& t, std::int64_t rx_ns) { session.on_tick(t, rx_ns); }, &hook);
+        stream_ticks(o, [&](const Tick& t, std::int64_t rx_ns) { session.on_tick(t, rx_ns); }, &hook,
+                     [&](bool stale) { session.set_market_stale(stale); });
     session.finish();
     if (info.ticks == 0) throw std::runtime_error("no ticks received");
 
@@ -353,6 +437,21 @@ void run_algos(const Options& o) {
 
     print_algo_results(session);
     print_engine(engine.get());
+    if (o.orders == "tcp" && o.order_session == "logon") {
+        const LinkSummary& l = session.links();
+        std::printf("\norder links  outages %llu  reconciled %llu  halted %llu  status requests %llu\n",
+                    static_cast<unsigned long long>(l.outages), static_cast<unsigned long long>(l.reconciliations),
+                    static_cast<unsigned long long>(l.failed), static_cast<unsigned long long>(l.status_requests));
+    }
+    if (!journals.empty()) {
+        std::uint64_t records = 0, bytes = 0;
+        for (const auto& j : journals) {
+            records += j->stats().records;
+            bytes += j->stats().bytes;
+        }
+        std::printf("journal      %zu file(s) in %s, %llu records, %llu bytes (fsync: none)\n", journals.size(),
+                    o.journal_dir.c_str(), static_cast<unsigned long long>(records), static_cast<unsigned long long>(bytes));
+    }
 
     const std::vector<std::string> written = write_algo_results(session, "results");
     std::printf("\nwritten: ");
@@ -368,6 +467,22 @@ int main(int argc, char** argv) {
         const std::optional<Options> opts = parse_args(argc, argv);
         if (!opts) return 0;
 
+        if (!opts->replay_journal.empty()) {
+            OMS oms;
+            const ReplayResult r = replay_journal(opts->replay_journal, oms);
+            const OmsStats& st = oms.stats();
+            const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+            std::printf("journal %s: %s%s\n", opts->replay_journal.c_str(), r.ok ? "ok" : "NOT ok: ",
+                        r.ok ? "" : r.error.c_str());
+            std::printf("records %llu  orders %llu  reports %llu  good bytes %zu  torn tail %zu  resume exec id %llu\n",
+                        u(r.records), u(r.new_orders), u(r.reports), r.good_bytes, r.torn_bytes, u(r.max_exec_id));
+            std::printf("rebuilt OMS: orders %llu  fills %llu  bought %lld  sold %lld  open %zu  uncertain %zu  anomalies %llu"
+                        "  invariants %s\n",
+                        u(st.orders), u(st.fills), static_cast<long long>(st.bought_qty),
+                        static_cast<long long>(st.sold_qty), oms.open_orders(), oms.uncertain_orders(),
+                        u(st.anomalies), oms.check_invariants() ? "hold" : "BROKEN");
+            return r.ok ? 0 : 1;
+        }
         std::filesystem::create_directories("results");
         if (opts->algo == "periodic") {
             run_periodic(*opts);

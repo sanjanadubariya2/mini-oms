@@ -79,6 +79,20 @@ At `--rate 500` (2 ms per tick) with no packet loss, the two-process run gives a
 as the single-process run: a handful of orders (1–58 of 858 in the Phase 0 baseline) still fill on a
 later tick, which moves average prices by up to 10 paise. At higher rates far more orders do (see [Order entry](#order-entry-tcp)).
 
+Recovery and fault options (upgrade Phase 3, see [Recovery](#recovery-upgrade-phase-3)):
+
+```bash
+# trading side: ask the exchange's TCP recovery service for ticks lost on both lines, journal every order event
+./build/mini_oms --feed udp --port-b 30002 --recovery-port 31002 --journal ~/oms_journal
+# exchange: 5% loss per line, and cut every order connection at ticks 400, 1200 and 2000 (of the whole replay)
+./build/exchange --port-b 30002 --drop-a 0.05 --drop-b 0.05 --rate 500 --drop-orders-at 400,1200,2000
+# rebuild an OMS from a journal file and check its invariants
+./build/mini_oms --replay-journal ~/oms_journal/20261210_twap.journal
+```
+
+Multicast instead of unicast UDP: `--mcast-a 239.1.1.1 --mcast-b 239.1.1.2` on both programs. Keep the journal on a
+Linux filesystem (`~`), not `/mnt/c`: there a plain write costs ~0.5 ms instead of ~1 µs.
+
 Outputs go to `results/`:
 - `algo_days.csv`: one row per algo per day.
 - `fills_twap.csv` and `fills_vwap.csv`: every child fill.
@@ -150,6 +164,7 @@ exchange ──UDP line A──┐
 
 Measured on this data with 5% random loss per line, one line alone loses about 140 of 2,625 ticks.
 With A/B lines together 3–8 are lost (seeds 1–3): the ticks dropped on *both* lines, expected 2,625 × 0.05² ≈ 6.6.
+With `--recovery-port` those are fetched again over TCP and **0** are lost (next section).
 
 ## Order entry (TCP)
 
@@ -159,7 +174,8 @@ mini_oms pipeline ──NEW / CANCEL / REPLACE──> OrderServer ─> MatchingE
 ```
 
 - **Wire format** (`order_protocol.h`): binary, a fixed size per message type, each message starting with a
-  4-byte header whose `length` covers the whole message. Version 3 (upgrade Phase 2): `NewOrder` 31 bytes,
+  4-byte header whose `length` covers the whole message. Version 4 (upgrade Phase 3) adds `Logon`, `LogonAck`,
+  `Heartbeat` and `StatusRequest` to version 3 (upgrade Phase 2): `NewOrder` 31 bytes,
   `CancelRequest` 12, `ReplaceRequest` 28, `ExecReport` 86 (exchange order id, exec id, cum / leaves / order
   quantity, current limit), `CancelReject` 38. Any other version is refused (both ends are built together).
 - **Order lifecycle** (`oms.h`, [architecture §5](docs/architecture.md)): PENDING_NEW, WORKING, PARTIALLY_FILLED,
@@ -189,13 +205,48 @@ of latency. Share of orders filled late, measured on this machine (WSL2, loopbac
 
 | replay rate | time per tick | late fills |
 |------------:|--------------:|-----------:|
-| full speed  | ~0            | 100% (some runs abort: known bug B6) |
+| full speed  | ~0            | 100% (B6 abort fixed in upgrade Phase 3: 10/10 runs ok) |
 | 20,000/s    | 50 µs         | 61–68%     |
 | 10,000/s    | 100 µs        | 20–46% over 15 runs |
 | 2,000/s     | 500 µs        | 0–2%       |
 | 500/s       | 2 ms          | 0–58 orders of 858 (0–7%) |
 
 (Phase 0 and Phase 1 runs, both fill models. Late fills vary a lot from run to run on this VM.)
+
+## Recovery (upgrade Phase 3)
+
+Simulated recovery mechanisms modelled on the ideas real venues use; not FIX, not an exchange's actual protocol.
+Design and state machines: [architecture §14](docs/architecture.md).
+
+- **TCP is reliable per connection, not per order.** When a connection breaks, an order in flight may or may not
+  have reached the exchange, and fill reports in flight are lost. So the order protocol has a session layer:
+  - `Logon {session_key, last_exec_id}`: the exchange keeps the session across connections and replays every
+    report after `last_exec_id`;
+  - heartbeats (default 500 ms) detect a dead peer; the client reconnects with bounded exponential backoff;
+  - orders still in doubt are asked about with `StatusRequest`; the exchange answers from its engine, or
+    `NOT_RECEIVED`. Orders are **never resent automatically**, and the exchange rejects a repeated client order id;
+  - trading resumes only when no order is UNCERTAIN. If the exchange restarted (its session is unknown) or an
+    answer contradicts the OMS, the pipeline halts instead of guessing.
+  - `--order-session anonymous` keeps the old behaviour (a lost connection ends that day's trading).
+- **Journal** (`--journal DIR`): every order, cancel, replace, report and outage is written to an append-only file
+  *before* it is acted on, each record with a CRC. `--replay-journal FILE` rebuilds the OMS from it. Durability:
+  `write()` without `fsync` (survives a process crash, not a power cut; fsync costs ~2.5 ms per record here).
+- **Market data**: when both lines lose a tick, the receiver waits 10 ms for line B, then asks the exchange's
+  recovery service (TCP, last 65,536 ticks) to retransmit the range; if it has aged out, it takes a snapshot of the
+  current tick; if that fails too, the feed is marked **stale** and the strategies do not trade on it.
+
+| measured (two processes, details in `results/analysis.md`) | result |
+|---|---|
+| A+B 5% loss each, seeds 1–3: ticks lost without / with recovery | 3–8 / 0 |
+| time to recover a hole (mostly the wait for line B) | 11–16 ms |
+| order connections cut 3 times (2 sessions each): outages / reconciled / halted | 6 / 6 / 0, every day fully filled |
+| one cut with the old anonymous protocol | that day stops: 151 and 164 of 5,000 filled |
+| exchange orders = OMS orders; duplicate order ids at the exchange | all 18 runs / 0 |
+| tick-to-trade change on the normal path (paired) | none measurable |
+
+Recovery makes the data complete, not on time: an order based on a recovered tick reaches the exchange after
+the market has moved. At 500 ticks/s recovery had as many or more late fills than skipping the lost ticks; at
+50 ticks/s, where the 10 ms wait fits inside one tick, it had far fewer (2 vs 25).
 
 ## Latency (`--latency`)
 
@@ -322,9 +373,14 @@ Fill model:
 - `--fill-model touch` keeps the original model (every order fills in full at the touch) as a regression
   mode; it reproduces the Phase 0 results byte for byte.
 
+Recovery (upgrade Phase 3):
+- The exchange keeps its sessions in memory only: if it restarts, clients halt (no failover, no exchange journal).
+- A snapshot is the latest top-of-book tick; the volume of skipped ticks is lost.
+- The journal does not store the risk state (a restarted kill switch is untripped). `mini_oms --journal` writes
+  journals; restoring a running pipeline from one is exercised only by the tests (`test_journal`).
+
 Not built:
-- Order persistence and recovery after a crash, retransmission requests for lost UDP
-  packets, more than one symbol, and multiple threads (each process is one thread).
+- More than one symbol, and multiple threads (each process is one thread).
 - Latency was measured in a WSL2 VM over loopback. It shows the shape of the costs (code vs kernel),
   not the absolute numbers a production server would achieve.
 
@@ -332,8 +388,8 @@ Not built:
 
 ```
 include/, src/   one header + source per box, plus the networking layer
-tests/           17 test executables (ctest), including real UDP/TCP over localhost
-bench/           bench_book.cpp: order book micro-benchmarks
+tests/           21 test executables (ctest), including real UDP/TCP over localhost
+bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect)
 tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
@@ -352,3 +408,4 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Upgrade Phase 0: audit and verified baseline (`docs/BASELINE.md`)
 - [x] Upgrade Phase 1: shared limit order book and matching engine (`IMPLEMENTATION_PROGRESS.md`)
 - [x] Upgrade Phase 2: order lifecycle, cancel/replace, protocol v3 (`IMPLEMENTATION_PROGRESS.md`)
+- [x] Upgrade Phase 3: session layer v4, reconnect and reconciliation, journal, market-data recovery, multicast

@@ -118,6 +118,51 @@ void ExchangeSim::report(ExecType type, const Order& o, bool filled, Qty last_qt
     r.limit_px = o.limit_px;
     r.response_to = to;
     outbox_.push_back(r);
+    if (!keep_history_ || o.id == 0) return;
+    if (o.id >= known_by_id_.size()) {
+        if (type == ExecType::CancelReject) return;  // about an id never accepted: nothing to remember
+        known_by_id_.resize(static_cast<std::size_t>(o.id) + 1 + 1'024, 0);
+    }
+    std::uint32_t& slot = known_by_id_[static_cast<std::size_t>(o.id)];
+    if (slot == 0) {
+        if (type == ExecType::CancelReject) return;
+        known_.push_back(Known{});
+        slot = static_cast<std::uint32_t>(known_.size());
+    }
+    Known& k = known_[slot - 1];
+    k.last_exec = r.exec_id;
+    if (type == ExecType::CancelReject) return;  // changes nothing about the order
+    k.exch_id = o.exch_order_id;
+    k.qty = o.qty;
+    k.px = o.limit_px;
+    k.cum = r.cum_qty;
+    k.leaves = r.leaves_qty;
+}
+
+ExecReport ExchangeSim::order_status(OrderId id) const {
+    ExecReport r;
+    r.type = ExecType::Status;
+    r.order_id = id;
+    r.ts_ns = now_;
+    if (id == 0 || id >= known_by_id_.size() || known_by_id_[static_cast<std::size_t>(id)] == 0) {
+        r.reason = ExecReason::NotReceived;
+        return r;
+    }
+    const Known& k = known_[known_by_id_[static_cast<std::size_t>(id)] - 1];
+    r.exch_order_id = k.exch_id;
+    r.exec_id = k.last_exec;
+    r.cum_qty = k.cum;
+    r.leaves_qty = k.leaves;
+    r.order_qty = k.qty;
+    r.limit_px = k.px;
+    return r;
+}
+
+std::size_t ExchangeSim::cancel_all(ExecReason why) {
+    const std::size_t n = resting_.size();
+    for (const Order& o : resting_) report(ExecType::Cancelled, o, false, o.qty, 0, why);
+    resting_.clear();
+    return n;
 }
 
 }  // namespace oms

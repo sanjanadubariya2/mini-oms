@@ -1,0 +1,2 @@
+journal append (report record, 95 B)  fsync none   p50    506090 ns  p99   1396089 ns  max   14936247 ns  (n=100000)
+journal append (report record, 95 B)  fsync always p50   1662440 ns  p99   4586579 ns  max    7852567 ns  (n=300)

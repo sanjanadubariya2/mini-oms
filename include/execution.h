@@ -9,9 +9,14 @@
 
 namespace oms {
 
+class OrderJournal;
+
 class Execution {
 public:
     Execution(OMS& oms, OrderGateway& gateway) : oms_(oms), gateway_(gateway) {}
+
+    // Phase 3: every new order is journalled after the OMS assigns its id and before it is sent.
+    void set_journal(OrderJournal* j) { journal_ = j; }
 
     // Only call this with an intent that RiskGate::check() passed.
     OrderId send(const OrderIntent& intent, TimestampNs now);
@@ -21,6 +26,7 @@ public:
 private:
     OMS&          oms_;
     OrderGateway& gateway_;
+    OrderJournal* journal_ = nullptr;
     std::uint64_t sent_ = 0;
 };
 

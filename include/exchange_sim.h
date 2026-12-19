@@ -31,6 +31,10 @@ namespace oms {
 
 class ExchangeSim final : public OrderGateway {
 public:
+    // keep_history: remember every order's latest state so order_status() can answer (the
+    // exchange process turns it on for reconciliation; the in-process pipeline does not need it).
+    explicit ExchangeSim(bool keep_history = false) : keep_history_(keep_history) {}
+
     // New market data. Resting orders that now cross are filled.
     void on_tick(const Tick& t);
 
@@ -50,6 +54,11 @@ public:
 
     std::size_t resting_orders() const { return resting_.size(); }
 
+    // Phase 3 (needs keep_history): the latest state of a client order as a STATUS report
+    // (reason NotReceived if never seen), and cancel-all for cancel-on-disconnect.
+    ExecReport order_status(OrderId id) const;
+    std::size_t cancel_all(ExecReason why);
+
 private:
     bool crosses(Side side, Price limit_px) const;
     Price touch_price(Side side) const { return side == Side::Buy ? ask_ : bid_; }
@@ -67,6 +76,18 @@ private:
     ExecId      next_exec_id_ = 0;
     ExchOrderId next_exch_id_ = 0;
     OrderId     max_seen_id_  = 0;
+    bool        keep_history_ = false;
+
+    struct Known {
+        ExchOrderId exch_id = 0;
+        ExecId      last_exec = 0;
+        Qty         qty = 0;
+        Price       px = 0;
+        Qty         cum = 0;
+        Qty         leaves = 0;
+    };
+    std::vector<Known>         known_;        // keep_history only
+    std::vector<std::uint32_t> known_by_id_;  // client id -> index + 1 into known_ (0 = never seen)
 
     std::vector<Order>      resting_;
     std::vector<ExecReport> outbox_;

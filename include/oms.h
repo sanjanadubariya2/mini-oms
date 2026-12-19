@@ -61,6 +61,11 @@ struct OmsStats {
     std::uint64_t unknown_order_reports = 0;
     std::uint64_t duplicate_submission_rejects = 0;  // exchange refused a re-used client id; original untouched
     std::uint64_t uncertain         = 0;  // transitions into UNCERTAIN
+    // Phase 3: reconciliation
+    std::uint64_t status_reports    = 0;  // STATUS answers applied
+    std::uint64_t reconciled        = 0;  // UNCERTAIN orders resolved by a STATUS answer
+    std::uint64_t not_received      = 0;  // ...of those, orders the exchange never received (now REJECTED)
+    std::uint64_t status_mismatches = 0;  // STATUS disagreed with the OMS's fills: order stays UNCERTAIN
 };
 
 class OMS {
@@ -87,12 +92,16 @@ public:
     // Connection to the exchange lost: every live order becomes UNCERTAIN (its reservation is
     // kept at the worst case). Returns how many.
     std::size_t mark_all_uncertain();
+    std::size_t uncertain_orders() const;  // how many are UNCERTAIN now
+    std::vector<OrderId> uncertain_ids() const;
+    ExecId max_exec_id() const;            // highest exec id applied to any order (the resume point)
 
     // Position and P&L, with the open position marked at `mark` (e.g. last price).
     PositionView view(Price mark) const;
 
     const Order* find(OrderId id) const;
     std::size_t open_orders() const;
+    std::size_t order_count() const { return orders_.size(); }  // every order ever registered
 
     // Orders with a fill stamped at a later market tick than the one the order
     // was decided on: the market moved while the order was in flight.
@@ -120,6 +129,7 @@ private:
     void become_uncertain(Order& o);
     void anomaly(const char* what, const ExecReport& r);
     void apply_uncertain(Order& o, const ExecReport& r);
+    void apply_status(Order& o, const ExecReport& r);
     Order* find_mutable(OrderId id) {
         return id >= 1 && id <= orders_.size() ? &orders_[static_cast<std::size_t>(id - 1)] : nullptr;
     }

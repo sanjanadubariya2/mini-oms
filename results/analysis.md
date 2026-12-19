@@ -213,4 +213,91 @@ IMPLEMENTATION_PROGRESS.md and not done.
 - B6 reproduced again: the full-speed touch run failed with "connect … Connection refused".
 - 10k/s tick-to-trade p50: touch 45.5 µs, book 38.1 µs (Phase 1: 33.0 / 32.2 µs), same caveat.
 
+### Upgrade Phase 3: market-data and order-session recovery, 2026-12-19 (working tree on top of d4cadde)
+
+**Conditions, read first.** WSL load average 3–5 on 4 vCPUs (background load throughout); g++ 15.2, kernel
+6.18.33.2-microsoft-standard-WSL2. Comparisons with Phase 2 are **paired** (both binaries alternated in the same
+session). Raw data: `results/phase3/{paired,net,bench}/`.
+
+**Correctness / determinism (exact)**
+- Touch outputs: all six files match the Phase 0 checksums; book outputs: all six match Phase 1.
+- 21/21 test suites pass in Debug, RelWithDebInfo and Release; 0 warnings.
+- Two-process tables vs the in-process tables (`results/phase3/net/identity_summary.txt`, 18 comparisons, Phase 2 and
+  Phase 3 binaries): every run with zero late fills was identical; every run that differed had late fills (or lost
+  ticks); one Phase 2 run with 3 late fills was still identical. The Phase 2 binary differs under the same load too:
+  this is timing, not the new code.
+- All 18 Phase 3 two-process runs (loss, multicast, journal, slow, fault): exchange orders = mini_oms orders (858;
+  828 / 831 / 730 with fault injection), duplicate client order ids at the exchange 0, and fill reports = orders
+  except in the book-model fault run (1,010 fill reports for 831 orders: children split across levels).
+
+**Paired A/B, in-process tick-to-trade (RelWithDebInfo, 8 alternating pairs, ns, medians)**
+
+| fill model | Phase 2 p50 / p99 | Phase 3 p50 / p99 | paired Δp50 median (per-pair range) |
+|---|---:|---:|---:|
+| touch | 176 / 346 | 176 / 326 | +0 (−10 … +29) |
+| book | 712 / 1,358 | 746 / 1,363 | +15 (−61 … +69) |
+
+The hot path gained one virtual `link()` call per report batch (replacing `connected()`), a stale check in
+`FeedHandler`, and a null-pointer check for the journal: no measurable change.
+
+**Two-process normal-path overhead of the session layer (10k ticks/s, book, A/B, 4 alternating pairs)**
+
+| | anonymous (v3 behaviour) | logon + heartbeat 500 ms |
+|---|---:|---:|
+| tick-to-trade p50, median of 4 (µs) | 34.3 | 35.8 |
+| order round trip p50, median of 4 (µs) | 62.8 | 64.4 |
+| late fills, median of 4 (of 858) | 274.5 | 273 |
+
+Per-pair tick-to-trade differences run from −4.8 to +6.5 µs: no consistent overhead is visible above the noise.
+
+**Packet loss, 500 ticks/s, touch (two processes)**
+
+| scenario | ticks lost | recovered by TCP | recovery max | late fills (both algos) |
+|---|---:|---:|---:|---:|
+| A+B 5% each, no recovery, seeds 1 / 2 / 3 | 8 / 3 / 8 | – | – | 14 / 8 / 21 |
+| A+B 5% each, recovery, seeds 1 / 2 / 3 | 0 / 0 / 0 | 8 / 3 / 8 | 14.9 / 11.4 / 11.3 ms | 54 / 8 / 28 |
+| one line 5%, recovery | 0 | 131 (124 requests) | 11.9 ms | 227 |
+| line A dead, B clean, recovery | 0 | 0 (none needed) | – | 5 |
+| multicast A+B 5% each, recovery | 0 | 3 | 11.6 ms | 7 |
+| A+B 5%, no recovery, **50 ticks/s** | 8 | – | – | 25 |
+| A+B 5%, recovery, **50 ticks/s** | 0 | 8 | 11.3 ms | 2 |
+| one line 5%, recovery, **50 ticks/s** | 0 | 131 (124 requests) | 16.0 ms | 42 |
+
+Recovery makes the data complete; it does not make it on time. A hole is only visible when the next tick arrives,
+then the receiver gives line B `ab_wait` = 10 ms before asking, then the round trip: ~11–16 ms in all. Decisions taken
+on the recovered tick go out after the exchange has moved on. At 500 ticks/s (2 ms per tick) that wait spans several
+ticks, so recovery has as many or more late fills than skipping (seeds 1 and 3; seed 2 equal). At 50 ticks/s (20 ms
+per tick) the wait fits inside one tick, and recovery has far fewer late fills than skipping (2 vs 25): skipping
+fills the orders decided before a lost tick on that lost tick. On a single line every loss costs the 10 ms wait,
+which is why single-line recovery has the most late fills at 500 ticks/s.
+
+**Order-session faults, 500 ticks/s (exchange `--drop-orders-at 400,1200,2000`: ticks of the whole 7-day replay, so three
+cuts in total, each hitting the 2 sessions connected then; the anonymous run used one cut, at tick 400)**
+
+| | logon (Phase 3) touch | logon book | anonymous |
+|---|---|---|---|
+| outages / reconciled / halted | 6 / 6 / 0 | 6 / 6 / 0 | no reconnect: both pipelines of 2026-12-11 stop |
+| days filled 5000/5000 | 13 of 13 | 13 of 13 | 11 of 13 (cut day: 151 and 164) |
+| exchange orders = fills = OMS orders | 828 | 831 (1,010 fills: book splits) | 730 |
+
+**Micro-benchmarks (`bench_recovery`, Release, 2 runs, cwd on ext4)**
+
+| measurement | p50 | p99 |
+|---|---:|---:|
+| arbiter, A/B no loss: Skip / Hold + FeedRecovery (ns per packet, mean) | 4.8–5.5 / 5.5–6.2 | – |
+| arbiter, 5%+5% loss: Skip (5,042 lost of 2 M) / Hold + recovery (0 lost) (ns per packet, mean) | 5.3–6.2 / 6.0–7.0 | – |
+| MD recovery over loopback TCP, retransmit 1 / 10 / 100 ticks (µs) | 94–105 | 283–496 |
+| … retransmit 1,000 ticks (µs) | 148–156 | 296–412 |
+| … snapshot (µs) | 97 | 227–427 |
+| link cut → pipeline Live, nothing live (µs) | 76–81 | 148–216 |
+| reconnect + STATUS reconciliation, 1 / 10 / 100 orders (µs) | 92 / 170–171 / 310–330 | 129–156 / 192–204 / 378–396 |
+| journal append 95 B, fsync none, ext4 (ns) | 1,012–1,113 | 4,138–4,579 |
+| journal append, fsync always, ext4 (ms) | 2.45–2.61 | 4.49–5.35 |
+| journal append, `/mnt/c` 9p, 1 run: fsync none (µs) / fsync always (ms) | 506 / 1.66 | 1,396 / 4.59 |
+
+(The first `retransmit 1` sample includes the TCP connect; the recovery client connects lazily on first use.)
+
+**Full speed (B6).** 10 of 10 runs at `--rate 0` succeeded (5 logon, 5 anonymous); Phase 0 failed 1 of 3, Phase 2
+1 of 2. Timing-dependent, so evidence rather than proof.
+
 <!-- measurements:end -->

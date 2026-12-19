@@ -166,7 +166,7 @@ void test_v2_bad_enums_throw() {
 void test_v3_messages_round_trip() {
     static_assert(sizeof(ExecReportMsg) == 86 && sizeof(CancelRequestMsg) == 12 && sizeof(ReplaceRequestMsg) == 28 &&
                   sizeof(CancelRejectMsg) == 38);
-    CHECK(kOeVersion == 3);
+    CHECK(kOeVersion >= 3);  // v4 only added messages
     StreamDecoder d;
 
     const auto a = bytes(encode_cancel_request(17));
@@ -244,7 +244,61 @@ void test_v3_bad_values_throw() {
 
 }  // namespace
 
+// Version 4 (Phase 3): the session layer.
+void test_v4_session_messages() {
+    static_assert(sizeof(LogonMsg) == 24 && sizeof(LogonAckMsg) == 21 && sizeof(HeartbeatMsg) == 12 &&
+                  sizeof(StatusRequestMsg) == 12);
+    CHECK(kOeVersion == 4);
+    StreamDecoder d;
+    std::vector<unsigned char> s;
+    const auto put = [&](const auto& m) {
+        const auto b = bytes(m);
+        s.insert(s.end(), b.begin(), b.end());
+    };
+    put(encode_logon(Logon{0xABCD, 991, 250}));
+    put(encode_logon_ack(LogonAck{LogonStatus::Resumed, 77, 12, 250}));
+    put(encode_heartbeat(123'456));
+    put(encode_status_request(31));
+    ExecReport st{ExecType::Status, 31, 0, 0, 5};
+    st.exec_id = 40;
+    st.cum_qty = 10;
+    st.leaves_qty = 90;
+    st.order_qty = 100;
+    append_report(st, s);
+    d.feed(s.data(), s.size());
+
+    auto m = d.next();
+    CHECK(m && m->type == OeType::Logon);
+    const Logon l = decode_logon(*m);
+    CHECK(l.session_key == 0xABCD && l.last_exec_id == 991 && l.heartbeat_ms == 250);
+    CHECK_THROWS(decode_logon_ack(*m));
+    m = d.next();
+    const LogonAck a = decode_logon_ack(*m);
+    CHECK(a.status == LogonStatus::Resumed && a.instance_id == 77 && a.replayed == 12 && a.heartbeat_ms == 250);
+    m = d.next();
+    CHECK(m && m->type == OeType::Heartbeat);
+    m = d.next();
+    CHECK(m && m->type == OeType::StatusRequest && decode_status_request(*m) == 31);
+    m = d.next();
+    const ExecReport r = decode_exec_report(*m);
+    CHECK(r.type == ExecType::Status && r.order_id == 31 && r.exec_id == 40 && r.cum_qty == 10 && r.leaves_qty == 90);
+    CHECK(!d.next());
+
+    LogonAckMsg bad = encode_logon_ack(LogonAck{LogonStatus::New, 1, 0, 0});
+    bad.status = static_cast<LogonStatus>(9);
+    const auto b = bytes(bad);
+    d.feed(b.data(), b.size());
+    CHECK_THROWS(decode_logon_ack(*d.next()));
+
+    // A v3 peer is refused by the header check, as v2 peers were by v3.
+    StreamDecoder v3(3);
+    const auto c = bytes(encode_heartbeat(1));
+    v3.feed(c.data(), c.size());
+    CHECK_THROWS(v3.next());
+}
+
 int main() {
+    test_v4_session_messages();
     test_v3_messages_round_trip();
     test_v3_bad_values_throw();
     test_v2_fields_round_trip();
