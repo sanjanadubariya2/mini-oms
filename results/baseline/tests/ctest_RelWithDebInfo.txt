@@ -1,0 +1,25 @@
+ 5/15 Test  #5: exchange_sim .....................   Passed    0.02 sec
+      Start  6: strategy
+ 6/15 Test  #6: strategy .........................   Passed    0.02 sec
+      Start  7: analytics
+ 7/15 Test  #7: analytics ........................   Passed    0.02 sec
+      Start  8: pipeline
+ 8/15 Test  #8: pipeline .........................   Passed    0.02 sec
+      Start  9: session
+ 9/15 Test  #9: session ..........................   Passed    0.02 sec
+      Start 10: md_feed
+10/15 Test #10: md_feed ..........................   Passed    0.02 sec
+      Start 11: udp
+11/15 Test #11: udp ..............................   Passed    0.38 sec
+      Start 12: order_protocol
+12/15 Test #12: order_protocol ...................   Passed    0.02 sec
+      Start 13: tcp
+13/15 Test #13: tcp ..............................   Passed    0.03 sec
+      Start 14: latency
+14/15 Test #14: latency ..........................   Passed    0.04 sec
+      Start 15: hot_path
+15/15 Test #15: hot_path .........................   Passed    0.04 sec
+
+100% tests passed, 0 tests failed out of 15
+
+Total Test time (real) =   0.98 sec

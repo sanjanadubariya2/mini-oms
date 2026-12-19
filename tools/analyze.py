@@ -347,7 +347,24 @@ def write_report(res, summary, paired, problems, latency, path, start_s, end_s):
         out += ["## Latency (last `--latency` run, nanoseconds)", "",
                 md_table(lat[["stage", "count", "p50_ns", "p90_ns", "p99_ns", "max_ns"]],
                          {c: ",d" for c in ["count", "p50_ns", "p90_ns", "p99_ns", "max_ns"]}), ""]
+    # Keep the hand-maintained benchmark section (between the markers) across regenerations.
+    kept = preserved_measurements(path)
+    if kept:
+        out += [kept, ""]
     path.write_text("\n".join(out), encoding="utf-8", newline="\n")
+
+
+MEASURE_BEGIN = "<!-- measurements:begin -->"
+MEASURE_END = "<!-- measurements:end -->"
+
+
+def preserved_measurements(path: Path) -> str:
+    """The text between the measurement markers in the existing report, markers included."""
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8")
+    start, end = text.find(MEASURE_BEGIN), text.find(MEASURE_END)
+    return text[start:end + len(MEASURE_END)] if 0 <= start < end else ""
 
 
 # --------------------------------------------------------------------------- main

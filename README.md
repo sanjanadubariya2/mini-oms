@@ -33,8 +33,8 @@ Every day the stack buys 5,000 shares between 09:30 and 15:00 with each algorith
 - **VWAP followed the market's volume curve less closely than TWAP** (6.8 vs 5.0 percentage points).
   Between 09:30 and 15:00, RELIANCE volume is close to flat apart from one-off spikes, and a 5-day
   average volume profile copies those spikes into the following days. See [Post-trade analysis](#post-trade-analysis).
-- **Latency:** tick-to-trade is **190 ns** p50 in one process. With two processes over UDP and TCP it is
-  **45 µs**, almost all of it in the kernel's TCP send. The trading loop makes **zero heap allocations**
+- **Latency:** tick-to-trade is **~180 ns** p50 in one process. With two processes over UDP and TCP it is
+  **~41 µs**, most of it in the kernel's TCP send. The trading loop makes **zero heap allocations**
   once warmed up, and a test checks this.
 
 ## Quick start (WSL / Linux)
@@ -67,8 +67,9 @@ More runs:
 ./build/exchange --port-b 30002 --drop-a 0.05 --drop-b 0.05 --rate 500
 ```
 
-At `--rate 500` (2 ms per tick) with no packet loss, the two-process run gives exactly the
-same results as the single-process run. At higher rates orders start filling on later ticks (see [Order entry](#order-entry-tcp)).
+At `--rate 500` (2 ms per tick) with no packet loss, the two-process run gives almost the same results
+as the single-process run: a handful of orders (1–58 of 858 in the Phase 0 baseline) still fill on a
+later tick, which moves average prices by up to 10 paise. At higher rates far more orders do (see [Order entry](#order-entry-tcp)).
 
 Outputs go to `results/`:
 - `algo_days.csv`: one row per algo per day.
@@ -140,7 +141,7 @@ exchange ──UDP line A──┐
   copy is lost, the receiver stops after 2 s of silence.
 
 Measured on this data with 5% random loss per line, one line alone loses about 140 of 2,625 ticks.
-With A/B lines together only about 3 are lost: the ticks dropped on *both* lines.
+With A/B lines together 3–8 are lost (seeds 1–3): the ticks dropped on *both* lines, expected 2,625 × 0.05² ≈ 6.6.
 
 ## Order entry (TCP)
 
@@ -172,11 +173,11 @@ of latency. Share of orders filled late, measured on this machine (WSL2, loopbac
 
 | replay rate | time per tick | late fills |
 |------------:|--------------:|-----------:|
-| full speed  | ~0            | 100%       |
-| 20,000/s    | 50 µs         | ~67%       |
-| 10,000/s    | 100 µs        | ~25–45% (varies run to run) |
-| 2,000/s     | 500 µs        | ~0.2%      |
-| 500/s       | 2 ms          | 0–1 orders (results identical to in-process) |
+| full speed  | ~0            | 100% (1 run in 3 aborts: known bug B6) |
+| 20,000/s    | 50 µs         | ~65%       |
+| 10,000/s    | 100 µs        | 30–46% over 5 runs |
+| 2,000/s     | 500 µs        | ~2%        |
+| 500/s       | 2 ms          | 1–58 orders of 858 (0.1–7%) over 6 runs |
 
 ## Latency (`--latency`)
 
@@ -189,40 +190,41 @@ and written to `results/latency.csv`.
 |---|---|
 | md receive → pipeline | UDP packet woke the receiver → pipeline starts (decoding, A/B arbitration, holding packets behind a gap) |
 | feed handler | tick in → market state updated |
-| strategy | market state → order intent (or nothing) |
+| strategy | position view from the OMS + market state → order intent (or nothing) |
 | risk check | intent → pass / reject |
 | order send | risk passed → order handed to the gateway (TCP `send`) |
 | tick-to-trade | packet received (or tick entry, in-process) → order sent |
-| order round trip | order sent → first ACK/REJECT processed by the OMS |
+| order round trip | risk passed (so it includes the send) → first ACK/REJECT read back |
 
-Measured on this machine (WSL2, RelWithDebInfo = `-O2 -g`), in nanoseconds:
+Measured on this machine (WSL2, RelWithDebInfo = `-O2 -g`), in nanoseconds, median of 5 runs
+(Phase 0 baseline; method, environment and Release/Debug numbers in [docs/BASELINE.md](docs/BASELINE.md)):
 
 | stage | in-process p50 | p99 | UDP+TCP 10k/s p50 | p99 |
 |---|---:|---:|---:|---:|
-| md receive → pipeline | – | – | 3,100 | 304,000 |
-| feed handler | 30 | 40 | 40 | 120 |
-| strategy | 40 | 80 | 80 | 360 |
-| risk check | 30 | 40 | 80 | 190 |
-| order send | 60 | 600 | 26,600 | 80,000 |
-| tick-to-trade | 190 | 1,000 | 45,000 | 127,000 |
-| order round trip | 90 | 1,000 | 38,000 | 162,000 |
+| md receive → pipeline | – | – | 4,200 | 88,000 |
+| feed handler | 30 | 31 | 30 | 130 |
+| strategy | 30 | 60 | 80 | 370 |
+| risk check | 30 | 31 | 80 | 240 |
+| order send | 60 | 610 | 22,700 | 60,000 |
+| tick-to-trade | 180 | 920 | 40,600 | 108,000 |
+| order round trip | 90 | 1,130 | 69,600 | 183,000 |
 
 What the numbers say:
 
 - **The trading logic is not the bottleneck.** Feed handler, strategy and risk together
-  take about 150 ns. About 30 ns of each figure is the clock read itself, so feed handler and risk
+  take about 100–150 ns. About 30 ns of each figure is the clock read itself, so feed handler and risk
   are at the smallest time this method can measure.
-- **The kernel is.** One TCP `send` costs about 27 µs and the order round trip about 40 µs: system calls
-  and loopback networking inside a WSL2 VM. That's why orders fill late at 10,000 ticks/s
-  (100 µs per tick): the order and its reply take about half a tick, and more at p99.
+- **The kernel is.** One TCP `send` costs about 23 µs, and from risk check to reading the ACK takes about 70 µs:
+  system calls and loopback networking inside a WSL2 VM, on 4 vCPUs shared by both processes. That's why
+  orders fill late at 10,000 ticks/s (100 µs per tick): order plus reply take most of a tick, more at p99.
 - **The slow cases are far slower than the median.** p99 is 3–10× p50, and the maximum is often
   milliseconds, caused by thread scheduling, interrupts and the VM. Real systems pin threads to
   dedicated cores, busy-poll instead of sleeping in `poll`, and bypass the kernel's network stack
   (e.g. Solarflare/Onload, DPDK).
 - **md receive → pipeline** includes the A/B arbiter holding ticks behind a gap (up to 10 ms),
   so its p99 is time spent waiting, not CPU time.
-- **Compiler optimisation**: a Debug (`-O0`) build has a tick-to-trade p50 of about 540 ns, against about 190 ns
-  at `-O2` (strategy 145 ns → 40 ns). Try it: `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug`.
+- **Compiler optimisation**: a Debug (`-O0`) build has a tick-to-trade p50 of about 530 ns, against about 180 ns
+  at `-O2` and 170 ns at `-O3` (strategy 150 ns → 30 ns). Try it: `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug`.
 
 Keeping the hot path fast, checked by tests:
 

@@ -1,0 +1,6 @@
+market data  2625 ticks from data/RELIANCE_1m.csv to 127.0.0.1:30001 and :30002 at 2000 ticks/s
+order entry  tcp 127.0.0.1:31001
+done: replay took 1.31 s
+  line A       sent 2501  dropped 124  send errors 0
+  line B       sent 2505  dropped 120  send errors 0
+  order entry  sessions 13  orders 858  fills 858  rejects 0  protocol errors 0

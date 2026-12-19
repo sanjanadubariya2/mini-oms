@@ -54,3 +54,31 @@ VWAP minus TWAP cost, day by day: mean +0.3 bps, t = 0.21 over 6 days. VWAP trac
 | order send | 858 | 70 | 90 | 1,874 | 24,178 |
 | tick-to-trade | 858 | 200 | 250 | 2,014 | 24,318 |
 | order round trip | 858 | 100 | 151 | 1,894 | 24,318 |
+
+<!-- measurements:begin -->
+## Benchmark measurements (maintained by hand; kept when `tools/analyze.py` regenerates this file)
+
+### Phase 0 baseline: 2026-12-19, commit 21df30e
+
+Measured by `tools/run_baseline.sh` on an AMD Ryzen 7 6800H laptop, WSL2 (4 vCPUs), g++ 15.2. Full method,
+environment and caveats: [docs/BASELINE.md](../docs/BASELINE.md). Raw data: [baseline/](baseline/).
+
+**Correctness:** 15/15 test suites pass in Debug, RelWithDebInfo and Release (0 compiler warnings). File-mode output is
+byte-identical across repeat runs and all three build types, and matches `results/phase3.txt`.
+
+In-process tick-to-trade, nanoseconds, median of 5 runs (p99 range over runs in brackets):
+
+| build | p50 | p99 |
+|---|---:|---:|
+| Debug (`-g`, no optimisation) | 531 | 2,505 (2,054–2,565) |
+| RelWithDebInfo (`-O2 -g`) | 181 | 921 (881–1,282) |
+| Release (`-O3`) | 170 | 801 (712–882) |
+
+Two processes at 10,000 ticks/s (RelWithDebInfo, median of 5 runs): tick-to-trade p50 40.6 µs / p99 108 µs; TCP `send`
+p50 22.7 µs; risk-passed → ACK read p50 69.6 µs.
+
+Packet loss at 5% per line (seeds 1–3): one line loses 125–137 of 2,625 ticks, A+B lines lose 3–8.
+
+Late fills (of 858 orders): full speed 100% (1 run in 3 aborted, bug B6), 20k/s 65%, 10k/s 30–46% (5 runs), 2k/s 2.1%,
+500/s 1–58 (6 runs).
+<!-- measurements:end -->

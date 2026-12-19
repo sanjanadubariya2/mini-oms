@@ -1,0 +1,92 @@
+# Upgrade roadmap
+
+Findings from the Phase 0 audit (commit `21df30e`), and the plan they feed into. Line numbers refer to that commit.
+**Phase 0 changed no C++ code**: every bug below is still present and is assigned to the phase that will fix it.
+
+## 1. Bugs
+
+How each finding was verified: **R** = reproduced at run time, **C** = confirmed by reading the code (trigger traced
+step by step), **P** = plausible, not demonstrated.
+
+| id | where | problem | trigger | impact | how verified | fix in |
+|---|---|---|---|---|---|---|
+| B1 | `pipeline.cpp:122` | `gateway_->on_market_tick(t)` runs **before** `FeedHandler` validates the tick | a crossed/zero-price or stale tick, e.g. `ask = 0` | in-process `ExchangeSim` takes the bad price; with `ask = 0` every resting buy limit "crosses" and fills | C (latent: CSV ticks are clean and algos use market orders only) | Phase 1 |
+| B2 | `exchange_sim.cpp:24-41` | duplicate `cl_ord_id` (and id 0) accepted | two `NewOrder` with the same id | both ACKed and filled; cancel-by-id would be ambiguous | C | Phase 1 |
+| B3 | `risk.cpp:33-36` | notional of a limit order is priced at `limit_px`, but a marketable limit fills at the touch; no price band | sell limit at Rs 0.01 for 1,000 sh | notional check passes at Rs 10, while the order executes at about Rs 1,250 a share | C | Phase 3 |
+| B4 | `tcp_gateway.cpp:11-13`, `execution.cpp:7` | `send_order` throws when the connection is closed or `send` fails. The OMS has already registered the order as NEW | exchange closes a session mid-day | exception unwinds through `MdReceiver::run`, ending the run with OMS state inconsistent | C | Phase 2 |
+| B5 | `tcp.cpp:110-117` | `send_all` blocks in `poll(…, 5000)` on `EAGAIN`; a `poll` interrupted by a signal (`EINTR`) is treated as a timeout | a client that stops reading its socket | the single-threaded exchange stalls every session and the UDP feed for up to 5 s per flush | C | Phase 2 |
+| B6 | `exchange_main.cpp:139` | linger loop exits as soon as `sessions() == 0`, even though more sessions (later days) are still to come | `--rate 0` (full speed) | `mini_oms` fails with "connect …:31001: Connection refused" | **R** (1 of 3 full-speed runs) | Phase 2 |
+| B7 | `md_publisher.cpp:8-20` | one RNG shared by both lines; a draw is consumed only when `drop_prob > 0` | `--drop-a 0.05 --seed 1` vs `--drop-a 0.05 --drop-b 0.05 --seed 1` | line A's loss pattern depends on line B's setting. `uniform_real_distribution` also differs between standard libraries | C | Phase 4 |
+| B8 | `feed_arbiter.cpp:15-37` | no sanity window on sequence numbers; hold timer restarted on in-order delivery (`:25`) | one stray valid packet with seq = next + 2,000 | the genuine packet with that seq is later dropped as a duplicate. The "10 ms" hold is not a hard bound: a hole that is partly filled waits again | C | Phase 4 |
+| B9 | README / INTERVIEW | "order round trip" described as send → ACK, and "strategy" as excluding `OMS::view` | – | wrong interpretation of measured numbers | C | **fixed in Phase 0 (docs)** |
+| B10 | README / INTERVIEW | outdated measurements: A/B loss "~3", 2k/s late "0.2%", 500/s "identical", round trip "~40 µs" | – | wrong claims | R | **fixed in Phase 0 (docs)** |
+
+Plausible, not demonstrated:
+
+| id | where | issue |
+|---|---|---|
+| P1 | `session.cpp` `end_day` → `settle(2000)` | runs inside the UDP callback. If an order is unanswered at day end, the receive loop blocks up to 2 s and the socket buffer can overflow at high rates |
+| P2 | `tcp.cpp` `accept` | `EMFILE` (out of file descriptors) throws out of `OrderServer::poll` and ends the exchange |
+| P3 | `order_server.cpp` `handle_readable` | orders read after the peer closed are still matched; their reports are dropped and stats undercount |
+| P4 | `int64` arithmetic | no overflow checks in `parse_price` (`rupees*100`), risk `px*qty`, `FeedHandler::cum_notional`. Unreachable with this data (≤ 2.5e8 paise per fill) but unchecked |
+| P5 | `strategy.cpp` | no end-of-window urgency: if ticks are missing late in the window, the remainder is left unfilled (reported as filled X/5000) |
+
+Modelling issue (confirmed, not a code bug): **bar timestamps are bar-open times, but the tick carries the bar's close**
+(e.g. the 09:15 bar has high ≠ low and close ≠ open). Every decision stamped `t` uses the price known at `t + 1 min`.
+This applies equally to both algos and to the benchmarks, so comparisons are unaffected; absolute timings are labelled 1 minute early.
+
+## 2. Technical debt and missing functionality
+
+**Exchange model** (blocks a realistic simulator; Phase 1):
+- Unlimited liquidity: every order fills in full at the touch. There's no depth, no queue position and no partial fills.
+- `ExchangeSim::resting_` is a `std::vector` scanned on every tick (O(n)). It has no id index and no cancel.
+- One `ExchangeSim` per TCP session: sessions never trade with each other or share a book.
+- `Tick` carries no bid/ask sizes, so any depth has to be synthetic.
+
+**Protocol and order model** (Phases 1–2):
+- Execution reports: `ExecType` has only ACK/FILL/REJECT, with no CANCELLED/EXPIRED or cancel-reject.
+- `ExecReport` / `ExecReportMsg` carry no `leaves_qty`, `cum_qty`, exchange order id, exec id, reject reason or event sequence number.
+- Messages: there is no cancel or replace request, no logon, heartbeat or sequence numbers, and no time-in-force.
+- Order state: `OrderStatus` has no CANCELLED/EXPIRED. Only REJECT releases open quantity in the OMS.
+  A partially filled market order with no cancel would stay open forever, which inflates `open_*_qty` and stalls the schedule.
+- Error handling: the gateway throws instead of reporting a disconnect, and the exchange has blocking sends (B4–B6).
+
+**Risk** (Phase 3): no price band; notional uses the limit price (B3); the kill switch can't cancel resting orders; no order-rate throttle.
+
+**Feed** (Phase 4): `FeedArbiter` holds packets in a `std::map` (allocates while recovering a gap); B7/B8; no retransmission or snapshot recovery.
+
+**Build / tooling**:
+- No sanitizer build option (ASan/UBSan), no `-Werror` in CI, no CI at all.
+- No micro-benchmark target: the only timing is `--latency`.
+- `tools/analyze.py` overwrote `results/analysis.md`, so hand-recorded measurements were lost (fixed in Phase 0: a preserved section).
+
+**Tests**:
+- No test drives cancel-on-disconnect with a resting order and checks it is gone.
+- No test for the full-speed race (B6).
+- No fuzz test of `StreamDecoder` beyond the hand-written corrupt cases.
+
+## 3. Phases
+
+| phase | scope | status |
+|---|---|---|
+| 0 | Audit, verified baseline, documentation | **done** (this audit) |
+| 1 | **Deterministic limit order book and matching engine**: price-time priority, market/limit, multi-level sweeps, partial fills, cancel by id, time-in-force, synthetic depth model, original fill model kept as a regression mode; fixes B1, B2 | **assigned, next** |
+| 2 | *Proposed:* order-entry protocol v2: cancel/replace messages, CANCELLED/EXPIRED reports with `leaves_qty`/`cum_qty`, reject reasons, session logon/heartbeat/sequence numbers; non-blocking send queue on the exchange; fixes B4, B5, B6 | proposed |
+| 3 | *Proposed:* risk upgrades: price bands, notional at max(limit, touch), cancel-all on kill switch, order-rate throttle; fixes B3 | proposed |
+| 4 | *Proposed:* feed robustness: sequence window, hard hold bound, per-line RNG, allocation-free pending buffer, snapshot recovery; fixes B7, B8 | proposed |
+| 5 | *Proposed:* threading: feed thread → strategy thread over a lock-free SPSC ring, core pinning, before/after latency | proposed |
+| 6 | *Proposed:* passive and participation algos: limit orders resting in the book, POV, end-of-window urgency (P5) | proposed |
+
+Later phases are proposals only. Each phase is scoped when it is assigned, and each must re-run
+`tools/run_baseline.sh` and compare against [BASELINE.md](BASELINE.md).
+
+### Constraints Phase 1 must respect (from this audit)
+
+- **Keep the regression mode.** The current touch-fill model must remain selectable and must reproduce
+  `results/baseline/deterministic/SHA256SUMS` byte for byte.
+- **Keep OMS invariants with partial fills.** Any unfilled remainder of an IOC/market order must be reported (CANCELLED/EXPIRED
+  with leaves 0), otherwise `open_*_qty` never drops and both the risk check and the schedule stall.
+- **Keep determinism.** Synthetic depth must be a pure function of (tick, configuration). There must be no wall-clock input and no
+  unseeded randomness, and the matching order must be stable.
+- **Keep the hot path allocation-free.** `test_hot_path` must still pass, so book containers need preallocation or pooling.
+- **Label synthetic depth as synthetic.** The data has no order book; any depth is a model.

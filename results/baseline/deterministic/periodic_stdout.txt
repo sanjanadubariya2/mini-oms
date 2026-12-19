@@ -1,0 +1,21 @@
+== market   data/RELIANCE_1m.csv
+ticks        2625 replayed, 2625 applied, 0 gaps, 0 stale, 0 bad
+last price   Rs 1256.00   market VWAP Rs 1268.88
+
+== strategy -> risk
+intents      52
+  pass                 33
+  kill_switch          19
+kill switch  TRIPPED at 2026-12-16 12:34 IST
+
+== execution -> exchange -> OMS
+orders 33  acks 33  fills 33  rejects 0  anomalies 0  still open 0
+
+== position (marked at last price)
+position     330 shares @ avg Rs 1281.58
+realized     Rs 0.00
+unrealized   Rs -8440.50
+total P&L    Rs -8440.50
+avg buy      Rs 1281.58 vs market VWAP Rs 1268.88  ->  +100.1 bps (positive = paid more)
+
+fills written to results/fills.csv

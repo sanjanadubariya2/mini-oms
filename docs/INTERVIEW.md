@@ -9,8 +9,8 @@ in about 2 minutes. Every number below comes from this repo's own runs; check
 > I built a small end-to-end trading stack in C++17. An exchange process replays a week of real
 > RELIANCE 1-minute data over UDP on two redundant lines. A trading process arbitrates the two lines,
 > normalises the ticks, and runs TWAP and VWAP execution algos. Every order goes through pre-trade
-> risk, is sent over TCP and tracked in an OMS. I measured latency at every stage: about 190 ns
-> tick-to-trade in one process, 45 µs over real sockets, almost all of it the kernel. I also
+> risk, is sent over TCP and tracked in an OMS. I measured latency at every stage: about 180 ns
+> tick-to-trade in one process, about 40 µs over real sockets, most of it the kernel. I also
 > benchmarked the algos against market VWAP in Python, which checks the C++ numbers to the paisa.
 
 ## Trace one tick (2 minutes)
@@ -41,7 +41,7 @@ multicast feeds and TCP order entry (FIX or a binary protocol).
 
 **What happens if a packet is dropped?**
 Two lines carry the same data, so most single drops are covered by the other line: with 5% loss on each
-line, one line alone loses about 140 of 2,625 ticks, both together about 3. A gap holds later ticks for up to 10 ms,
+line, one line alone loses 125–137 of 2,625 ticks, both together 3–8. A gap holds later ticks for up to 10 ms,
 then they're released and the missing tick is counted as lost. The strategy targets "how much should be done
 by *now*", so a missed tick just means the next order is a bit larger. In production you'd request a
 retransmission or rebuild from a TCP snapshot.
@@ -51,7 +51,7 @@ retransmission or rebuild from a TCP snapshot.
 two systems must agree to the paisa. The CSV loader even parses `"1412.30"` without going through `double`.
 
 **Where is the slowest step, and how would you make it faster?**
-The TCP `send` takes about 27 µs. All the trading logic together takes about 150 ns. The cost is system calls and the
+The TCP `send` takes about 23 µs. All the trading logic together takes about 100–150 ns. The cost is system calls and the
 loopback stack in a VM, so the fixes are about the kernel, not the C++: kernel bypass (Onload, DPDK, ef_vi),
 busy-polling instead of sleeping in `poll`, pinning threads to isolated cores, and a real NIC instead of WSL2.
 At the code level it already allocates zero memory on the hot path, which a test checks.
@@ -71,7 +71,7 @@ batching is pure added delay.
 
 **What's a late fill?**
 The exchange fills at the price when the order *arrives*. If a new tick was published in the meantime, the
-fill lands on it. At 10,000 ticks/s (100 µs per tick) 25–45% of orders fill late, and at 500/s almost none do.
+fill lands on it. At 10,000 ticks/s (100 µs per tick) 30–46% of orders fill late, at 2,000/s about 2%, and at 500/s only a handful (1–58 of 858).
 That's latency turned into money: the price you decided on isn't the price you got.
 
 **TWAP or VWAP: which was better?**
@@ -129,11 +129,51 @@ kernel-bypass networking for the latency.
 |---|---|
 | data | RELIANCE, 2,625 1-minute bars, 7 days |
 | orders | 858 child orders, all filled, 0 rejects |
-| tick-to-trade p50 | 190 ns in-process · 45 µs over UDP+TCP |
-| strategy / risk p50 | 40 ns / 30 ns (clock read ≈ 30 ns) |
-| TCP send p50 | ~27 µs |
-| `-O0` vs `-O2` | 540 ns vs 190 ns tick-to-trade |
-| A/B with 5% loss each | ~3 of 2,625 lost (one line: ~140) |
-| late fills at 10k ticks/s | 25–45% |
+| tick-to-trade p50 | ~180 ns in-process · ~41 µs over UDP+TCP |
+| strategy / risk p50 | 30 ns / 30 ns (clock read ≈ 20–30 ns) |
+| TCP send p50 | ~23 µs |
+| `-O0` / `-O2` / `-O3` | 530 / 180 / 170 ns tick-to-trade |
+| A/B with 5% loss each | 3–8 of 2,625 lost (one line: 125–137) |
+| late fills at 10k ticks/s | 30–46% (5 runs) |
 | cost vs VWAP | TWAP −3.3 bps · VWAP −2.9 bps (6 days, not significant) |
 | tracking gap | TWAP 5.0 pp · VWAP 6.8 pp |
+
+## Upgrade Phase 0: auditing and benchmarking (concepts to explain)
+
+**How do you benchmark latency honestly?**
+- Fix the workload: same data, same configuration, same build.
+- Record the environment: CPU, VM, compiler, flags, clock source.
+- Repeat the run (5× here) and report the **median across runs** of p50 and p99, plus the *range* of p99.
+- Never quote a single run's maximum: on a laptop VM, maxima of 2–150 µs are preemption noise.
+- Say what each interval includes. For example, the "round trip" here starts *before* `send()`, so it contains the 23 µs syscall.
+  I found my own README had that wrong and corrected it.
+
+**What is the measurement floor?**
+One `steady_clock::now()` costs ~20–30 ns here (TSC via vDSO, no syscall), and it sits inside every interval. A 30 ns
+"feed handler" time means "below what this method can resolve", not "30 ns of work". For smaller things you'd batch many
+iterations per timestamp, or read `rdtsc` directly.
+
+**Debug vs RelWithDebInfo vs Release?**
+`-O0` / `-O2 -g` / `-O3`. `-g` only adds debug symbols and doesn't slow the code. Tick-to-trade p50 is 531 / 181 / 170 ns: the big win is
+`-O0` → `-O2` (inlining, keeping values in registers). `-O3` adds little here because the hot path is short and branchy.
+`NDEBUG` removes `assert`s, so run the tests in Debug too: they pass in all three.
+
+**Why does deterministic replay matter, and how did you prove it?**
+Firms replay recorded market days to regression-test strategy changes, investigate incidents and answer
+regulators. If the same input can give a different output, you can't tell a real change from noise. Here file-mode
+output is byte-identical across repeat runs and -O0/-O2/-O3, and a SHA-256 file locks it in for later phases.
+
+**Where does nondeterminism come from?**
+- Wall-clock timers: the A/B hold timeout, and network scheduling (late fills vary 1.5× between identical runs).
+- Iterating unordered containers.
+- Uninitialised struct padding sent on the wire.
+- Random-number *distributions*: `std::uniform_real_distribution` is implementation-defined, so the same seed can give
+  different drops on another standard library (bug B7).
+- Floating-point summation order.
+
+**Bugs the audit found that make good stories** (details in `docs/UPGRADE_ROADMAP.md`):
+- **Validate before you act (B1).** The in-process exchange saw each tick *before* the feed handler rejected bad ones.
+- **Price risk at the worst case (B3).** A marketable limit is checked at its limit price, but it executes at the touch.
+- **Never block in a single-threaded event loop (B5).** One client that stops reading could stall the whole exchange for 5 s.
+- **Lifecycle races (B6).** The exchange exited when no session was connected, between one day's session and the next.
+  It was reproduced 1 time in 3, only at full speed.
