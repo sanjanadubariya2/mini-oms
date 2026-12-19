@@ -46,6 +46,16 @@ public:
     void on_tick(const Tick& t, std::int64_t rx_ns = 0);
     void run(const std::vector<Tick>& ticks);
 
+    // Cancel / replace a live order (Phase 2). False if the OMS refuses (not live, another
+    // request already pending, gateway gone) or, for replace, risk rejects the new terms.
+    // The answer comes back later as reports.
+    bool cancel(OrderId id);
+    bool replace(OrderId id, Qty new_qty, Price new_px);
+
+    // True once the order connection has dropped: every live order became UNCERTAIN and
+    // nothing more is sent (Phase 3 adds reconnect and reconciliation).
+    bool disconnected() const { return disconnected_; }
+
     // Hands every report that has arrived to the OMS. Never blocks.
     void poll_reports() { deliver_reports(); }
     int order_fd() const { return gateway_->fd(); }
@@ -63,6 +73,7 @@ public:
 
 private:
     void deliver_reports();
+    void check_connection();
 
     Strategy&                     strategy_;
     std::unique_ptr<OrderGateway> gateway_;
@@ -77,6 +88,7 @@ private:
 
     std::uint64_t intents_ = 0;
     TimestampNs   kill_ts_ = 0;
+    bool          disconnected_ = false;
 };
 
 }  // namespace oms

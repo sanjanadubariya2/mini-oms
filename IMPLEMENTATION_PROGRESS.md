@@ -7,7 +7,9 @@ process; it never connects to a real market. One phase at a time, and each phase
 |---|---|---|---|
 | 0 | Audit and verified baseline | **done** | 2026-12-19 |
 | 1 | Limit order book and matching engine (shared book) | **done** | 2026-12-19 |
-| 2–6 | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| 2 | Order lifecycle: states, cancel/replace, protocol v3 | **done** | 2026-12-19 |
+| 3 | Market-data and order-session recovery | specified, not started | – |
+| 4+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -150,8 +152,107 @@ traded on unvalidated ticks (B1). There was one engine per TCP session.
 - Two-process book results can differ from in-process because order *arrival* at the exchange depends on timing.
 - Default-depth results are within 0.06 bp of touch at the current order size. The model binds only with thinner depth or larger orders.
 
+## Phase 2: order lifecycle management (done)
+
+Note on sequencing: the Phase 3 specification (recovery) arrived first, then the Phase 2 specification. Phase 3 builds
+on the lifecycle (UNCERTAIN orders, exec ids, cancel-reject), so Phase 2 was done first and Phase 3 is not started.
+
+**Problem.** The OMS knew NEW → ACKED → (PARTIALLY_)FILLED / CANCELLED / REJECTED, and nothing could change or cancel
+an order from the client side. Reports carried no exchange order id, no exec id and no cumulative quantity, so a
+duplicate report would be counted twice and a missed one could not be detected. A cancel could not be requested, so
+there was no rule for a cancel racing a fill, and the risk reservation was not modelled per order.
+
+**Assessment of the previous implementation.** `OMS` held per-order `filled_qty` and recomputed open quantity from
+fills; the protocol (v2) had only NewOrder and ExecReport; `MatchingEngine::cancel_order` existed but returned `false`
+silently for an order that was not resting, and was not reachable over TCP; `ExchangeSim` had no cancel at all. The
+round-trip latency sample was taken on every non-FILL report (an IOC remainder's CANCELLED counted as a second
+sample). The strategy measured progress as `position + open`, which is only right for a one-sided book.
+
+**Design** (state diagram, race table and reservation rules: [docs/architecture.md §5](docs/architecture.md))
+- `OrderStatus` (nine states): PENDING_NEW, WORKING, PARTIALLY_FILLED, FILLED, PENDING_CANCEL, CANCELLED,
+  PENDING_REPLACE, REJECTED, UNCERTAIN. `ExecType` adds REPLACED and CANCEL_REJECT; `ExecReason` adds
+  `TooLateToCancel`, `UnknownOrder`, `InvalidReplace`.
+- `Order`: `cum_qty`, exact `cum_notional`, `leaves()`, `exch_order_id`, `last_exec_id`, `pending_qty/px`, `reserved`.
+  `rounded_avg_price()` rounds half up, once, for display.
+- OMS: `request_cancel`, `request_replace` (one outstanding request per order), `on_exec_report` with a full
+  transition table, `mark_all_uncertain`, `check_invariants`. Every state change goes through `refresh_reservation`,
+  which keeps `open_*_qty` equal to the sum of per-order reservations.
+- Protocol v3 (`order_protocol.h`): CancelRequest 12 B, ReplaceRequest 28 B, ExecReport 46 → 86 B, CancelReject 38 B;
+  `append_report` encodes either report type. Any other version is a protocol error (documented migration, §3).
+- Exchange: `MatchingEngine` keeps a `ClientOrder` record per client id (exchange id, terms, cum, resting handle);
+  exchange-wide exec id and exchange order id counters; `cancel_order` / `replace_order` with CANCEL_REJECT;
+  `OrderBook::reduce` (O(1), keeps priority) for same-price quantity decreases; price change or increase re-queues
+  and may trade. `ExchangeSim` (touch) gets the same messages on resting limits.
+- `OrderGateway` gains `cancel_order`, `replace_order`, `reserve`, `connected`; implemented by `ExchangeSim`,
+  `BookGateway`, `TcpOrderGateway`; `OrderServer` decodes the new requests.
+- Pipeline: `cancel(id)`, `replace(id, qty, px)` with `RiskGate::check_replace` (position limit on the increase
+  only; a risk-neutral replace passes even with the kill switch tripped); a lost order connection marks live orders
+  UNCERTAIN and stops sending. Round-trip latency is sampled on ACK/REJECT only.
+- Strategy progress: `filled + reserved` on its own side.
+
+**Decisions and trade-offs**
+- **The order's own client id identifies a cancel/replace request** (FIX uses a new ClOrdID + OrigClOrdID). Simpler
+  and enough with one outstanding request per order; it cannot pipeline requests. Documented in INTERVIEW.md.
+- **Increasing exec ids → duplicate detection is one compare per report** and needs no set. It relies on the exchange
+  emitting a session's reports in exec-id order, which both engines do. A Phase 3 replay must preserve it.
+- **Reserve the worst case while a request is pending** (keep on cancel; max(old, new) on replace). Risk is
+  conservative for one round trip instead of briefly wrong.
+- **A FILL whose cum disagrees makes the order UNCERTAIN instead of "fixing" it.** Without an order-status request
+  there is no correct fix; Phase 3 adds reconciliation.
+- **Replace priority rule**: same price and quantity down keeps priority, anything else re-queues (common practice;
+  simulated, not taken from any exchange's rulebook).
+- **Touch mode stays byte-identical**: the new behaviour is only reachable through cancel/replace, which no strategy
+  sends. Duplicate ids are still accepted there on purpose (B2 regression mode).
+
+**Tests** (18 suites, all pass in Debug / RelWithDebInfo / Release, 0 warnings)
+- New `order_lifecycle` (19 tests): multiple partial fills and rounding; pending cancel keeps its reservation and
+  takes fills; filled before the cancel completes (late reject); rejected replace keeps old terms; replace down/up
+  reservations; duplicate and unknown reports; duplicate-submission reject; six illegal transitions leave state
+  unchanged; UNCERTAIN from a cum mismatch and from disconnect, and its resolution; engine cancel and both
+  cancel-reject reasons; unique increasing exec ids; replace keeps vs loses time priority; marketable replace trades;
+  invalid replaces (below cum, off tick, too late); touch cancel/replace; over real TCP: fill racing a cancel (touch,
+  book full fill, book partial fill then cancel) and a replace round trip; `Pipeline::replace` risk check;
+  disconnect → UNCERTAIN and nothing sent; a 3,000-step seeded random workload (two participants, synthetic depth,
+  new/cancel/replace/stray cancels) with `check_invariants` after every step, no duplicates or unexpected anomalies,
+  and engine/OMS agreement on traded quantity.
+- Extended `order_protocol`: v3 round trips, CancelReject response-to and reasons, wrong message type, v2 peer refused.
+- Updated `oms` and `strategy` for the renamed states and `filled + reserved` progress. `hot_path` (zero allocations)
+  passes unchanged.
+- Regression: touch outputs match the Phase 0 checksums; book outputs match the Phase 1 checksums (all six files).
+
+**Measurements** ([results/analysis.md](results/analysis.md), raw in `results/phase2/`). Taken on battery power with
+background load; the Phase 1 binary was ~1.7× slower today than in its own run, so the comparison is a **paired A/B**
+against the Phase 1 commit (`tools/paired_latency.sh`), not against the Phase 1 tables.
+
+| metric (paired, same conditions) | Phase 1 (`7b796ab`) | Phase 2 | ratio |
+|---|---:|---:|---:|
+| in-process tick-to-trade p50 / p99, touch (ns, 8 pairs) | 260 / 431 | 301 / 592 | 1.16 / 1.33 |
+| in-process tick-to-trade p50 / p99, book (ns, 8 pairs) | 1,202 / 2,766 | 1,242 / 2,786 | 1.03 / 0.99 |
+| `MatchingEngine::add_order` p50 / p99 (ns, bench, 3 pairs) | 531 / 1,673 | 952 / 6,393 | 1.8 / 3.8 |
+| engine cancel / replace (keeps priority) / replace (re-queued) p50 (ns) | – | 972 / 751 / 1,022 | new |
+| `OrderBook::reduce` p50 (ns) | – | 290 | new |
+| `ExecReport` wire / in memory (bytes) | 46 / 56 | 86 / 104 | |
+| `Order` in memory (bytes) | 64 | 112 | |
+| TWAP/VWAP results, packet loss | – | identical (checksums) | |
+
+**Limitations** (simulated behaviour, not exchange behaviour)
+- No reconnect, order-status request or replay: an UNCERTAIN order stays uncertain unless a later report agrees with
+  the OMS's cum qty. A send that fails before the disconnect is noticed still throws (B4, Phase 3).
+- One outstanding request per order, identified by the order's own id (no ClOrdID chaining, no request pipelining).
+- Replace changes quantity and price only (not side, type or time in force); market orders cannot be replaced.
+- The exchange's client index is per trading day; ids are not deduplicated across reconnects (Phase 3).
+- The touch model still accepts duplicate client ids (kept as the byte-identical regression mode).
+- No strategy uses cancel/replace yet; the paths are exercised by tests, not by the TWAP/VWAP runs.
+- `add_order` costs more at benchmark scale (300,000 cold client records): see Measurements. Possible fix, not done:
+  derive the maker's cum (`order qty − leaves`) and exchange id from the book entry so a maker fill touches no record.
+- Not FIX: the concepts follow FIX (ClOrdID, OrderID, ExecID, CumQty, LeavesQty, OrderCancelReject); the encoding,
+  messages and session layer do not, and no compliance is claimed.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
-- [ ] Commit Phase 1 (left to the user).
+- [x] Phase 1 committed (`7b796ab`).
+- [ ] Commit Phase 2 (left to the user).
+- [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
+- [ ] Phase 3 (recovery): specified by the user, waiting for the go-ahead.
 - [ ] B3–B8, P1–P5: proposed phases 2–6 in the roadmap. B6 reproduced again (1 of 2 full-speed runs).

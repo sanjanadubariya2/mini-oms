@@ -1,5 +1,6 @@
 #include "matching_engine.h"
 
+#include "prefault.h"
 #include "time_util.h"
 
 #include <algorithm>
@@ -46,6 +47,7 @@ MatchingEngine::MatchingEngine(BookConfig config)
     events_.reserve(1'024);
     synthetic_ids_.reserve(static_cast<std::size_t>(2 * config_.depth_levels) + 2);
     scratch_.reserve(1'024);
+    prefault(clients_, config_.capacity);  // reserved and pre-faulted: no page fault on the hot path
 }
 
 // ---------------------------------------------------------------- sessions
@@ -83,17 +85,45 @@ void MatchingEngine::poll_reports(SessionId id, std::vector<ExecReport>& out) {
 
 bool MatchingEngine::has_reports(SessionId id) const { return id < sessions_.size() && !sessions_[id].outbox.empty(); }
 
-void MatchingEngine::report(SessionId s, ExecType type, OrderId id, Qty qty, Price px, Qty leaves, ExecReason why) {
+void MatchingEngine::report(SessionId s, ExecType type, OrderId id, const ClientOrder& c, Qty last_qty, Price last_px,
+                            Qty leaves, ExecReason why, ResponseTo to) {
     if (!session_open(s)) return;  // synthetic owner, or a session that has gone
     ExecReport r;
     r.type = type;
     r.order_id = id;
-    r.last_qty = qty;
-    r.last_px = px;
+    r.last_qty = last_qty;
+    r.last_px = last_px;
     r.ts_ns = now_;
     r.leaves_qty = leaves;
     r.reason = why;
+    r.exch_order_id = c.exch_id;
+    r.exec_id = ++next_exec_id_;
+    r.cum_qty = c.cum;
+    r.order_qty = c.qty;
+    r.limit_px = c.type == OrderType::Limit ? c.px : 0;
+    r.response_to = to;
     sessions_[s].outbox.push_back(r);
+}
+
+void MatchingEngine::cancel_reject(SessionId s, OrderId id, const ClientOrder* c, ResponseTo to, ExecReason why) {
+    static const ClientOrder kNone{};
+    const ClientOrder& co = c ? *c : kNone;
+    report(s, ExecType::CancelReject, id, co, 0, 0, co.resting ? co.qty - co.cum : 0, why, to);
+    ++stats_.cancel_rejects;
+}
+
+MatchingEngine::ClientOrder* MatchingEngine::find_client(SessionId s, OrderId id) {
+    const auto it = client_ids_.find(ClientKey{s, id});
+    return it == client_ids_.end() ? nullptr : &clients_[it->second];
+}
+
+// A participant's resting order traded: update what the exchange knows, then tell its owner.
+void MatchingEngine::on_maker_fill(const BookEvent& e) {
+    if (e.maker.session == kSyntheticSession) return;
+    ClientOrder& c = clients_[e.maker.owner_ref];  // every participant order in the book has its record
+    c.cum += e.qty;
+    if (e.maker.leaves == 0) c.resting = 0;
+    report(e.maker.session, ExecType::Fill, e.maker.cl_id, c, e.qty, e.px, e.maker.leaves, ExecReason::None);
 }
 
 // ---------------------------------------------------------------- market data
@@ -129,11 +159,14 @@ void MatchingEngine::expire_day() {
     std::sort(scratch_.begin(), scratch_.end(), [](const BookOrder& a, const BookOrder& b) { return a.seq < b.seq; });
     for (const BookOrder& o : scratch_) {
         book_.cancel(o.id);
-        report(o.session, ExecType::Cancelled, o.cl_id, o.leaves, 0, 0, ExecReason::Expired);
+        ClientOrder& c = clients_[o.owner_ref];
+        c.resting = 0;
+        report(o.session, ExecType::Cancelled, o.cl_id, c, o.leaves, 0, 0, ExecReason::Expired);
         ++stats_.expired;
         ++stats_.cancels;
     }
     client_ids_.clear();  // client order ids are unique per session per trading day
+    clients_.clear();
 }
 
 Qty MatchingEngine::level_qty(std::uint32_t bar_volume) const {
@@ -142,7 +175,7 @@ Qty MatchingEngine::level_qty(std::uint32_t bar_volume) const {
 }
 
 void MatchingEngine::refresh_synthetic(const Tick& t) {
-    for (const ExchOrderId id : synthetic_ids_) book_.cancel(id);  // false if it traded away: fine
+    for (const BookId id : synthetic_ids_) book_.cancel(id);  // false if it traded away: fine
     synthetic_ids_.clear();
     if (config_.depth_levels <= 0) return;
 
@@ -164,7 +197,7 @@ void MatchingEngine::submit_synthetic(Side side, Price px, Qty qty) {
     const Qty traded = book_.match(side, px, qty, kSyntheticSession, events_);
     for (const BookEvent& e : events_) {
         if (e.kind != BookEvent::Kind::Trade) continue;  // no self-trade check for synthetic flow
-        report(e.maker.session, ExecType::Fill, e.maker.cl_id, e.qty, e.px, e.maker.leaves, ExecReason::None);
+        on_maker_fill(e);
         ++stats_.trades;
         stats_.participant_qty += e.qty;
         stats_.synthetic_qty += e.qty;
@@ -174,55 +207,28 @@ void MatchingEngine::submit_synthetic(Side side, Price px, Qty qty) {
 
 // ---------------------------------------------------------------- orders
 
-ExecutionSummary MatchingEngine::add_order(SessionId session, const Order& o) {
-    ExecutionSummary sum;
-    if (!session_open(session)) return sum;  // nobody to answer
-    ++stats_.orders;
+ExecReason MatchingEngine::validate_terms(OrderType type, Qty qty, Price px) const {
+    if (qty <= 0 || qty > config_.max_order_qty) return ExecReason::InvalidQty;
+    const bool is_limit = type == OrderType::Limit;
+    if (is_limit && (px <= 0 || px > config_.max_price || px % config_.tick_size != 0)) return ExecReason::InvalidPrice;
+    Price bound = 0;  // worst-case notional must fit, so the fill arithmetic cannot overflow
+    if (!checked_mul(is_limit ? px : config_.max_price, qty, bound)) return ExecReason::Overflow;
+    return ExecReason::None;
+}
 
-    const auto reject = [&](ExecReason why) {
-        report(session, ExecType::Reject, o.id, 0, 0, 0, why);
-        ++stats_.rejects;
-        sum.reason = why;
-        return sum;
-    };
-
-    // 1. Validation. The id check comes first so a duplicate never overwrites the index.
-    const ClientKey key{session, o.id};
-    if (o.id == 0 || client_ids_.count(key) > 0) return reject(ExecReason::DuplicateId);
-    client_ids_.emplace(key, 0);  // the id is used now, even if the order is rejected below
-
-    if (o.qty <= 0 || o.qty > config_.max_order_qty) return reject(ExecReason::InvalidQty);
-    const bool is_limit = o.type == OrderType::Limit;
-    if (is_limit && (o.limit_px <= 0 || o.limit_px > config_.max_price || o.limit_px % config_.tick_size != 0)) {
-        return reject(ExecReason::InvalidPrice);
-    }
-    Price bound = 0;  // worst-case notional must fit, so the fill arithmetic below cannot overflow
-    if (!checked_mul(is_limit ? o.limit_px : config_.max_price, o.qty, bound)) return reject(ExecReason::Overflow);
-    if (!has_market_) return reject(ExecReason::NoMarket);
-
-    sum.accepted = true;
-    report(session, ExecType::Ack, o.id, 0, 0, o.qty, ExecReason::None);
-
-    // Market orders never rest: DAY means IOC for them.
-    const TimeInForce tif = (!is_limit && o.tif == TimeInForce::Day) ? TimeInForce::Ioc : o.tif;
-    const std::optional<Price> limit = is_limit ? std::optional<Price>(o.limit_px) : std::nullopt;
-
-    // 2. FOK: all or nothing, decided before anything trades.
-    if (tif == TimeInForce::Fok && book_.fillable(o.side, limit, o.qty, session) < o.qty) {
-        report(session, ExecType::Cancelled, o.id, o.qty, 0, 0, ExecReason::FokUnfillable);
-        ++stats_.cancels;
-        sum.reason = ExecReason::FokUnfillable;
-        sum.cancelled_qty = o.qty;
-        return sum;
-    }
-
-    // 3. Match.
+void MatchingEngine::execute(SessionId session, OrderId id, std::uint32_t ref, TimeInForce tif, Qty qty,
+                             ExecutionSummary& sum) {
+    ClientOrder& c = clients_[ref];  // stable here: nothing below adds a client order
+    const bool is_limit = c.type == OrderType::Limit;
+    const std::optional<Price> limit = is_limit ? std::optional<Price>(c.px) : std::nullopt;
     events_.clear();
-    book_.match(o.side, limit, o.qty, session, events_);
+    book_.match(c.side, limit, qty, session, events_);
     Qty done = 0;
     for (const BookEvent& e : events_) {
         if (e.kind == BookEvent::Kind::SelfTradeCancel) {
-            report(e.maker.session, ExecType::Cancelled, e.maker.cl_id, e.qty, 0, 0, ExecReason::SelfTrade);
+            ClientOrder& m = clients_[e.maker.owner_ref];
+            m.resting = 0;
+            report(e.maker.session, ExecType::Cancelled, e.maker.cl_id, m, e.qty, 0, 0, ExecReason::SelfTrade);
             ++stats_.self_trade_cancels;
             ++stats_.cancels;
             continue;
@@ -232,41 +238,141 @@ ExecutionSummary MatchingEngine::add_order(SessionId session, const Order& o) {
         if (!checked_mul(e.px, e.qty, trade_notional) || !checked_add(sum.notional, trade_notional, sum.notional)) {
             sum.reason = ExecReason::Overflow;  // unreachable within the validated bounds
         }
-        report(e.maker.session, ExecType::Fill, e.maker.cl_id, e.qty, e.px, e.maker.leaves, ExecReason::None);
-        report(session, ExecType::Fill, o.id, e.qty, e.px, o.qty - done, ExecReason::None);
+        on_maker_fill(e);
+        c.cum += e.qty;
+        report(session, ExecType::Fill, id, c, e.qty, e.px, qty - done, ExecReason::None);
         ++stats_.trades;
         stats_.participant_qty += e.qty;
         if (e.maker.session == kSyntheticSession) stats_.synthetic_qty += e.qty;
     }
     sum.executed_qty = done;
-    if (done > 0) sum.avg_px = (sum.notional + done / 2) / done;
+    if (done > 0) sum.avg_px = rounded_avg_price(sum.notional, done);
 
-    // 4. The rest: a DAY limit rests; anything else is cancelled.
-    const Qty rest = o.qty - done;
-    if (rest > 0) {
-        if (is_limit && tif == TimeInForce::Day) {
-            sum.resting_id = book_.add(session, o.id, o.side, o.limit_px, rest);
-            sum.leaves_qty = rest;
-            client_ids_[key] = sum.resting_id;
-        } else {
-            report(session, ExecType::Cancelled, o.id, rest, 0, 0, ExecReason::IocRemainder);
+    // The rest: a DAY limit rests; anything else is cancelled.
+    const Qty rest = qty - done;
+    if (rest <= 0) return;
+    if (is_limit && tif == TimeInForce::Day) {
+        sum.resting_id = book_.add(session, id, c.side, c.px, rest, ref);
+        sum.leaves_qty = rest;
+        c.resting = sum.resting_id;
+    } else {
+        report(session, ExecType::Cancelled, id, c, rest, 0, 0, ExecReason::IocRemainder);
+        ++stats_.cancels;
+        sum.cancelled_qty = rest;
+        if (sum.reason == ExecReason::None) sum.reason = ExecReason::IocRemainder;
+    }
+}
+
+ExecutionSummary MatchingEngine::add_order(SessionId session, const Order& o) {
+    ExecutionSummary sum;
+    if (!session_open(session)) return sum;  // nobody to answer
+    ++stats_.orders;
+
+    ClientOrder terms;
+    terms.side = o.side;
+    terms.type = o.type;
+    terms.qty = o.qty;
+    terms.px = o.type == OrderType::Limit ? o.limit_px : 0;
+    const auto reject = [&](ExecReason why) {
+        report(session, ExecType::Reject, o.id, terms, 0, 0, 0, why);
+        ++stats_.rejects;
+        sum.reason = why;
+        return sum;
+    };
+
+    // 1. Validation. The id check comes first so a duplicate never overwrites the index.
+    const ClientKey key{session, o.id};
+    if (o.id == 0 || client_ids_.count(key) > 0) return reject(ExecReason::DuplicateId);
+    const auto ref = static_cast<std::uint32_t>(clients_.size());
+    client_ids_.emplace(key, ref);  // the id is used now, even if the order is rejected below
+    clients_.push_back(terms);
+    ClientOrder& c = clients_.back();
+
+    const ExecReason bad = validate_terms(o.type, o.qty, o.limit_px);
+    if (bad != ExecReason::None) return reject(bad);
+    if (!has_market_) return reject(ExecReason::NoMarket);
+
+    sum.accepted = true;
+    c.exch_id = ++next_exch_id_;
+    report(session, ExecType::Ack, o.id, c, 0, 0, o.qty, ExecReason::None);
+
+    // Market orders never rest: DAY means IOC for them.
+    const TimeInForce tif = (o.type == OrderType::Market && o.tif == TimeInForce::Day) ? TimeInForce::Ioc : o.tif;
+
+    // 2. FOK: all or nothing, decided before anything trades.
+    if (tif == TimeInForce::Fok) {
+        const std::optional<Price> limit = o.type == OrderType::Limit ? std::optional<Price>(c.px) : std::nullopt;
+        if (book_.fillable(o.side, limit, o.qty, session) < o.qty) {
+            report(session, ExecType::Cancelled, o.id, c, o.qty, 0, 0, ExecReason::FokUnfillable);
             ++stats_.cancels;
-            sum.cancelled_qty = rest;
-            if (sum.reason == ExecReason::None) sum.reason = ExecReason::IocRemainder;
+            sum.reason = ExecReason::FokUnfillable;
+            sum.cancelled_qty = o.qty;
+            return sum;
         }
     }
+
+    // 3. Match, then rest or cancel the remainder.
+    execute(session, o.id, ref, tif, o.qty, sum);
     return sum;
 }
 
 bool MatchingEngine::cancel_order(SessionId session, OrderId cl_id) {
     if (!session_open(session)) return false;
-    const auto it = client_ids_.find(ClientKey{session, cl_id});
-    if (it == client_ids_.end() || it->second == 0) return false;
+    ClientOrder* c = find_client(session, cl_id);
+    if (c == nullptr) {
+        cancel_reject(session, cl_id, nullptr, ResponseTo::Cancel, ExecReason::UnknownOrder);
+        return false;
+    }
     BookOrder removed;
-    if (!book_.cancel(it->second, &removed)) return false;  // already filled: the id is stale
-    it->second = 0;
-    report(session, ExecType::Cancelled, cl_id, removed.leaves, 0, 0, ExecReason::UserCancel);
+    if (c->resting == 0 || !book_.cancel(c->resting, &removed)) {
+        c->resting = 0;
+        cancel_reject(session, cl_id, c, ResponseTo::Cancel, ExecReason::TooLateToCancel);
+        return false;
+    }
+    c->resting = 0;
+    report(session, ExecType::Cancelled, cl_id, *c, removed.leaves, 0, 0, ExecReason::UserCancel);
     ++stats_.cancels;
+    return true;
+}
+
+bool MatchingEngine::replace_order(SessionId session, OrderId cl_id, Qty new_qty, Price new_px) {
+    if (!session_open(session)) return false;
+    ClientOrder* c = find_client(session, cl_id);
+    if (c == nullptr) {
+        cancel_reject(session, cl_id, nullptr, ResponseTo::Replace, ExecReason::UnknownOrder);
+        return false;
+    }
+    const BookOrder* resting = c->resting != 0 ? book_.find(c->resting) : nullptr;
+    if (resting == nullptr) {
+        c->resting = 0;
+        cancel_reject(session, cl_id, c, ResponseTo::Replace, ExecReason::TooLateToCancel);
+        return false;
+    }
+    // new_qty is the total quantity: it must leave something to work, within the exchange's limits.
+    ExecReason bad = new_qty <= c->cum ? ExecReason::InvalidReplace : validate_terms(OrderType::Limit, new_qty, new_px);
+    if (bad != ExecReason::None) {
+        cancel_reject(session, cl_id, c, ResponseTo::Replace, bad);
+        return false;
+    }
+    const Qty old_leaves = resting->leaves;
+    const Qty new_leaves = new_qty - c->cum;
+    ++stats_.replaces;
+
+    // Same price, no increase: keeps its place in the queue.
+    if (new_px == c->px && new_leaves <= old_leaves) {
+        if (new_leaves < old_leaves) book_.reduce(c->resting, new_leaves);
+        c->qty = new_qty;
+        report(session, ExecType::Replaced, cl_id, *c, 0, 0, new_leaves, ExecReason::None);
+        return true;
+    }
+    // Otherwise it loses priority: out of the book, REPLACED, then in again like a new order.
+    book_.cancel(c->resting);
+    c->resting = 0;
+    c->qty = new_qty;
+    c->px = new_px;
+    report(session, ExecType::Replaced, cl_id, *c, 0, 0, new_leaves, ExecReason::None);
+    ExecutionSummary sum;
+    execute(session, cl_id, static_cast<std::uint32_t>(c - clients_.data()), TimeInForce::Day, new_leaves, sum);
     return true;
 }
 

@@ -25,11 +25,11 @@ void test_lifecycle_and_partial_fills() {
     OMS o;
     const OrderId id = new_order(o, Side::Buy, 100);
     CHECK(id == 1);
-    CHECK(o.find(id)->status == OrderStatus::New);
+    CHECK(o.find(id)->status == OrderStatus::PendingNew);
     CHECK(o.view(0).open_buy_qty == 100);
 
     o.on_exec_report(ack(id));
-    CHECK(o.find(id)->status == OrderStatus::Acked);
+    CHECK(o.find(id)->status == OrderStatus::Working);
 
     o.on_exec_report(fill(id, 30, 10'000));
     CHECK(o.find(id)->status == OrderStatus::PartiallyFilled);
@@ -107,7 +107,7 @@ void test_cancel_releases_the_remainder() {
     CHECK(o.view(0).open_buy_qty == 70);
     o.on_exec_report(cancelled(id, 70));
     CHECK(o.find(id)->status == OrderStatus::Cancelled && !o.find(id)->is_open());
-    CHECK(o.find(id)->filled_qty == 30);
+    CHECK(o.find(id)->cum_qty == 30);
     CHECK(o.view(0).open_buy_qty == 0 && o.view(0).position == 30);
     CHECK(o.stats().cancels == 1 && o.stats().cancelled_qty == 70 && o.stats().anomalies == 0);
     CHECK(o.open_orders() == 0);
@@ -123,7 +123,7 @@ void test_bad_cancels_are_anomalies() {
     OMS o;
     const OrderId id = new_order(o, Side::Buy, 100);
     o.on_exec_report(cancelled(id, 100));  // before the ACK
-    CHECK(o.stats().anomalies == 1 && o.find(id)->status == OrderStatus::New);
+    CHECK(o.stats().anomalies == 1 && o.find(id)->status == OrderStatus::PendingNew);
     o.on_exec_report(ack(id));
     o.on_exec_report(fill(id, 40, 10'000));
     o.on_exec_report(cancelled(id, 100));  // more than is still open

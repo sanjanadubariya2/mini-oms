@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     // 2. OrderBook::cancel: every order, in random order.
     {
         std::unique_ptr<OrderBook> b;
-        std::vector<ExchOrderId> ids(n);
+        std::vector<BookId> ids(n);
         const Stats s = measure(
             n,
             [&] {
@@ -206,6 +206,97 @@ int main(int argc, char** argv) {
                 }
             });
         row("MatchingEngine::add_order (market, full path)", n, s);
+    }
+
+    // 4b. OrderBook::reduce (Phase 2): quantity down in place, priority kept.
+    {
+        std::unique_ptr<OrderBook> b;
+        std::vector<BookId> ids(n);
+        const Stats s = measure(
+            n,
+            [&] {
+                b = std::make_unique<OrderBook>(n, &pool);
+                for (std::size_t i = 0; i < n; ++i) ids[i] = b->add(1, i + 1, rest[i].side, rest[i].px, rest[i].qty + 1);
+            },
+            [&](std::size_t i) { b->reduce(ids[cancel_order[i]], 1); });
+        row("OrderBook::reduce (in place, random order)", n, s);
+    }
+
+    // 4c-4e. MatchingEngine cancel / replace (Phase 2), full path: client-id lookup, book
+    //        operation, report with ids and quantities. n resting orders of one session,
+    //        each touched once in random order; nothing crosses.
+    const auto engine_with_resting = [&](std::unique_ptr<MatchingEngine>& e, SessionId& sid,
+                                         std::vector<ExecReport>& sink) {
+        BookConfig c;
+        c.capacity = n + 64;
+        c.arena_bytes = 128u << 20;
+        c.depth_levels = 0;
+        e = std::make_unique<MatchingEngine>(c);
+        sid = e->open_session();
+        e->on_tick(Tick{1, 1'796'874'300'000'000'000, kMid - 5, kMid + 5, kMid, 50'000});
+        for (std::size_t k = 0; k < n; ++k) {
+            Order o;
+            o.id = k + 1;
+            o.side = rest[k].side;
+            o.type = OrderType::Limit;
+            o.qty = rest[k].qty + 1;
+            o.limit_px = rest[k].px;
+            e->add_order(sid, o);
+            if ((k & 1023) == 1023) {
+                sink.clear();
+                e->poll_reports(sid, sink);
+            }
+        }
+        sink.clear();
+        e->poll_reports(sid, sink);
+    };
+    const auto drain = [](MatchingEngine& e, SessionId sid, std::vector<ExecReport>& sink, std::size_t i) {
+        if ((i & 63) == 63) {
+            sink.clear();
+            e.poll_reports(sid, sink);
+        }
+    };
+    {
+        std::unique_ptr<MatchingEngine> e;
+        SessionId sid = 0;
+        std::vector<ExecReport> sink;
+        sink.reserve(4'096);
+        const Stats s = measure(
+            n, [&] { engine_with_resting(e, sid, sink); },
+            [&](std::size_t i) {
+                e->cancel_order(sid, cancel_order[i] + 1);
+                drain(*e, sid, sink, i);
+            });
+        row("MatchingEngine::cancel_order (full path)", n, s);
+    }
+    {
+        std::unique_ptr<MatchingEngine> e;
+        SessionId sid = 0;
+        std::vector<ExecReport> sink;
+        sink.reserve(4'096);
+        const Stats s = measure(
+            n, [&] { engine_with_resting(e, sid, sink); },
+            [&](std::size_t i) {
+                const std::size_t k = cancel_order[i];
+                e->replace_order(sid, k + 1, rest[k].qty, rest[k].px);  // qty down by 1, same price
+                drain(*e, sid, sink, i);
+            });
+        row("MatchingEngine::replace_order (qty down, keeps priority)", n, s);
+    }
+    {
+        std::unique_ptr<MatchingEngine> e;
+        SessionId sid = 0;
+        std::vector<ExecReport> sink;
+        sink.reserve(4'096);
+        const Stats s = measure(
+            n, [&] { engine_with_resting(e, sid, sink); },
+            [&](std::size_t i) {
+                const std::size_t k = cancel_order[i];
+                const Price away = rest[k].side == Side::Buy ? rest[k].px - kTick : rest[k].px + kTick;
+                e->replace_order(sid, k + 1, rest[k].qty + 1, away);  // one tick further out: loses priority
+                drain(*e, sid, sink, i);
+            });
+        row("MatchingEngine::replace_order (new price, re-queued)", n, s);
     }
 
     // 5. Per-tick cost vs number of resting participant orders: legacy ExchangeSim scans all

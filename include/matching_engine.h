@@ -24,6 +24,19 @@
 // cancel the remainder (market, IOC, FOK). Every step produces ExecReports in the owning
 // session's outbox; makers hit by a taker get their FILLs in their own outboxes.
 //
+// Identifiers (Phase 2): every accepted order gets an exchange order id, and every report an
+// exec id, both from engine-wide counters that only increase (so they are unique across
+// sessions). Every report carries cum_qty / leaves_qty / order_qty / limit_px.
+//
+// Cancel / replace (Phase 2), for a resting order only; anything else gets CANCEL_REJECT
+// (UnknownOrder if the id was never seen today, TooLateToCancel if it is no longer resting):
+//   cancel:  CANCELLED with the leaves.
+//   replace: new_qty is the new total quantity, must exceed the filled quantity.
+//            Same price, lower quantity: reduced in place, keeps its time priority.
+//            Same price and quantity: REPLACED, nothing else changes.
+//            Price change or quantity increase: loses priority. It is taken out, REPLACED is
+//            reported, then it re-enters like a new order (it can trade) and rests at the back.
+//
 // Deterministic: output depends only on the sequence of calls. No clocks, no randomness;
 // iteration order is the book's price/time order.
 //
@@ -83,7 +96,7 @@ struct ExecutionSummary {
     Price       avg_px        = 0;   // notional / executed, rounded half up; 0 if nothing executed
     Qty         leaves_qty    = 0;   // left resting in the book (DAY limit only)
     Qty         cancelled_qty = 0;   // remainder cancelled (market / IOC / FOK)
-    ExchOrderId resting_id    = 0;   // book id if it rested
+    BookId resting_id    = 0;   // book id if it rested
 };
 
 struct EngineStats {
@@ -98,6 +111,8 @@ struct EngineStats {
     std::uint64_t cancels          = 0;  // participant orders/remainders cancelled, any reason
     std::uint64_t expired          = 0;
     std::uint64_t self_trade_cancels = 0;
+    std::uint64_t replaces         = 0;
+    std::uint64_t cancel_rejects   = 0;  // cancel or replace refused
 };
 
 class MatchingEngine {
@@ -115,9 +130,13 @@ public:
     void on_tick(const Tick& t);
     ExecutionSummary add_order(SessionId session, const Order& order);
 
-    // Cancels a resting order by the client's id. On success the owner gets CANCELLED
-    // (reason UserCancel). False, and no report, if it is not resting (unknown, filled, done).
+    // Cancels a resting order by the client's id. True: the owner gets CANCELLED (reason
+    // UserCancel). False: the owner gets CANCEL_REJECT (UnknownOrder / TooLateToCancel).
     bool cancel_order(SessionId session, OrderId cl_id);
+
+    // Changes a resting limit order (rules above). True: REPLACED (and maybe fills).
+    // False: CANCEL_REJECT with ResponseTo::Replace; the order keeps its old terms.
+    bool replace_order(SessionId session, OrderId cl_id, Qty new_qty, Price new_px);
 
     // Appends the session's reports produced since the last call, oldest first.
     void poll_reports(SessionId session, std::vector<ExecReport>& out);
@@ -138,13 +157,30 @@ private:
         OrderId   cl_id;
         bool operator==(const ClientKey& o) const { return session == o.session && cl_id == o.cl_id; }
     };
+    // What the exchange knows about one client order, for the trading day.
+    struct ClientOrder {
+        ExchOrderId exch_id = 0;   // 0: rejected, never accepted
+        BookId      resting = 0;   // 0: not resting (rejected, filled, cancelled, IOC done)
+        Side        side    = Side::Buy;
+        OrderType   type    = OrderType::Limit;
+        Qty         qty     = 0;   // current total quantity (changes on replace)
+        Price       px      = 0;   // current limit
+        Qty         cum     = 0;   // filled so far
+    };
     struct ClientKeyHash {
         std::size_t operator()(const ClientKey& k) const noexcept {
             return std::hash<std::uint64_t>{}(k.cl_id * 0x9E37'79B9'7F4A'7C15ull ^ k.session);
         }
     };
 
-    void report(SessionId s, ExecType type, OrderId id, Qty qty, Price px, Qty leaves, ExecReason why);
+    void report(SessionId s, ExecType type, OrderId id, const ClientOrder& c, Qty last_qty, Price last_px, Qty leaves,
+                ExecReason why, ResponseTo to = ResponseTo::None);
+    void cancel_reject(SessionId s, OrderId id, const ClientOrder* c, ResponseTo to, ExecReason why);
+    ClientOrder* find_client(SessionId s, OrderId id);
+    void on_maker_fill(const BookEvent& e);
+    // Matches `qty` of client order `c` as the taker, then rests (DAY limit) or cancels the rest.
+    void execute(SessionId session, OrderId id, std::uint32_t ref, TimeInForce tif, Qty qty, ExecutionSummary& sum);
+    ExecReason validate_terms(OrderType type, Qty qty, Price px) const;
     void expire_day();
     void refresh_synthetic(const Tick& t);
     void submit_synthetic(Side side, Price px, Qty qty);
@@ -160,10 +196,13 @@ private:
     std::pmr::unsynchronized_pool_resource pool_;
 
     OrderBook book_;
-    std::pmr::unordered_map<ClientKey, ExchOrderId, ClientKeyHash> client_ids_;  // per trading day
+    // Client orders of the trading day: records in clients_ (index = BookOrder::owner_ref, so a
+    // maker fill finds its record without hashing), looked up by client id through client_ids_.
+    std::vector<ClientOrder> clients_;
+    std::pmr::unordered_map<ClientKey, std::uint32_t, ClientKeyHash> client_ids_;
     std::vector<SessionState> sessions_;   // index = SessionId; [0] is the synthetic owner
     std::vector<BookEvent>    events_;     // reused scratch buffers
-    std::vector<ExchOrderId>  synthetic_ids_;
+    std::vector<BookId>  synthetic_ids_;
     std::vector<BookOrder>    scratch_;
 
     bool          has_market_ = false;
@@ -171,6 +210,8 @@ private:
     SeqNum        last_seq_   = 0;
     std::int32_t  date_       = 0;
     TimestampNs   now_        = 0;
+    ExchOrderId   next_exch_id_ = 0;
+    ExecId        next_exec_id_ = 0;
     EngineStats   stats_;
 };
 
@@ -186,6 +227,10 @@ public:
     BookGateway& operator=(const BookGateway&) = delete;
 
     void send_order(const Order& order) override { engine_.add_order(session_, order); }
+    void cancel_order(OrderId id) override { engine_.cancel_order(session_, id); }
+    void replace_order(OrderId id, Qty new_qty, Price new_px) override {
+        engine_.replace_order(session_, id, new_qty, new_px);
+    }
     void poll_reports(std::vector<ExecReport>& out) override { engine_.poll_reports(session_, out); }
     bool wait_for_reports(int /*timeout_ms*/) override { return false; }  // reports are immediate
     void on_market_tick(const Tick& t) override { engine_.on_tick(t); }

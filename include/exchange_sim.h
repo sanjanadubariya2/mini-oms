@@ -10,6 +10,10 @@
 //  - Limit order that doesn't cross: rests. It fills in full at its limit
 //    price on the first later tick where it crosses.
 //  - No queue position and no volume cap: every fill is complete.
+//  - Cancel / replace (Phase 2) work on resting limits only. Replace changes qty and price;
+//    if the new price crosses, the order fills in full at the touch. Anything not resting
+//    gets CANCEL_REJECT: TooLateToCancel if the id was seen before, else UnknownOrder.
+//  - Duplicate client ids are accepted (bug B2, kept on purpose: this is the regression mode).
 //
 // This is the "touch" fill model, kept unchanged as the regression mode (--fill-model touch).
 // The default is MatchingEngine (matching_engine.h): a shared limit order book.
@@ -20,6 +24,7 @@
 #include "gateway.h"
 #include "types.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace oms {
@@ -30,6 +35,9 @@ public:
     void on_tick(const Tick& t);
 
     void send_order(const Order& order) override;
+    void cancel_order(OrderId id) override;
+    void replace_order(OrderId id, Qty new_qty, Price new_px) override;
+    void reserve(std::size_t orders) override { outbox_.reserve(std::min<std::size_t>(orders, 4'096)); }
 
     // Hands over every report produced since the last call, oldest first.
     std::vector<ExecReport> take_reports();
@@ -45,7 +53,10 @@ public:
 private:
     bool crosses(Side side, Price limit_px) const;
     Price touch_price(Side side) const { return side == Side::Buy ? ask_ : bid_; }
-    void report(ExecType type, OrderId id, Qty qty = 0, Price px = 0);
+    // A report about order `o`; cum/leaves follow from `filled` (touch fills are all-or-nothing).
+    void report(ExecType type, const Order& o, bool filled, Qty last_qty = 0, Price last_px = 0,
+                ExecReason why = ExecReason::None, ResponseTo to = ResponseTo::None);
+    std::vector<Order>::iterator find_resting(OrderId id);
 
     bool        has_market_ = false;
     bool        has_seq_    = false;
@@ -53,6 +64,9 @@ private:
     Price       bid_ = 0;
     Price       ask_ = 0;
     TimestampNs now_ = 0;
+    ExecId      next_exec_id_ = 0;
+    ExchOrderId next_exch_id_ = 0;
+    OrderId     max_seen_id_  = 0;
 
     std::vector<Order>      resting_;
     std::vector<ExecReport> outbox_;

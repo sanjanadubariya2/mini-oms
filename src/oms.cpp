@@ -26,73 +26,248 @@ const Order& OMS::on_new_order(const OrderIntent& intent, TimestampNs now) {
     o.qty = intent.qty;
     o.limit_px = intent.limit_px;
     o.tif = intent.tif;
-    o.status = OrderStatus::New;
+    o.status = OrderStatus::PendingNew;
     o.created_ns = now;
 
-    open_qty(o.side) += o.qty;
     ++stats_.orders;
     orders_.push_back(o);
+    refresh_reservation(orders_.back());
     return orders_.back();
+}
+
+// ---------------------------------------------------------------- reservations
+
+// What an order must hold in open_*_qty in its current state: the worst case still to fill.
+Qty OMS::required_reservation(const Order& o) {
+    if (o.is_terminal()) return 0;
+    Qty r = o.leaves();
+    if (o.pending_qty > 0) r = std::max(r, o.pending_qty - o.cum_qty);  // replace may raise it
+    return std::max<Qty>(r, 0);
+}
+
+void OMS::refresh_reservation(Order& o) {
+    const Qty want = required_reservation(o);
+    open_qty(o.side) += want - o.reserved;
+    o.reserved = want;
+}
+
+void OMS::become_uncertain(Order& o) {
+    if (o.status == OrderStatus::Uncertain) return;
+    o.status = OrderStatus::Uncertain;  // pending_qty is kept: the replace may have happened
+    ++stats_.uncertain;
+}
+
+std::size_t OMS::mark_all_uncertain() {
+    std::size_t n = 0;
+    for (Order& o : orders_) {
+        if (o.is_terminal() || o.status == OrderStatus::Uncertain) continue;
+        become_uncertain(o);
+        refresh_reservation(o);
+        ++n;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------- requests
+
+bool OMS::request_cancel(OrderId id) {
+    Order* o = find_mutable(id);
+    if (!o || (o->status != OrderStatus::Working && o->status != OrderStatus::PartiallyFilled)) {
+        ++stats_.requests_refused;
+        return false;
+    }
+    o->status = OrderStatus::PendingCancel;  // reservation unchanged until CANCELLED
+    ++stats_.cancel_requests;
+    return true;
+}
+
+bool OMS::request_replace(OrderId id, Qty new_qty, Price new_px) {
+    Order* o = find_mutable(id);
+    const bool ok = o && (o->status == OrderStatus::Working || o->status == OrderStatus::PartiallyFilled) &&
+                    o->type == OrderType::Limit && new_qty > o->cum_qty && new_px > 0 &&
+                    (new_qty != o->qty || new_px != o->limit_px);
+    if (!ok) {
+        ++stats_.requests_refused;
+        return false;
+    }
+    o->status = OrderStatus::PendingReplace;
+    o->pending_qty = new_qty;
+    o->pending_px = new_px;
+    refresh_reservation(*o);  // max(old leaves, new leaves) until the exchange answers
+    ++stats_.replace_requests;
+    return true;
+}
+
+// ---------------------------------------------------------------- reports
+
+void OMS::record_fill(Order& o, Qty qty, Price px, TimestampNs ts) {
+    o.cum_qty += qty;
+    o.cum_notional += px * qty;  // fits: the exchange bounds px * qty at validation
+    apply_fill(o.side, qty, px);
+    fills_.push_back(Fill{o.id, o.side, qty, px, ts});
+    ++stats_.fills;
+    if (o.side == Side::Buy) {
+        stats_.bought_qty += qty;
+        stats_.buy_notional += px * qty;
+    } else {
+        stats_.sold_qty += qty;
+        stats_.sell_notional += px * qty;
+    }
 }
 
 void OMS::on_exec_report(const ExecReport& r) {
     Order* const found = find_mutable(r.order_id);
-    if (!found) return anomaly("report for unknown order", r);
+    if (!found) {
+        ++stats_.unknown_order_reports;
+        return anomaly("report for unknown order", r);
+    }
     Order& o = *found;
+
+    // 1. Duplicates: dropped before anything else looks at them.
+    if (r.exec_id != 0) {
+        if (r.exec_id <= o.last_exec_id) {
+            ++stats_.duplicate_reports;
+            return;
+        }
+        o.last_exec_id = r.exec_id;
+    }
+    if (r.exch_order_id != 0 && o.exch_order_id == 0) o.exch_order_id = r.exch_order_id;
+
+    if (o.status == OrderStatus::Uncertain) {
+        apply_uncertain(o, r);
+        refresh_reservation(o);
+        return;
+    }
+
+    const OrderStatus st = o.status;
+    const bool live_working = st == OrderStatus::Working || st == OrderStatus::PartiallyFilled;
+    const bool pending_req = st == OrderStatus::PendingCancel || st == OrderStatus::PendingReplace;
+    const OrderStatus working_status = o.cum_qty > 0 ? OrderStatus::PartiallyFilled : OrderStatus::Working;
 
     switch (r.type) {
         case ExecType::Ack:
-            if (o.status != OrderStatus::New) return anomaly("ACK for an order that is not NEW", r);
-            o.status = OrderStatus::Acked;
+            if (st != OrderStatus::PendingNew) return anomaly("ACK for an order that is not PENDING_NEW", r);
+            o.status = OrderStatus::Working;
             ++stats_.acks;
-            return;
+            break;
 
         case ExecType::Reject:
-            if (!o.is_open()) return anomaly("REJECT for a closed order", r);
-            open_qty(o.side) -= o.remaining();  // release what will now never fill
+            if (r.reason == ExecReason::DuplicateId && st != OrderStatus::PendingNew) {
+                // The exchange refused a second submission with this id. It says nothing
+                // about the original order, which keeps its state.
+                ++stats_.duplicate_submission_rejects;
+                return;
+            }
+            if (st != OrderStatus::PendingNew) return anomaly("REJECT for an order that is not PENDING_NEW", r);
             o.status = OrderStatus::Rejected;
             ++stats_.rejects;
-            return;
-
-        case ExecType::Cancelled:
-            // The exchange gave up on the rest of the order (IOC remainder, FOK, cancel,
-            // expiry, disconnect). last_qty is the cancelled quantity: it must be exactly
-            // what the OMS still thinks is open, or the two sides disagree.
-            if (o.status != OrderStatus::Acked && o.status != OrderStatus::PartiallyFilled) {
-                return anomaly("CANCELLED for an order that is not ACKED / PARTIALLY_FILLED", r);
-            }
-            if (r.last_qty != o.remaining()) return anomaly("CANCELLED qty differs from the open quantity", r);
-            open_qty(o.side) -= o.remaining();  // release what will now never fill
-            o.status = OrderStatus::Cancelled;
-            ++stats_.cancels;
-            stats_.cancelled_qty += r.last_qty;
-            return;
+            break;
 
         case ExecType::Fill: {
-            if (o.status != OrderStatus::Acked && o.status != OrderStatus::PartiallyFilled) {
-                return anomaly("FILL for an order that is not ACKED / PARTIALLY_FILLED", r);
-            }
-            if (r.last_qty <= 0 || r.last_qty > o.remaining()) return anomaly("FILL qty invalid or overfills order", r);
+            if (!live_working && !pending_req) return anomaly("FILL for an order that is not live", r);
+            if (r.last_qty <= 0 || r.last_qty > o.leaves()) return anomaly("FILL qty invalid or overfills order", r);
             if (r.last_px <= 0) return anomaly("FILL with non-positive price", r);
-
-            o.filled_qty += r.last_qty;
-            o.status = o.remaining() == 0 ? OrderStatus::Filled : OrderStatus::PartiallyFilled;
-            open_qty(o.side) -= r.last_qty;
-            apply_fill(o.side, r.last_qty, r.last_px);
-
-            fills_.push_back(Fill{o.id, o.side, r.last_qty, r.last_px, r.ts_ns});
-            ++stats_.fills;
-            if (o.side == Side::Buy) {
-                stats_.bought_qty += r.last_qty;
-                stats_.buy_notional += r.last_px * r.last_qty;
-            } else {
-                stats_.sold_qty += r.last_qty;
-                stats_.sell_notional += r.last_px * r.last_qty;
+            if (r.exec_id != 0 && r.cum_qty != o.cum_qty + r.last_qty) {
+                // The exchange has filled more (or less) than this OMS has seen: a report
+                // went missing. The position cannot be trusted for this order any more.
+                become_uncertain(o);
+                refresh_reservation(o);
+                return anomaly("FILL cum qty disagrees with the OMS: order now UNCERTAIN", r);
             }
-            return;
+            record_fill(o, r.last_qty, r.last_px, r.ts_ns);
+            if (o.leaves() == 0) {
+                o.status = OrderStatus::Filled;  // a pending request will be answered "too late"
+                o.pending_qty = 0;
+                o.pending_px = 0;
+            } else if (live_working) {
+                o.status = OrderStatus::PartiallyFilled;
+            }  // PENDING_CANCEL / PENDING_REPLACE: stay pending, with fewer leaves
+            break;
+        }
+
+        case ExecType::Cancelled:
+            if (!live_working && !pending_req) return anomaly("CANCELLED for an order that is not live", r);
+            if (r.last_qty != o.leaves()) return anomaly("CANCELLED qty differs from the open quantity", r);
+            o.status = OrderStatus::Cancelled;
+            o.pending_qty = 0;
+            o.pending_px = 0;
+            ++stats_.cancels;
+            stats_.cancelled_qty += r.last_qty;
+            break;
+
+        case ExecType::Replaced:
+            if (st != OrderStatus::PendingReplace) return anomaly("REPLACED for an order that is not PENDING_REPLACE", r);
+            if (r.exec_id != 0 && (r.order_qty != o.pending_qty || r.limit_px != o.pending_px)) {
+                return anomaly("REPLACED terms differ from the request", r);
+            }
+            o.qty = o.pending_qty;
+            o.limit_px = o.pending_px;
+            o.pending_qty = 0;
+            o.pending_px = 0;
+            o.status = working_status;
+            ++stats_.replaces;
+            break;
+
+        case ExecType::CancelReject: {
+            const bool for_cancel = r.response_to == ResponseTo::Cancel;
+            const bool for_replace = r.response_to == ResponseTo::Replace;
+            if (!for_cancel && !for_replace) return anomaly("CANCEL_REJECT answering nothing", r);
+            ++(for_cancel ? stats_.cancel_rejects : stats_.replace_rejects);
+            if (o.is_terminal()) {  // the order finished first: the expected race, nothing to undo
+                ++stats_.late_rejects;
+                return;
+            }
+            const OrderStatus expected = for_cancel ? OrderStatus::PendingCancel : OrderStatus::PendingReplace;
+            if (st != expected) return anomaly("CANCEL_REJECT without a matching pending request", r);
+            o.pending_qty = 0;  // a rejected replace leaves the old terms in force
+            o.pending_px = 0;
+            o.status = working_status;
+            break;
         }
     }
-    anomaly("unknown ExecType", r);
+    refresh_reservation(o);
+}
+
+// An UNCERTAIN order accepts any v3 report, which carries the exchange's view (cum, leaves,
+// current terms), and takes its state from it. The fill itself is still applied from
+// last_qty / last_px only when it is consistent with the OMS's cum qty.
+void OMS::apply_uncertain(Order& o, const ExecReport& r) {
+    if (r.exec_id == 0) return anomaly("report without exec id for an UNCERTAIN order", r);
+    switch (r.type) {
+        case ExecType::Fill:
+            if (r.last_qty <= 0 || r.last_px <= 0 || r.cum_qty != o.cum_qty + r.last_qty) {
+                return anomaly("FILL inconsistent with an UNCERTAIN order", r);
+            }
+            record_fill(o, r.last_qty, r.last_px, r.ts_ns);
+            break;
+        case ExecType::Reject:
+            if (o.cum_qty != 0) return anomaly("REJECT for an UNCERTAIN order that has fills", r);
+            o.status = OrderStatus::Rejected;
+            ++stats_.rejects;
+            o.pending_qty = 0;
+            return;
+        case ExecType::Ack:
+        case ExecType::Replaced:
+        case ExecType::Cancelled:
+        case ExecType::CancelReject:
+            break;
+    }
+    if (r.cum_qty != o.cum_qty) return anomaly("report cum qty disagrees with an UNCERTAIN order: still UNCERTAIN", r);
+    if (r.order_qty > 0) {  // adopt the exchange's current terms
+        o.qty = r.order_qty;
+        o.limit_px = r.limit_px;
+    }
+    o.pending_qty = 0;
+    o.pending_px = 0;
+    if (r.type == ExecType::Cancelled) {
+        o.status = OrderStatus::Cancelled;
+        ++stats_.cancels;
+        stats_.cancelled_qty += r.last_qty;
+    } else if (o.leaves() == 0) {
+        o.status = OrderStatus::Filled;
+    } else {
+        o.status = o.cum_qty > 0 ? OrderStatus::PartiallyFilled : OrderStatus::Working;
+    }
 }
 
 // Position accounting with an exact cost basis.
@@ -132,6 +307,8 @@ PositionView OMS::view(Price mark) const {
     v.position = position_;
     v.open_buy_qty = open_buy_qty_;
     v.open_sell_qty = open_sell_qty_;
+    v.filled_buy_qty = stats_.bought_qty;
+    v.filled_sell_qty = stats_.sold_qty;
     v.realized_pnl = realized_pnl_;
 
     const Qty abs_pos = std::llabs(position_);
@@ -168,6 +345,40 @@ void OMS::write_fills_csv(const std::string& path) const {
         out << f.ts_ns << ',' << f.order_id << ',' << to_string(f.side) << ',' << f.qty << ','
             << format_price(f.px) << '\n';
     }
+}
+
+bool OMS::check_invariants(std::string* why) const {
+    const auto fail = [why](const std::string& w) {
+        if (why) *why = w;
+        return false;
+    };
+    std::vector<Qty> cum(orders_.size(), 0);
+    std::vector<Price> notional(orders_.size(), 0);
+    Qty bought = 0, sold = 0;
+    Price buy_n = 0, sell_n = 0;
+    for (const Fill& f : fills_) {
+        if (f.order_id < 1 || f.order_id > orders_.size()) return fail("fill for an unknown order");
+        cum[f.order_id - 1] += f.qty;
+        notional[f.order_id - 1] += f.px * f.qty;
+        (f.side == Side::Buy ? bought : sold) += f.qty;
+        (f.side == Side::Buy ? buy_n : sell_n) += f.px * f.qty;
+    }
+    Qty res_buy = 0, res_sell = 0;
+    for (std::size_t i = 0; i < orders_.size(); ++i) {
+        const Order& o = orders_[i];
+        const std::string id = "order " + std::to_string(o.id) + ": ";
+        if (o.cum_qty != cum[i]) return fail(id + "cum qty != sum of its fills");
+        if (o.cum_notional != notional[i]) return fail(id + "cum notional != sum of its fills");
+        if (o.cum_qty < 0 || o.cum_qty > o.qty) return fail(id + "cum qty outside [0, qty]");
+        if (o.status == OrderStatus::Filled && o.cum_qty != o.qty) return fail(id + "FILLED but leaves > 0");
+        if (o.reserved != required_reservation(o)) return fail(id + "reservation does not match its state");
+        (o.side == Side::Buy ? res_buy : res_sell) += o.reserved;
+    }
+    if (res_buy != open_buy_qty_ || res_sell != open_sell_qty_) return fail("open qty != sum of reservations");
+    if (bought != stats_.bought_qty || sold != stats_.sold_qty) return fail("bought/sold != fill log");
+    if (buy_n != stats_.buy_notional || sell_n != stats_.sell_notional) return fail("notional != fill log");
+    if (position_ != bought - sold) return fail("position != bought - sold");
+    return true;
 }
 
 void OMS::anomaly(const char* what, const ExecReport& r) {

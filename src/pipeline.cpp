@@ -60,6 +60,7 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
     }
     if (!intent) return;
     ++intents_;
+    if (disconnected_) return;  // nowhere to send it, and live orders are uncertain
 
     const bool was_killed = risk_.killed();
     const bool pass = risk_.check(*intent, m, pos) == RiskResult::Pass;
@@ -95,17 +96,50 @@ std::size_t Pipeline::settle(int timeout_ms) {
 void Pipeline::deliver_reports() {
     reports_.clear();
     gateway_->poll_reports(reports_);
-    if (reports_.empty()) return;
+    if (reports_.empty()) {
+        check_connection();
+        return;
+    }
 
     // An order's first report (ACK, or REJECT) closes its round trip.
     if (latency_) {
         const std::int64_t received = mono_ns();
         for (const ExecReport& r : reports_) {
-            if (r.type == ExecType::Fill || r.order_id == 0 || r.order_id > sent_ns_.size()) continue;
+            if ((r.type != ExecType::Ack && r.type != ExecType::Reject) || r.order_id == 0 ||
+                r.order_id > sent_ns_.size()) {
+                continue;
+            }
             latency_->record(Stage::OrderRoundTrip, received - sent_ns_[static_cast<std::size_t>(r.order_id - 1)]);
         }
     }
     for (const ExecReport& r : reports_) oms_.on_exec_report(r);
+    check_connection();  // reports read before a disconnect are applied first
+}
+
+void Pipeline::check_connection() {
+    if (disconnected_ || gateway_->connected()) return;
+    disconnected_ = true;
+    oms_.mark_all_uncertain();  // they may have filled, or not: we can no longer hear about it
+}
+
+bool Pipeline::cancel(OrderId id) {
+    check_connection();
+    if (disconnected_ || !oms_.request_cancel(id)) return false;
+    gateway_->cancel_order(id);
+    deliver_reports();
+    return true;
+}
+
+bool Pipeline::replace(OrderId id, Qty new_qty, Price new_px) {
+    check_connection();
+    const Order* o = oms_.find(id);
+    if (disconnected_ || o == nullptr || !o->is_open()) return false;
+    const MarketState& m = feed_.state();
+    if (risk_.check_replace(*o, new_qty, new_px, m, oms_.view(m.last)) != RiskResult::Pass) return false;
+    if (!oms_.request_replace(id, new_qty, new_px)) return false;
+    gateway_->replace_order(id, new_qty, new_px);
+    deliver_reports();
+    return true;
 }
 
 }  // namespace oms

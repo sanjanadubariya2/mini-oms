@@ -117,9 +117,9 @@ void test_insufficient_liquidity() {
 
 void test_cancel_and_stale_ids() {
     OrderBook b;
-    const ExchOrderId a = b.add(kA, 1, Side::Buy, 10'000, 10);
-    const ExchOrderId x = b.add(kB, 2, Side::Buy, 10'000, 20);
-    const ExchOrderId c = b.add(kC, 3, Side::Buy, 10'000, 30);
+    const BookId a = b.add(kA, 1, Side::Buy, 10'000, 10);
+    const BookId x = b.add(kB, 2, Side::Buy, 10'000, 20);
+    const BookId c = b.add(kC, 3, Side::Buy, 10'000, 30);
     BookOrder removed;
     CHECK(b.cancel(x, &removed) && removed.cl_id == 2 && removed.leaves == 20);
     CHECK(b.depth_at(Side::Buy, 10'000) == 40);
@@ -127,7 +127,7 @@ void test_cancel_and_stale_ids() {
     CHECK(q.size() == 2 && q[0].cl_id == 1 && q[1].cl_id == 3);  // FIFO intact around the hole
     CHECK(!b.cancel(x));                                          // twice: no
     // The freed slot is reused by the next order; the old id must not reach it.
-    const ExchOrderId y = b.add(kA, 4, Side::Sell, 10'050, 5);
+    const BookId y = b.add(kA, 4, Side::Sell, 10'050, 5);
     CHECK((y & 0xFFFF'FFFFu) == (x & 0xFFFF'FFFFu) && y != x);   // same slot, new generation
     CHECK(!b.cancel(x) && b.find(x) == nullptr);
     CHECK(b.find(y) != nullptr && b.find(y)->cl_id == 4);
@@ -139,7 +139,7 @@ void test_cancel_and_stale_ids() {
 
 void test_cancel_after_full_fill_fails() {
     OrderBook b;
-    const ExchOrderId a = b.add(kA, 1, Side::Sell, 10'000, 10);
+    const BookId a = b.add(kA, 1, Side::Sell, 10'000, 10);
     std::vector<BookEvent> ev;
     b.match(Side::Buy, std::nullopt, 10, kB, ev);
     CHECK(!b.cancel(a));  // nothing left to cancel
@@ -180,7 +180,7 @@ void test_grows_past_capacity() {
 // (a list of orders kept in arrival order). Exercises every pointer/index path.
 void test_matches_reference_model() {
     struct Ref {
-        ExchOrderId id;
+        BookId id;
         OrderId     cl;
         Side        side;
         Price       px;

@@ -286,3 +286,60 @@ takes 2,048 faults after `reserve()` and 0 after `prefault()`. Lessons:
 - "I fixed it" needs a measurement that would show it isn't fixed.
 - p99 over 858 samples is the 9th-worst sample, so a handful of deterministic events can move it.
 - Check `sizeof` when you add a field.
+
+## Upgrade Phase 2: order lifecycle (concepts to explain)
+
+**What changed, in one breath.** The OMS went from "NEW → ACKED → FILLED" to a nine-state machine with client
+cancel and replace requests on the wire, exchange order ids and exec ids on every report, and a rule for every race.
+Nothing a strategy does changed (they still send market orders), so both fill models reproduce the previous phase's
+outputs byte for byte; the new paths are proven by `tests/test_order_lifecycle.cpp`.
+
+**How it maps to FIX (concepts only: this is not FIX, and no FIX compliance is claimed).**
+
+| FIX concept | here | the difference |
+|---|---|---|
+| ClOrdID (11) | `cl_ord_id` / `Order::id` | FIX gives every cancel/replace its *own* ClOrdID and links it with OrigClOrdID (41). Here one request per order is allowed at a time, so the order's id identifies the request. Simpler, but you can't pipeline two replaces |
+| OrderID (37) | `exch_order_id` | same idea: assigned by the exchange on acceptance, 0 for a rejected order |
+| ExecID (17) | `exec_id` | unique per exchange event; here it also only *increases*, which makes duplicate detection a single compare (`exec_id <= last_exec_id` → drop). FIX only promises uniqueness |
+| OrderQty (38) / CumQty (14) / LeavesQty (151) | `order_qty` / `cum_qty` / `leaves_qty` on every report | same invariant: `leaves = order_qty − cum` while live, 0 when terminal. A replace's `new_qty` is the new *total* (like FIX), so it must exceed what has filled |
+| OrdStatus (39) | `OrderStatus` | the OMS derives it; the wire carries the event (`ExecType`), not the status |
+| ExecType (150) | `ExecType` | ACK≈New, FILL≈Trade, CANCELLED≈Canceled, REPLACED≈Replaced, REJECT≈Rejected. No PendingCancel/PendingReplace *reports*: those are OMS-local states |
+| OrderCancelReject (35=9), CxlRejResponseTo (434), CxlRejReason (102) | `CancelRejectMsg`, `response_to`, `reason` (`TooLateToCancel`, `UnknownOrder`, `InvalidReplace`) | same split: a refused cancel or replace is its own message, not an execution report |
+
+**The races (be ready to draw them).**
+- *Fill vs cancel.* The cancel is in flight and the order trades. The exchange processes events in order: the fill
+  is reported, then either CANCELLED for the rest or CANCEL_REJECT "too late" if nothing is left. The OMS applies the
+  fill while PENDING_CANCEL and treats a late reject for a terminal order as expected, not as an error. Tested over
+  real TCP by ticking the exchange before it reads the cancel from the socket.
+- *Why a pending cancel keeps the risk reservation.* Until the exchange confirms, the order can still fill. Releasing
+  early would let risk approve new orders against quantity that might still execute: double exposure.
+- *Pending replace reserves max(old, new).* Either outcome must be inside what risk approved.
+- *Replace below what has filled.* The client asked for 40 total believing nothing had filled; the exchange already
+  filled 40. Exchange answers InvalidReplace after the fill report; the OMS goes back to the old terms.
+- *Duplicates.* A resent report must not double-count a fill: idempotency by exec id, checked *before* any state
+  change. An "unknown order" report is counted and ignored: never invent an order from a report.
+- *Lost connection.* Live orders become UNCERTAIN: they keep their reservation, accept only reports consistent with
+  what the OMS has seen, and nothing new is sent. Resolving them needs an order-status / replay protocol: Phase 3.
+
+**Book rules for replace (matches common exchange practice, but simulated).** Quantity down at the same price keeps
+time priority (`OrderBook::reduce`: change leaves and the level total, O(1), no unlink). A price change or quantity
+increase loses priority: remove, report REPLACED, re-enter as a new order, which can trade immediately. Why: an
+increase that kept priority would let you jump the queue with size you didn't have there.
+
+**C++ points.**
+- `enum class` states and an exhaustive `switch` without `default`: `-Wswitch` (in `-Wall`) flags a missing case if a
+  state is added. Transitions are data checks (`is_terminal`, the expected pending state), not scattered `if`s.
+- Wire structs: `#pragma pack(1)`, `static_assert` on size and trivially-copyable, decoded with `memcpy` (no
+  unaligned access, no strict-aliasing UB). Every enum byte is range-checked on decode: never trust the peer.
+- `std::pmr::unordered_map` node references stay valid across rehash, so the engine can hold a `ClientOrder&` while
+  matching inserts other entries. Iterators would not be.
+- Invariants as code: `OMS::check_invariants()` recomputes cum qty, notional, position and every reservation from the
+  fill log and compares; the randomised test calls it after each of 3,000 steps.
+- Money: per-order `cum_notional` is exact in paise; the average is rounded once, half up, for display
+  (`rounded_avg_price`). Never accumulate a rounded average.
+
+**Numbers (paired A/B against Phase 1 on the same machine state, see results/analysis.md).** `ExecReport` 46 → 86 bytes
+on the wire. In-process tick-to-trade: touch +16% at p50 (~40 ns), book +3% (p99 unchanged). Engine `add_order` at
+benchmark scale (300,000 resting): p50 ×1.8, because each maker fill now touches a cold per-order record. Know the
+fix (derive cum and exchange id from the book entry) and why it was not worth doing at < 900 orders a day.
+Engine cancel ~1 µs, replace 0.75–1 µs p50 on a throttled laptop. Say "measured on battery, paired", not a clean number.

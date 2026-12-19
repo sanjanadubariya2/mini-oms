@@ -39,6 +39,12 @@ public:
     // limit is breached. Once tripped, every later order is rejected.
     RiskResult check(const OrderIntent& intent, const MarketState& m, const PositionView& p);
 
+    // A replace of live order `o` to new total quantity `new_qty` at `new_px`. Checks the new
+    // terms like a new order (size, notional of what would still work) and the position limit
+    // on the increase only: the OMS reserves max(old, new) leaves while the replace is pending.
+    // With the kill switch tripped only a replace that adds no risk (same or lower leaves) passes.
+    RiskResult check_replace(const Order& o, Qty new_qty, Price new_px, const MarketState& m, const PositionView& p);
+
     void trip_kill_switch() { killed_ = true; }  // manual halt
     bool killed() const { return killed_; }
 

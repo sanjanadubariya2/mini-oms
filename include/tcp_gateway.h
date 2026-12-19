@@ -21,6 +21,9 @@ public:
     TcpOrderGateway(const std::string& host, std::uint16_t port);
 
     void send_order(const Order& order) override;
+    void cancel_order(OrderId id) override;
+    void replace_order(OrderId id, Qty new_qty, Price new_px) override;
+    bool connected() const override { return !closed_; }
     void poll_reports(std::vector<ExecReport>& out) override;
     bool wait_for_reports(int timeout_ms) override;
     int fd() const override { return closed_ ? -1 : socket_.fd(); }

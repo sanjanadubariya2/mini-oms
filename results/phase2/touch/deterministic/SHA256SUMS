@@ -1,0 +1,6 @@
+02e07c1598bcfe89faff80f499e18700aa841ca4ab12d52e0a8d8dd75839a8dd  ./periodic_stdout.txt
+13e7c14f8d046235fe6c6cc7bac4145ea66d175f76c400b092818b6980daf697  ./twap_vwap_stdout.txt
+7d26b54faa91423931d8d92813ca84c8b49a99e281797963dc60a37903b2d06b  ./algo_days.csv
+e8b3a57a13c1e30f771c4bce3cce014bbe898e71dac3c910d2358fca406af01c  ./fills_periodic.csv
+30630f4d167dd3cf582cad922c107c66e0bcc901c5d9c1cf6716f4cfdbbb2d2f  ./fills_twap.csv
+15fbebfb48cabdea1ea98b7c19945918a8999caf63efa6452cd6ea81ea5b5ee8  ./fills_vwap.csv

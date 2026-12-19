@@ -21,12 +21,20 @@
 
 namespace oms {
 
-constexpr std::uint8_t kOeVersion    = 2;  // 2: time in force; leaves qty + reason in reports
+// Versions. A peer speaking another version is a protocol error (the connection is dropped):
+// both programs are built from this repo, so they are upgraded together. Migration:
+//   1 -> 2 (Phase 1): NewOrder +tif; ExecReport +leaves_qty +reason.
+//   2 -> 3 (Phase 2): CancelRequest, ReplaceRequest, CancelReject added; ExecReport +exch_order_id
+//                     +exec_id +cum_qty +order_qty +limit_px. NewOrder is unchanged in layout.
+constexpr std::uint8_t kOeVersion    = 3;
 constexpr std::size_t  kOeMaxMessage = 1'024;  // anything longer is a protocol error
 
 enum class OeType : std::uint8_t {
-    NewOrder   = 1,  // mini_oms -> exchange
-    ExecReport = 2,  // exchange -> mini_oms
+    NewOrder       = 1,  // mini_oms -> exchange
+    ExecReport     = 2,  // exchange -> mini_oms
+    CancelRequest  = 3,  // mini_oms -> exchange
+    ReplaceRequest = 4,  // mini_oms -> exchange
+    CancelReject   = 5,  // exchange -> mini_oms: a cancel or replace was refused
 };
 
 #pragma pack(push, 1)
@@ -46,23 +54,66 @@ struct NewOrderMsg {
     TimeInForce   tif;
 };
 
+// Cancel the rest of an order. One request per order at a time (the OMS enforces it), so
+// the order's own client id identifies the request; FIX instead gives every cancel/replace
+// its own ClOrdID and links it with OrigClOrdID.
+struct CancelRequestMsg {
+    OeHeader      hdr;
+    std::uint64_t cl_ord_id;
+};
+// Change a resting limit order. new_qty is the new *total* order quantity (FIX OrderQty
+// semantics: it includes what has already filled), so it must be above the filled quantity.
+struct ReplaceRequestMsg {
+    OeHeader      hdr;
+    std::uint64_t cl_ord_id;
+    std::int64_t  new_qty;
+    std::int64_t  new_px;
+};
 struct ExecReportMsg {
     OeHeader      hdr;
-    ExecType      exec_type;
+    ExecType      exec_type;      // ACK, FILL, REJECT, CANCELLED, REPLACED (never CANCEL_REJECT)
     std::uint64_t cl_ord_id;
+    std::uint64_t exch_order_id;  // 0 for a REJECT of an order the exchange never accepted
+    std::uint64_t exec_id;        // unique per exchange event, increasing
     std::int64_t  last_qty;
     std::int64_t  last_px;
-    std::int64_t  ts_ns;      // exchange time: the market tick the event happened on
-    std::int64_t  leaves_qty; // still open after this event
-    ExecReason    reason;     // Reject / Cancelled: why
+    std::int64_t  cum_qty;        // filled so far
+    std::int64_t  leaves_qty;     // still open after this event
+    std::int64_t  order_qty;      // current order quantity (changes on REPLACED)
+    std::int64_t  limit_px;       // current limit (changes on REPLACED)
+    std::int64_t  ts_ns;          // exchange time: the market tick the event happened on
+    ExecReason    reason;         // Reject / Cancelled: why
+};
+struct CancelRejectMsg {
+    OeHeader      hdr;
+    std::uint64_t cl_ord_id;
+    std::uint64_t exch_order_id;
+    std::uint64_t exec_id;
+    ResponseTo    response_to;    // Cancel or Replace
+    ExecReason    reason;         // TooLateToCancel, UnknownOrder, InvalidReplace, InvalidQty, ...
+    std::int64_t  ts_ns;
 };
 #pragma pack(pop)
 
 static_assert(std::is_trivially_copyable_v<NewOrderMsg> && sizeof(NewOrderMsg) == 31);
-static_assert(std::is_trivially_copyable_v<ExecReportMsg> && sizeof(ExecReportMsg) == 46);
+static_assert(std::is_trivially_copyable_v<CancelRequestMsg> && sizeof(CancelRequestMsg) == 12);
+static_assert(std::is_trivially_copyable_v<ReplaceRequestMsg> && sizeof(ReplaceRequestMsg) == 28);
+static_assert(std::is_trivially_copyable_v<ExecReportMsg> && sizeof(ExecReportMsg) == 86);
+static_assert(std::is_trivially_copyable_v<CancelRejectMsg> && sizeof(CancelRejectMsg) == 38);
+
+struct ReplaceRequest {
+    OrderId id      = 0;
+    Qty     new_qty = 0;
+    Price   new_px  = 0;
+};
 
 NewOrderMsg encode_new_order(const Order& o);
-ExecReportMsg encode_exec_report(const ExecReport& r);
+CancelRequestMsg encode_cancel_request(OrderId id);
+ReplaceRequestMsg encode_replace_request(const ReplaceRequest& r);
+ExecReportMsg encode_exec_report(const ExecReport& r);      // r.type must not be CancelReject
+CancelRejectMsg encode_cancel_reject(const ExecReport& r);  // r.type must be CancelReject
+// Appends the wire form of any report (ExecReportMsg or CancelRejectMsg) to out.
+void append_report(const ExecReport& r, std::vector<unsigned char>& out);
 
 // One whole message inside a StreamDecoder's buffer.
 // Valid until the decoder is next fed.
@@ -75,6 +126,9 @@ struct MsgView {
 // Decode a message of the right type. Throw std::runtime_error if the size
 // or any enum value is wrong.
 Order decode_new_order(const MsgView& m);
+OrderId decode_cancel_request(const MsgView& m);
+ReplaceRequest decode_replace_request(const MsgView& m);
+// ExecReportMsg or CancelRejectMsg -> ExecReport (type CancelReject for the latter).
 ExecReport decode_exec_report(const MsgView& m);
 
 // Reassembles messages from a TCP byte stream.

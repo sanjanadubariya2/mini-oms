@@ -83,17 +83,26 @@ RNG), but not in *timing*, so late fills vary from run to run (see §8).
 All wire structs are packed with `#pragma pack(push, 1)`, trivially copyable, and sent in **host byte order**
 (little-endian on both ends). Real exchange protocols specify byte order explicitly; this one doesn't need to.
 
-| message | size | fields |
-|---|---:|---|
-| `Tick` | 44 | seq u64, ts_ns i64, bid/ask/last i64 paise, volume u32 |
-| MD packet | 48 | header {magic, version, type} + `Tick`, or `EndOfSession{last_seq}` |
-| `NewOrderMsg` | 31 | hdr {length u16, type, version = 2}, cl_ord_id u64, side, ord_type, qty i64, limit_px i64, tif (DAY/IOC/FOK) |
-| `ExecReportMsg` | 46 | hdr, exec_type (ACK/FILL/REJECT/CANCELLED), cl_ord_id u64, last_qty i64, last_px i64, ts_ns i64, leaves_qty i64, reason u8 |
+| message | size | direction | fields |
+|---|---:|---|---|
+| `Tick` | 44 | MD | seq u64, ts_ns i64, bid/ask/last i64 paise, volume u32 |
+| MD packet | 48 | MD | header {magic, version, type} + `Tick`, or `EndOfSession{last_seq}` |
+| `NewOrderMsg` | 31 | client → exchange | hdr {length u16, type, version = 3}, cl_ord_id u64, side, ord_type, qty i64, limit_px i64, tif (DAY/IOC/FOK) |
+| `CancelRequestMsg` | 12 | client → exchange | hdr, cl_ord_id u64 |
+| `ReplaceRequestMsg` | 28 | client → exchange | hdr, cl_ord_id u64, new_qty i64 (new **total** quantity), new_px i64 |
+| `ExecReportMsg` | 86 | exchange → client | hdr, exec_type (ACK/FILL/REJECT/CANCELLED/REPLACED), cl_ord_id, exch_order_id u64, exec_id u64, last_qty, last_px, cum_qty, leaves_qty, order_qty, limit_px, ts_ns (all i64), reason u8 |
+| `CancelRejectMsg` | 38 | exchange → client | hdr, cl_ord_id, exch_order_id, exec_id (u64), response_to (CANCEL/REPLACE), reason u8, ts_ns i64 |
 
-Version 2 (Phase 1) added `tif`, `leaves_qty` and `reason`; a version-1 peer is rejected as a protocol error.
-For CANCELLED, `last_qty` is the quantity cancelled. There is still **no** client cancel, replace, order-status or
-session-logon message, and no `cum_qty` / exchange order id on the wire. The OMS checks `leaves_qty`-consistent
-behaviour from its own `Order` (a CANCELLED must cancel exactly the open remainder).
+**Versioning.** The header carries a version byte and the decoder refuses any other version as a protocol error
+(the connection is dropped). Both programs are built from this repository, so they are upgraded together; there is no
+negotiation and no support for mixed versions. Migration history: v1 → v2 (upgrade Phase 1) added `tif`,
+`leaves_qty`, `reason`; v2 → v3 (upgrade Phase 2) added the cancel/replace requests, `CancelRejectMsg`, and
+`exch_order_id`, `exec_id`, `cum_qty`, `order_qty`, `limit_px` on every report. `NewOrderMsg` kept its v2 layout.
+
+Field meanings: for CANCELLED, `last_qty` is the quantity cancelled; `leaves_qty` is what is still working after the
+event (0 once terminal); `order_qty`/`limit_px` are the order's *current* terms (they change on REPLACED). Exec ids
+come from one exchange-wide counter and only increase, so every report is unique and ordered within a session. There
+is still **no** session logon, heartbeat, message sequence number, order-status request or resend: those are Phase 3.
 
 ## 4. Tick-to-trade flow
 
@@ -146,32 +155,74 @@ tick's `deliver_reports()`. At day end `Pipeline::settle(2000 ms)` waits for any
 
 Each `mono_ns()` read costs ~20–30 ns on this machine and is inside the measured intervals.
 
-## 5. Order lifecycle
+## 5. Order lifecycle (upgrade Phase 2)
+
+States are the OMS's view (`OrderStatus` in `types.h`); transitions are driven only by reports from the exchange,
+except the two client requests, which the OMS applies before sending them.
 
 ```
-OMS:   NEW --ACK--> ACKED --FILL--> PARTIALLY_FILLED --FILL--> FILLED
-        |             |                    |
-        +--REJECT-----+-------REJECT-------+--> REJECTED
-                      |                    |
-                      +-----CANCELLED------+--> CANCELLED   (open remainder released)
+                       request_cancel()                       CANCELLED
+                 +--------------------> PENDING_CANCEL ------------------> CANCELLED
+                 |                        |  ^ FILL (stays pending,          (released on
+                 |        CANCEL_REJECT   |  | fewer leaves)                 confirmation only)
+                 |   <--------------------+  |
+ PENDING_NEW --ACK--> WORKING --FILL--> PARTIALLY_FILLED --FILL (leaves 0)--> FILLED
+     |                 |  ^                  |  ^
+     | REJECT          |  | REPLACED /       |  | REPLACED / CANCEL_REJECT
+     v                 |  | CANCEL_REJECT    |  |
+  REJECTED             +--+-----------> PENDING_REPLACE --FILL (leaves 0)--> FILLED
+                    request_replace()        (old terms in force until REPLACED)
+
+ any live state --(connection lost, or a FILL whose cum_qty disagrees)--> UNCERTAIN
+ UNCERTAIN --(a later report whose cum_qty matches what the OMS has seen)--> the state that report implies
 ```
 
-- Touch: **ACK then FILL** (in full) for a marketable order, ACK for a resting limit, REJECT for invalid qty/price or
-  no market yet. Never PARTIALLY_FILLED or CANCELLED.
-- Book: REJECT (with a reason: invalid qty/price, price off the tick grid, duplicate client id, overflow bound, no
-  market) or ACK, then zero or more FILLs (each with `leaves_qty`), then CANCELLED for whatever will not rest: the
-  remainder of a market or IOC order (`IocRemainder`), an unfillable FOK (`FokUnfillable`, nothing traded), a DAY
-  order at the end of its trading day (`Expired`), a resting order whose session closed (`SessionClosed`, not
-  reported: the session is gone), or a resting order the same session traded into (`SelfTrade`).
-- CANCELLED is valid only from ACKED / PARTIALLY_FILLED, and only for exactly the open remainder; anything else is
-  an anomaly.
-- Reports that break the state machine (unknown id, fill before ACK, overfill, report after a terminal state) are
-  counted as **anomalies** and ignored.
-- Position: `open_cost_` holds the exact cost of the open shares in paise. Average price is derived for display only.
-  Flips from long to short realise P&L on the closing part and open the remainder at the fill price.
-- Risk counts open orders (`open_buy_qty` / `open_sell_qty`) in the worst-case position. The strategy counts them as
-  done (`target − (filled + open)`), so an order in flight is never re-sent.
-- Kill switch: trips when `total_pnl <= −max_loss` at check time and **latches** (only a restart clears it).
+Rules, all deterministic (each is a unit test in `tests/test_order_lifecycle.cpp`):
+
+| situation | OMS behaviour |
+|---|---|
+| fill arrives while a cancel is pending | applied; order stays PENDING_CANCEL with fewer leaves; reservation = new leaves |
+| order fully filled before the cancel completes | FILLED; the exchange's later CANCEL_REJECT (`TooLateToCancel`) is counted in `late_rejects` and changes nothing |
+| replace rejected | back to WORKING / PARTIALLY_FILLED with the **old** quantity and price; `pending_*` cleared |
+| replace accepted | `qty`/`limit_px` take the new terms; checked against what was requested |
+| duplicate report (same or older `exec_id` for that order) | dropped before any state change, counted in `duplicate_reports` |
+| report for an unknown order id | counted (`unknown_order_reports`) and as an anomaly; nothing changes |
+| REJECT `DuplicateId` for an order that is already live | refers to a second submission, not the original: counted, ignored |
+| any other report illegal for the state (fill before ACK, second ACK, overfill, REPLACED with nothing pending, CANCELLED of a different quantity) | anomaly; state unchanged |
+| FILL whose `cum_qty` ≠ OMS cum + `last_qty` | a report went missing: order → UNCERTAIN, fill not applied |
+| order connection lost (`OrderGateway::connected()` false) | every live order → UNCERTAIN; the pipeline sends nothing more |
+
+**Reservations (risk).** Every order carries `reserved`, the worst case it can still add to the position, and
+`open_buy_qty`/`open_sell_qty` are their sums (checked by `OMS::check_invariants`). Live states reserve their leaves.
+PENDING_CANCEL keeps its reservation until CANCELLED arrives (a cancel can lose the race to a fill). PENDING_REPLACE
+reserves `max(old leaves, new qty − cum)`, so neither outcome can exceed what risk approved. UNCERTAIN keeps its last
+reservation. Terminal states reserve nothing.
+
+**Requests.** One outstanding request per order: `request_cancel` / `request_replace` refuse anything that is not
+WORKING or PARTIALLY_FILLED (and replace only limits, only to a total above the filled quantity, only a real change).
+The request is identified by the order's own client id; FIX would give it a new ClOrdID (see INTERVIEW.md).
+`Pipeline::replace` first runs `RiskGate::check_replace`: new size and notional like a new order, and the position
+limit on the increase only.
+
+**Exchange side.** Book (`MatchingEngine`): cancel/replace work on resting orders; anything else gets CANCEL_REJECT
+with `UnknownOrder` (id never seen today) or `TooLateToCancel` (seen, not resting). A replace to the same price with a
+lower quantity is reduced in place and **keeps time priority** (`OrderBook::reduce`, O(1)); a price change or a
+quantity increase is taken out, REPLACED, then re-entered like a new order (it can trade, and it rests at the back).
+A replace that leaves nothing to work (`new_qty <= cum`) is `InvalidReplace`. Touch (`ExchangeSim`): the same messages
+on resting limits only; replace to a marketable price fills in full at the touch.
+
+- Touch fills: **ACK then FILL** (in full) for a marketable order, ACK for a resting limit, REJECT for invalid
+  qty/price or no market yet.
+- Book: REJECT (with a reason) or ACK, then zero or more FILLs, then CANCELLED for whatever will not rest:
+  `IocRemainder`, `FokUnfillable`, `Expired` (end of the trading day), `SelfTrade`, `UserCancel`; a resting order
+  whose session closed is cancelled without a report (the session is gone).
+- Position: `open_cost_` holds the exact cost of the open shares in paise. Per order, `cum_notional` is exact and the
+  average price is rounded half up only for display (`rounded_avg_price`). Flips from long to short realise P&L on
+  the closing part and open the remainder at the fill price.
+- Strategy progress: `target − (filled + reserved)` on its side, so an order in flight, a pending cancel and the
+  larger terms of a pending replace all count as done until resolved.
+- Kill switch: trips when `total_pnl <= −max_loss` at check time and **latches** (only a restart clears it). With the
+  switch tripped, a replace that does not add risk is still allowed.
 
 ## 6. Ownership
 
@@ -277,12 +328,13 @@ sanitizer, coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (
 | `session` | per-day runner, VWAP profile weighting, fair competition on a shared book, a day without fills |
 | `md_feed` | MD wire format, every arbiter case |
 | `udp` | real sockets on localhost: A/B recovery, double loss, lost end-of-session, junk, `PollHook` |
-| `order_protocol` | encode/decode, byte-at-a-time and coalesced streams, corrupt input, v2 fields and bad enums |
+| `order_protocol` | encode/decode, byte-at-a-time and coalesced streams, corrupt input, v2 fields and bad enums; v3 messages, cancel-reject response-to and reasons, a v2 peer refused |
 | `tcp` | market round trip, resting order filled on a later tick, independent sessions, disconnect, garbage, connection refused, two sessions trading on the shared book, disconnect cancels resting orders, pipeline over TCP == in-process (touch and book) |
 | `latency` | percentiles, recorder overflow, every stage recorded |
 | `hot_path` | zero heap allocations over 6,000 ticks / 4,000+ orders after warm-up (touch, and two pipelines on a shared book); `prefault()` leaves no page faults (`getrusage`) |
 | `order_book` | levels, FIFO, multi-level sweep, partial fills, cancel (head/middle/tail, stale generational ids), self-trade, `fillable`, 20,000-step randomised comparison with a naive reference book |
 | `matching_engine` | every Phase 1 scenario: market order at one / several levels, partial fill, resting limit, price-time priority, cancel, duplicate id, invalid price/qty, deterministic replay; IOC/FOK/DAY expiry, session close, synthetic depth, bad and stale ticks, checked arithmetic, Pipeline + BookGateway partial fills |
+| `order_lifecycle` | Phase 2: every OMS state transition and race in the table of §5, multiple partial fills and rounding, illegal transitions, UNCERTAIN; engine cancel / cancel-reject, unique exec ids, replace keeping vs losing priority, marketable replace, invalid replaces; touch cancel/replace; over real TCP: fill racing a cancel (touch, book full fill, book partial) and a replace round trip; `Pipeline::replace` risk check; disconnect → UNCERTAIN, nothing sent; 3,000-step seeded random workload with invariants after every step and engine/OMS traded-quantity agreement |
 
 ## 13. Exchange: the shared limit order book (upgrade Phase 1)
 

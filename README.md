@@ -154,13 +154,19 @@ With A/B lines together 3–8 are lost (seeds 1–3): the ticks dropped on *both
 ## Order entry (TCP)
 
 ```
-mini_oms pipeline ──TCP session──> OrderServer ─> MatchingEngine (one book, all sessions) ─┐
-     OMS <──────── ACK / FILL / CANCELLED / REJECT ─────────────────────────────────────────┘
+mini_oms pipeline ──NEW / CANCEL / REPLACE──> OrderServer ─> MatchingEngine (one book, all sessions) ─┐
+     OMS <──── ACK / FILL / CANCELLED / REPLACED / REJECT / CANCEL_REJECT ─────────────────────────────┘
 ```
 
 - **Wire format** (`order_protocol.h`): binary, a fixed size per message type, each message starting with a
-  4-byte header whose `length` covers the whole message. Version 2: `NewOrder` is 31 bytes (with
-  time in force), `ExecReport` 46 (with leaves quantity and a reject/cancel reason).
+  4-byte header whose `length` covers the whole message. Version 3 (upgrade Phase 2): `NewOrder` 31 bytes,
+  `CancelRequest` 12, `ReplaceRequest` 28, `ExecReport` 86 (exchange order id, exec id, cum / leaves / order
+  quantity, current limit), `CancelReject` 38. Any other version is refused (both ends are built together).
+- **Order lifecycle** (`oms.h`, [architecture §5](docs/architecture.md)): PENDING_NEW, WORKING, PARTIALLY_FILLED,
+  FILLED, PENDING_CANCEL, CANCELLED, PENDING_REPLACE, REJECTED, UNCERTAIN. A pending cancel keeps its risk
+  reservation until the exchange confirms it; duplicate reports are dropped by exec id; a lost connection makes
+  live orders UNCERTAIN. The ideas follow FIX (ClOrdID, ExecID, CumQty, LeavesQty); it is **not** a FIX
+  implementation.
 - **Rebuilding messages from the stream**: TCP delivers bytes, not messages, so one read can hold half a
   message or several. `StreamDecoder` buffers bytes and hands out only whole messages. An impossible
   length or unknown version closes the connection, since the rest of the stream can't be trusted.
@@ -311,12 +317,13 @@ Fill model:
   queue position against the (unknown) real queue and fill only when the price moves through them.
 - With the default depth, 5,000 shares a day in children of ~76 shares rarely exhausts the first level,
   so costs are within 0.1 bp of the original fill-at-touch model. Thinner depth or larger orders show the difference.
-- The strategies only send market orders. The exchange supports resting limits, IOC and FOK, but no strategy uses them yet.
+- The strategies only send market orders. The exchange and OMS support resting limits, IOC, FOK, cancel and replace,
+  but no strategy uses them yet (they are exercised by the tests).
 - `--fill-model touch` keeps the original model (every order fills in full at the touch) as a regression
   mode; it reproduces the Phase 0 results byte for byte.
 
 Not built:
-- A client cancel/replace message (the matching engine has the cancel primitive), order persistence and recovery after a crash, retransmission requests for lost UDP
+- Order persistence and recovery after a crash, retransmission requests for lost UDP
   packets, more than one symbol, and multiple threads (each process is one thread).
 - Latency was measured in a WSL2 VM over loopback. It shows the shape of the costs (code vs kernel),
   not the absolute numbers a production server would achieve.
@@ -344,3 +351,4 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Phase 7: post-trade analysis and write-up
 - [x] Upgrade Phase 0: audit and verified baseline (`docs/BASELINE.md`)
 - [x] Upgrade Phase 1: shared limit order book and matching engine (`IMPLEMENTATION_PROGRESS.md`)
+- [x] Upgrade Phase 2: order lifecycle, cancel/replace, protocol v3 (`IMPLEMENTATION_PROGRESS.md`)

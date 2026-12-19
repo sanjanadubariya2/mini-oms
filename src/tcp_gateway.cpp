@@ -13,6 +13,18 @@ void TcpOrderGateway::send_order(const Order& order) {
     socket_.send_all(&m, sizeof m);
 }
 
+void TcpOrderGateway::cancel_order(OrderId id) {
+    if (closed_) throw std::runtime_error("exchange closed the order connection");
+    const CancelRequestMsg m = encode_cancel_request(id);
+    socket_.send_all(&m, sizeof m);
+}
+
+void TcpOrderGateway::replace_order(OrderId id, Qty new_qty, Price new_px) {
+    if (closed_) throw std::runtime_error("exchange closed the order connection");
+    const ReplaceRequestMsg m = encode_replace_request(ReplaceRequest{id, new_qty, new_px});
+    socket_.send_all(&m, sizeof m);
+}
+
 void TcpOrderGateway::poll_reports(std::vector<ExecReport>& out) {
     unsigned char buf[4'096];
     while (!closed_) {
@@ -25,7 +37,7 @@ void TcpOrderGateway::poll_reports(std::vector<ExecReport>& out) {
         decoder_.feed(buf, static_cast<std::size_t>(n));
     }
     while (const auto m = decoder_.next()) {
-        if (m->type != OeType::ExecReport) throw std::runtime_error("exchange sent an unexpected message type");
+        if (m->type != OeType::ExecReport && m->type != OeType::CancelReject) throw std::runtime_error("exchange sent an unexpected message type");
         out.push_back(decode_exec_report(*m));
     }
 }

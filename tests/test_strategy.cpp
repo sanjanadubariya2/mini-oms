@@ -82,12 +82,15 @@ void test_catches_up_and_never_overshoots() {
     CHECK(i && i->qty == 100);
 
     p.position = 100;      // filled; later, two buckets behind
+    p.filled_buy_qty = 100;
     i = st.on_market(market_at(k0930 + 900), p);
     CHECK(i && i->qty == 300);  // target 400 - done 100
 
     p.position = 600;
+    p.filled_buy_qty = 600;
     CHECK(!st.on_market(market_at(k1000 - 60), p));  // complete
     p.position = 0;
+    p.filled_buy_qty = 0;
     CHECK(!st.on_market(market_at(k1000), p));       // window over: stop, even if behind
 }
 
@@ -98,6 +101,7 @@ void test_max_child_and_sell_side() {
     CHECK(i && i->side == Side::Sell && i->qty == 300);  // capped
 
     p.position = -300;
+    p.filled_sell_qty = 300;
     p.open_sell_qty = 600;
     i = st.on_market(market_at(k0930 + 60), p);
     CHECK(i && i->qty == 100);  // 1000 - (300 sold + 600 open)

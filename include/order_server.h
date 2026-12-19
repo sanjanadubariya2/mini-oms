@@ -35,6 +35,10 @@ struct OrderServerStats {
     std::uint64_t fills           = 0;
     std::uint64_t rejects         = 0;
     std::uint64_t cancels         = 0;
+    std::uint64_t cancel_requests = 0;
+    std::uint64_t replace_requests = 0;
+    std::uint64_t replaces        = 0;
+    std::uint64_t cancel_rejects  = 0;
     std::uint64_t protocol_errors = 0;
 };
 

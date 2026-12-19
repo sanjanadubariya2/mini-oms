@@ -14,7 +14,7 @@ OrderBook::OrderBook(std::size_t capacity, std::pmr::memory_resource* mr) : bids
 
 // ---------------------------------------------------------------- ids and slots
 
-std::uint32_t OrderBook::slot_of(ExchOrderId id) const {
+std::uint32_t OrderBook::slot_of(BookId id) const {
     const std::uint64_t index_plus_one = id & 0xFFFF'FFFFu;
     if (index_plus_one == 0 || index_plus_one > slots_.size()) return kNil;
     const auto si = static_cast<std::uint32_t>(index_plus_one - 1);
@@ -64,12 +64,13 @@ void OrderBook::erase_level_if_empty(Side side, Price px) {
 // ---------------------------------------------------------------- resting orders
 
 template <typename Levels>
-ExchOrderId OrderBook::add_to(Levels& levels, SessionId session, OrderId cl_id, Side side, Price px, Qty qty) {
+BookId OrderBook::add_to(Levels& levels, SessionId session, OrderId cl_id, Side side, Price px, Qty qty,
+                         std::uint32_t ref) {
     Level& L = levels.try_emplace(px).first->second;  // existing level, or a new empty one
     const std::uint32_t si = alloc_slot();
     Slot& s = slots_[si];
-    const ExchOrderId id = (static_cast<std::uint64_t>(s.gen) << 32) | (static_cast<std::uint64_t>(si) + 1);
-    s.o = BookOrder{id, session, cl_id, side, px, qty, qty, next_seq_++};
+    const BookId id = (static_cast<std::uint64_t>(s.gen) << 32) | (static_cast<std::uint64_t>(si) + 1);
+    s.o = BookOrder{id, session, ref, cl_id, side, px, qty, qty, next_seq_++};
     s.level = &L;
     s.live = true;
     // Append at the tail: later arrivals queue behind earlier ones at the same price.
@@ -83,12 +84,24 @@ ExchOrderId OrderBook::add_to(Levels& levels, SessionId session, OrderId cl_id, 
     return id;
 }
 
-ExchOrderId OrderBook::add(SessionId session, OrderId cl_id, Side side, Price px, Qty qty) {
-    return side == Side::Buy ? add_to(bids_, session, cl_id, side, px, qty)
-                             : add_to(asks_, session, cl_id, side, px, qty);
+BookId OrderBook::add(SessionId session, OrderId cl_id, Side side, Price px, Qty qty, std::uint32_t owner_ref) {
+    return side == Side::Buy ? add_to(bids_, session, cl_id, side, px, qty, owner_ref)
+                             : add_to(asks_, session, cl_id, side, px, qty, owner_ref);
 }
 
-bool OrderBook::cancel(ExchOrderId id, BookOrder* removed) {
+bool OrderBook::reduce(BookId id, Qty new_leaves) {
+    const std::uint32_t si = slot_of(id);
+    if (si == kNil) return false;
+    Slot& sl = slots_[si];
+    if (new_leaves <= 0 || new_leaves >= sl.o.leaves) return false;
+    const Qty cut = sl.o.leaves - new_leaves;
+    sl.o.leaves = new_leaves;
+    sl.o.qty -= cut;
+    sl.level->total -= cut;
+    return true;
+}
+
+bool OrderBook::cancel(BookId id, BookOrder* removed) {
     const std::uint32_t si = slot_of(id);
     if (si == kNil) return false;
     const BookOrder o = slots_[si].o;
@@ -99,7 +112,7 @@ bool OrderBook::cancel(ExchOrderId id, BookOrder* removed) {
     return true;
 }
 
-const BookOrder* OrderBook::find(ExchOrderId id) const {
+const BookOrder* OrderBook::find(BookId id) const {
     const std::uint32_t si = slot_of(id);
     return si == kNil ? nullptr : &slots_[si].o;
 }

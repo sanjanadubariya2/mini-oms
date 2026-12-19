@@ -158,4 +158,59 @@ Per-sample percentiles include one clock read (~20 ns). Maxima of tens of µs to
 plus, probably, client-id index rehashing in the engine benchmark (it grows to 400k ids; not confirmed). Per-tick cost with R resting
 participant limits that do not cross: legacy `ExchangeSim` scans them all, 75 ns at R = 10 → 739 µs at R = 100,000.
 The book costs 540–660 ns at every R (it rebuilds synthetic depth and never touches orders the price does not reach).
+
+### Upgrade Phase 2: order lifecycle, 2026-12-19 (working tree on top of 7b796ab)
+
+**Conditions, read first.** These runs were made with the laptop **on battery** (Windows reports "discharging", 79%),
+Docker Desktop running, WSL load average ~3.7 on 4 vCPUs. The same Phase 1 binary measured today is ~1.7× slower than
+in its own Phase 1 run (book in-process tick-to-trade p50 1,202 ns today vs 691 ns recorded). Absolute numbers below
+are therefore **not comparable** with the Phase 0/1 sections. The valid comparison is the **paired A/B**: the Phase 1
+commit and this working tree built side by side and run alternately (`tools/paired_latency.sh`), so both see the same
+machine state. Raw data: `results/phase2/paired/`; full baseline runs: `results/phase2/{touch,book,bench}/`.
+
+**Correctness / determinism (exact, not timing-dependent)**
+- Touch outputs: all six files match the Phase 0 checksums (`results/baseline/deterministic/SHA256SUMS`).
+- Book outputs: all six files match the Phase 1 checksums (`results/phase1/book/deterministic/SHA256SUMS`).
+- Packet loss (5% per line, seeds 1–3): one line lost 126 / 137 / 125 ticks, A+B lost 8 / 3 / 8, identical to Phase 1.
+- 18/18 test suites pass in Debug, RelWithDebInfo and Release; 0 warnings.
+
+**Paired A/B, in-process tick-to-trade (RelWithDebInfo, 8 alternating pairs, ns)**
+
+| fill model | Phase 1 p50 (range) | Phase 2 p50 (range) | Phase 1 p99 median | Phase 2 p99 median | paired ratio p50 / p99 (median) |
+|---|---:|---:|---:|---:|---:|
+| touch | 260 (260–311) | 301 (300–310) | 431 | 592 | 1.16 / 1.33 |
+| book | 1,202 (1,192–1,433) | 1,242 (1,232–1,252) | 2,766 | 2,786 | 1.03 / 0.99 |
+
+Touch pays ~40 ns per tick-to-trade at p50: bigger reports (`ExecReport` 56 → 104 B in memory, 46 → 86 B on the
+wire), a bigger `Order` (64 → 112 B), the ids and quantities filled in per report, and the OMS's duplicate check and
+per-order reservation update. In book mode the same costs are lost in the depth rebuild (+3% p50, p99 unchanged).
+
+**Paired A/B, `bench_book` (Release, 3 alternating runs, medians; n = 100,000)**
+
+| operation | Phase 1 ns/op | Phase 1 p50 / p99 | Phase 2 ns/op | Phase 2 p50 / p99 |
+|---|---:|---:|---:|---:|
+| `OrderBook::add` | 110.5 | 110 / 241 | 81.4 | 100 / 180 |
+| `OrderBook::cancel` | 389.7 | 371 / 862 | 249.1 | 340 / 742 |
+| `OrderBook::match` | 257.5 | 210 / 972 | 214.2 | 231 / 992 |
+| `MatchingEngine::add_order` (market, full path) | 744.6 | 531 / 1,673 | 2,685.5 | 952 / 6,393 |
+| `OrderBook::reduce` (new) | – | – | 84.3 | 290 / 692 |
+| `MatchingEngine::cancel_order` (new) | – | – | 930.2 | 972 / 1,764 |
+| `MatchingEngine::replace_order`, qty down, keeps priority (new) | – | – | 672.9 | 751 / 1,383 |
+| `MatchingEngine::replace_order`, new price, re-queued (new) | – | – | 1,161.3 | 1,022 / 2,054 |
+
+`OrderBook` itself is unchanged apart from `reduce` (differences there are noise). **`add_order` is a real
+regression at benchmark scale: p50 ×1.8, p99 ×3.8.** The benchmark holds 300,000 resting orders from one session, so
+every maker fill now touches a cold per-order record (to report the maker's `cum_qty` and exchange order id) and every
+new order writes one. A stub experiment that skips the maker record brought p50 from 781–1,062 to 591–781 ns
+(3 alternating runs, noisy): about half of the gap. The rest is the record write and the larger reports. The
+simulator's real load is under 900 orders a day, where the in-process numbers above show no comparable effect; a
+possible fix (derive maker cum and exchange id from the book entry, so no record access per fill) is noted in
+IMPLEMENTATION_PROGRESS.md and not done.
+
+**Two-process runs (unpaired, battery power: indicative only)**
+- Late fills at 10k ticks/s: touch 36.5–52.2%, book 27.6–47.5% (Phase 1: 22–29% / 20–29%). Late fills depend on
+  timing, so a slower machine raises them; not attributable to the code without a paired two-process run.
+- B6 reproduced again: the full-speed touch run failed with "connect … Connection refused".
+- 10k/s tick-to-trade p50: touch 45.5 µs, book 38.1 µs (Phase 1: 33.0 / 32.2 µs), same caveat.
+
 <!-- measurements:end -->

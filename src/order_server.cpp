@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <stdexcept>
 #include <cstring>
 #include <system_error>
 #include <utility>
@@ -81,12 +82,39 @@ void OrderServer::handle_readable(Session& s) {
 
     try {
         while (const auto m = s.decoder.next()) {
-            const Order o = decode_new_order(*m);
-            ++stats_.orders;
-            if (engine_) {
-                engine_->add_order(s.book_session, o);
-            } else {
-                s.engine.send_order(o);
+            switch (m->type) {
+                case OeType::NewOrder: {
+                    const Order o = decode_new_order(*m);
+                    ++stats_.orders;
+                    if (engine_) {
+                        engine_->add_order(s.book_session, o);
+                    } else {
+                        s.engine.send_order(o);
+                    }
+                    break;
+                }
+                case OeType::CancelRequest: {
+                    const OrderId id = decode_cancel_request(*m);
+                    ++stats_.cancel_requests;
+                    if (engine_) {
+                        engine_->cancel_order(s.book_session, id);
+                    } else {
+                        s.engine.cancel_order(id);
+                    }
+                    break;
+                }
+                case OeType::ReplaceRequest: {
+                    const ReplaceRequest r = decode_replace_request(*m);
+                    ++stats_.replace_requests;
+                    if (engine_) {
+                        engine_->replace_order(s.book_session, r.id, r.new_qty, r.new_px);
+                    } else {
+                        s.engine.replace_order(r.id, r.new_qty, r.new_px);
+                    }
+                    break;
+                }
+                default:
+                    throw std::runtime_error("client sent an exchange-to-client message type");
             }
         }
     } catch (const std::exception& e) {
@@ -122,9 +150,9 @@ void OrderServer::flush(Session& s) {
         if (r.type == ExecType::Fill) ++stats_.fills;
         if (r.type == ExecType::Reject) ++stats_.rejects;
         if (r.type == ExecType::Cancelled) ++stats_.cancels;
-        const ExecReportMsg m = encode_exec_report(r);
-        const auto* p = reinterpret_cast<const unsigned char*>(&m);
-        out_.insert(out_.end(), p, p + sizeof m);
+        if (r.type == ExecType::Replaced) ++stats_.replaces;
+        if (r.type == ExecType::CancelReject) ++stats_.cancel_rejects;
+        append_report(r, out_);
     }
     try {
         s.socket.send_all(out_.data(), out_.size());

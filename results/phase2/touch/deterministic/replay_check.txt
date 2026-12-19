@@ -1,0 +1,8 @@
+RelWithDebInfo run 1: identical
+RelWithDebInfo run 2: identical
+Release run 1: identical
+Release run 2: identical
+Debug run 1: identical
+Debug run 2: identical
+matches the Phase 0 baseline checksums (results/baseline)
+matches results/phase3.txt

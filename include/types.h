@@ -21,7 +21,9 @@ namespace oms {
 // ---------------------------------------------------------------------------
 using Price       = std::int64_t;   // paise (also used for P&L and notional)
 using Qty         = std::int64_t;   // shares
-using OrderId     = std::uint64_t;
+using OrderId     = std::uint64_t;   // client order id (FIX ClOrdID analogue), assigned by the OMS
+using ExchOrderId = std::uint64_t;   // exchange order id (FIX OrderID analogue), assigned by the exchange
+using ExecId      = std::uint64_t;   // execution id (FIX ExecID analogue): one per exchange event, increasing
 using SeqNum      = std::uint64_t;
 using TimestampNs = std::int64_t;   // nanoseconds since Unix epoch, UTC
 
@@ -29,9 +31,27 @@ constexpr Price kPaisePerRupee = 100;
 
 enum class Side : std::uint8_t { Buy, Sell };
 enum class OrderType : std::uint8_t { Market, Limit };
-enum class OrderStatus : std::uint8_t { New, Acked, PartiallyFilled, Filled, Rejected, Cancelled };
-// New values are appended so existing wire values never change.
-enum class ExecType : std::uint8_t { Ack, Fill, Reject, Cancelled };
+// The OMS's view of an order (docs/architecture.md §5 has the diagram). Pending* states
+// mean "a request is on its way and the exchange has not answered yet".
+//   PendingNew      sent, no ACK yet
+//   Working         ACKed, nothing filled
+//   PartiallyFilled some filled, the rest working
+//   Filled          done: everything filled
+//   PendingCancel   cancel requested; still working until the exchange confirms
+//   Cancelled       done: the rest will never fill
+//   PendingReplace  replace requested; old terms still apply until the exchange confirms
+//   Rejected        done: the exchange refused the order
+//   Uncertain       the OMS cannot know the exchange's state (connection lost with a request
+//                   unanswered, or a report inconsistent with what the OMS knows); risk keeps
+//                   the worst case reserved until a report resolves it
+enum class OrderStatus : std::uint8_t {
+    PendingNew, Working, PartiallyFilled, Filled, PendingCancel, Cancelled, PendingReplace, Rejected, Uncertain
+};
+// Exchange events. Wire values are appended only. CancelReject travels as its own message
+// (CancelRejectMsg, like FIX's OrderCancelReject) but is decoded into an ExecReport.
+enum class ExecType : std::uint8_t { Ack, Fill, Reject, Cancelled, Replaced, CancelReject };
+// Which request a CancelReject answers (FIX CxlRejResponseTo analogue).
+enum class ResponseTo : std::uint8_t { None, Cancel, Replace };
 
 // How long an order may wait for a fill (simulator policies, see matching_engine.h):
 //   Day: a limit order rests until filled, cancelled, or the trading day ends.
@@ -54,6 +74,9 @@ enum class ExecReason : std::uint8_t {
     Expired,          // cancelled: DAY order at the end of the trading day
     SessionClosed,    // cancelled: the owning session disconnected
     SelfTrade,        // cancelled: resting order that would have traded with its own session
+    TooLateToCancel,  // cancel/replace reject: the order is already filled or done
+    UnknownOrder,     // cancel/replace reject: the exchange never saw this client order id
+    InvalidReplace,   // replace reject: new qty <= filled, a market order, or bad terms
     Count_            // number of values, keep last
 };
 
@@ -112,34 +135,53 @@ struct OrderIntent {
 // Execution -> Exchange, and the OMS's record of each order
 // ---------------------------------------------------------------------------
 struct Order {
-    OrderId     id         = 0;
-    Side        side       = Side::Buy;
-    OrderType   type       = OrderType::Market;
-    Qty         qty        = 0;
-    Price       limit_px   = 0;
-    Qty         filled_qty = 0;
-    OrderStatus status     = OrderStatus::New;
-    TimestampNs created_ns = 0;
-    TimeInForce tif        = TimeInForce::Day;
+    OrderId     id            = 0;     // client order id
+    Side        side          = Side::Buy;
+    OrderType   type          = OrderType::Market;
+    Qty         qty           = 0;     // order quantity (current terms; FIX OrderQty)
+    Price       limit_px      = 0;     // current terms
+    Qty         cum_qty       = 0;     // filled so far (FIX CumQty)
+    Price       cum_notional  = 0;     // exact sum(px * qty) over the fills, paise
+    OrderStatus status        = OrderStatus::PendingNew;
+    TimestampNs created_ns    = 0;
+    TimeInForce tif           = TimeInForce::Day;
+    ExchOrderId exch_order_id = 0;     // from the first report that carries it
+    ExecId      last_exec_id  = 0;     // newest exchange event applied (duplicate detection)
+    Qty         pending_qty   = 0;     // PendingReplace: requested terms
+    Price       pending_px    = 0;
+    Qty         reserved      = 0;     // what this order holds in the OMS's open quantity (risk)
 
-    Qty remaining() const { return qty - filled_qty; }
-    bool is_open() const {
-        return status == OrderStatus::New || status == OrderStatus::Acked ||
-               status == OrderStatus::PartiallyFilled;
+    Qty leaves() const { return qty - cum_qty; }   // FIX LeavesQty while the order lives
+    Qty remaining() const { return leaves(); }
+    bool is_terminal() const {
+        return status == OrderStatus::Filled || status == OrderStatus::Cancelled || status == OrderStatus::Rejected;
     }
+    bool is_open() const { return !is_terminal(); }
 };
+
+// Average price of `qty` shares that cost `notional` paise in total, rounded to the nearest
+// paisa with halves rounded up (away from zero for the positive values used here). The
+// notional itself is kept exact; only this derived value is rounded.
+inline Price rounded_avg_price(Price notional, Qty qty) { return qty > 0 ? (notional + qty / 2) / qty : 0; }
 
 // ---------------------------------------------------------------------------
 // Exchange -> OMS: what happened to an order
 // ---------------------------------------------------------------------------
 struct ExecReport {
     ExecType    type     = ExecType::Ack;
-    OrderId     order_id = 0;
+    OrderId     order_id = 0;   // client order id
     Qty         last_qty = 0;   // Fill: shares in this fill. Cancelled: shares cancelled
     Price       last_px  = 0;   // Fill only: price of this fill
     TimestampNs ts_ns    = 0;
     Qty         leaves_qty = 0;               // shares still open after this event (0 when done)
-    ExecReason  reason     = ExecReason::None; // Reject / Cancelled: why
+    ExecReason  reason     = ExecReason::None; // Reject / Cancelled / CancelReject: why
+    // Protocol v3 (Phase 2). 0 = not provided.
+    ExchOrderId exch_order_id = 0;
+    ExecId      exec_id       = 0;   // unique per exchange event, increasing over time
+    Qty         cum_qty       = 0;   // filled so far, after this event
+    Qty         order_qty     = 0;   // the order's quantity after this event (current terms)
+    Price       limit_px      = 0;   // the order's limit after this event
+    ResponseTo  response_to   = ResponseTo::None;  // CancelReject only
 };
 
 // OMS fill log entry (written to results/fills.csv)
@@ -156,8 +198,13 @@ struct Fill {
 // ---------------------------------------------------------------------------
 struct PositionView {
     Qty   position       = 0;   // + long, - short
-    Qty   open_buy_qty   = 0;   // sent but not yet filled or rejected
+    // Reserved = worst case still to fill: the leaves of every live order, including
+    // pending cancels (not released until confirmed), the larger of old and new terms for
+    // pending replaces, and uncertain orders. Risk and the strategies use these.
+    Qty   open_buy_qty   = 0;
     Qty   open_sell_qty  = 0;
+    Qty   filled_buy_qty  = 0;  // bought / sold so far
+    Qty   filled_sell_qty = 0;
     Price avg_px         = 0;   // average entry price of the open position
     Price realized_pnl   = 0;
     Price unrealized_pnl = 0;   // open position marked to the last price
@@ -174,12 +221,15 @@ inline const char* to_string(OrderType t) { return t == OrderType::Market ? "MAR
 
 inline const char* to_string(OrderStatus s) {
     switch (s) {
-        case OrderStatus::New:             return "NEW";
-        case OrderStatus::Acked:           return "ACKED";
+        case OrderStatus::PendingNew:      return "PENDING_NEW";
+        case OrderStatus::Working:         return "WORKING";
         case OrderStatus::PartiallyFilled: return "PARTIALLY_FILLED";
         case OrderStatus::Filled:          return "FILLED";
-        case OrderStatus::Rejected:        return "REJECTED";
+        case OrderStatus::PendingCancel:   return "PENDING_CANCEL";
         case OrderStatus::Cancelled:       return "CANCELLED";
+        case OrderStatus::PendingReplace:  return "PENDING_REPLACE";
+        case OrderStatus::Rejected:        return "REJECTED";
+        case OrderStatus::Uncertain:       return "UNCERTAIN";
     }
     return "UNKNOWN";
 }
@@ -190,6 +240,8 @@ inline const char* to_string(ExecType t) {
         case ExecType::Fill:   return "FILL";
         case ExecType::Reject: return "REJECT";
         case ExecType::Cancelled: return "CANCELLED";
+        case ExecType::Replaced: return "REPLACED";
+        case ExecType::CancelReject: return "CANCEL_REJECT";
     }
     return "UNKNOWN";
 }
@@ -217,6 +269,9 @@ inline const char* to_string(ExecReason r) {
         case ExecReason::Expired:       return "expired";
         case ExecReason::SessionClosed: return "session_closed";
         case ExecReason::SelfTrade:     return "self_trade";
+        case ExecReason::TooLateToCancel: return "too_late_to_cancel";
+        case ExecReason::UnknownOrder:  return "unknown_order";
+        case ExecReason::InvalidReplace: return "invalid_replace";
         case ExecReason::Count_:        break;
     }
     return "unknown";

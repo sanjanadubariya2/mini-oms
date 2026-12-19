@@ -21,6 +21,7 @@
 //   best price                 O(1)        map::begin() is cached by the tree
 //   add resting order          O(log L)    find/insert the level, append to its FIFO
 //   cancel by id               O(1)        unlink from the FIFO; + O(log L) if the level empties
+//   reduce by id               O(1)        leaves and level total only; keeps queue position
 //   match (sweep)              O(k + levels consumed), each emptied level erased in O(1) amortised
 //   fillable (FOK pre-check)   O(levels inspected + own orders skipped)
 //
@@ -48,14 +49,15 @@
 
 namespace oms {
 
-using ExchOrderId = std::uint64_t;  // 0 = none
+using BookId = std::uint64_t;  // the book's internal handle (generational slot index), 0 = none; not the exchange order id clients see
 using SessionId   = std::uint32_t;
 constexpr SessionId kSyntheticSession = 0;  // owner of the simulator's synthetic liquidity
 
 // What the book knows about one resting order.
 struct BookOrder {
-    ExchOrderId   id       = 0;
+    BookId   id       = 0;
     SessionId     session  = 0;
+    std::uint32_t owner_ref = 0;  // opaque to the book: the owner's index for its own record (fits in padding)
     OrderId       cl_id    = 0;   // the owner's id for it
     Side          side     = Side::Buy;
     Price         px       = 0;
@@ -63,6 +65,8 @@ struct BookOrder {
     Qty           leaves   = 0;   // still resting
     std::uint64_t seq      = 0;   // arrival order: lower = earlier = higher priority at its price
 };
+
+static_assert(sizeof(BookOrder) == 64, "owner_ref must stay in BookOrder's padding");
 
 // One thing that happened to a resting (maker) order during a match.
 struct BookEvent {
@@ -94,12 +98,17 @@ public:
 
     // Rests an order at the back of its price's queue. The caller must have matched it
     // first: a resting order must not cross the other side.
-    ExchOrderId add(SessionId session, OrderId cl_id, Side side, Price px, Qty qty);
+    BookId add(SessionId session, OrderId cl_id, Side side, Price px, Qty qty, std::uint32_t owner_ref = 0);
 
     // Removes a resting order. False if the id is unknown or no longer resting.
-    bool cancel(ExchOrderId id, BookOrder* removed = nullptr);
+    bool cancel(BookId id, BookOrder* removed = nullptr);
 
-    const BookOrder* find(ExchOrderId id) const;
+    // Lowers a resting order's leaves in place, keeping its time priority (a quantity
+    // decrease at the same price does not lose its place in the queue). False if the id is
+    // not resting or new_leaves is not in [1, current leaves). O(1).
+    bool reduce(BookId id, Qty new_leaves);
+
+    const BookOrder* find(BookId id) const;
 
     std::optional<Price> best_bid() const;
     std::optional<Price> best_ask() const;
@@ -145,14 +154,14 @@ private:
     template <typename Levels>
     Qty fillable_levels(const Levels& levels, std::optional<Price> limit, Qty up_to, SessionId taker) const;
     template <typename Levels>
-    ExchOrderId add_to(Levels& levels, SessionId session, OrderId cl_id, Side side, Price px, Qty qty);
+    BookId add_to(Levels& levels, SessionId session, OrderId cl_id, Side side, Price px, Qty qty, std::uint32_t ref);
 
     // Does a maker at `px` on `maker_side` trade against a taker with this limit?
     static bool crosses(Side maker_side, Price px, std::optional<Price> limit) {
         if (!limit) return true;
         return maker_side == Side::Sell ? px <= *limit : px >= *limit;
     }
-    std::uint32_t slot_of(ExchOrderId id) const;  // kNil if the id is not live
+    std::uint32_t slot_of(BookId id) const;  // kNil if the id is not live
     std::uint32_t alloc_slot();
     void unlink(std::uint32_t si);   // from its level's FIFO (does not erase the level)
     void free_slot(std::uint32_t si);

@@ -1,0 +1,6 @@
+market data  2625 ticks from data/RELIANCE_1m.csv to 127.0.0.1:30001 at full speed
+order entry  tcp 127.0.0.1:31001
+fill model   touch: every order fills in full at the touch, one engine per session
+done: replay took 0.02 s
+  line A       sent 2625  dropped 0  send errors 0
+  order entry  sessions 11  orders 726  fills 726  rejects 0  protocol errors 0

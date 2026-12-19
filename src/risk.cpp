@@ -1,5 +1,6 @@
 #include "risk.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace oms {
@@ -40,6 +41,22 @@ RiskResult RiskGate::check(const OrderIntent& intent, const MarketState& m, cons
                                                : p.position - p.open_sell_qty - intent.qty;
     if (std::llabs(worst) > limits_.max_position) return record(RiskResult::PositionLimit);
 
+    return record(RiskResult::Pass);
+}
+
+RiskResult RiskGate::check_replace(const Order& o, Qty new_qty, Price new_px, const MarketState& m,
+                                   const PositionView& p) {
+    if (!killed_ && p.total_pnl() <= -limits_.max_loss) killed_ = true;
+    const Qty new_leaves = new_qty - o.cum_qty;
+    if (new_leaves <= 0 || new_px <= 0 || o.type != OrderType::Limit) return record(RiskResult::InvalidOrder);
+    const Qty increase = std::max<Qty>(0, new_leaves - o.leaves());
+    if (killed_ && increase > 0) return record(RiskResult::KillSwitch);
+    if (!m.valid) return record(RiskResult::NoMarket);
+    if (new_qty > limits_.max_order_qty) return record(RiskResult::OrderQtyTooLarge);
+    if (new_px * new_leaves > limits_.max_order_notional) return record(RiskResult::NotionalTooLarge);
+    const Qty worst = o.side == Side::Buy ? p.position + p.open_buy_qty + increase
+                                          : p.position - p.open_sell_qty - increase;
+    if (increase > 0 && std::llabs(worst) > limits_.max_position) return record(RiskResult::PositionLimit);
     return record(RiskResult::Pass);
 }
 

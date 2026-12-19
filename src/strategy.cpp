@@ -87,7 +87,10 @@ std::optional<OrderIntent> ScheduleStrategy::on_market(const MarketState& m, con
     const std::int32_t now = ist_seconds_of_day(m.ts_ns);
     if (now >= end_sec_) return std::nullopt;
 
-    const Qty done = side_ == Side::Buy ? p.position + p.open_buy_qty : -p.position + p.open_sell_qty;
+    // Progress = what has filled + what could still fill (every live order's reservation,
+    // including pending cancels and the larger terms of a pending replace). Counting the
+    // reservation stops the schedule from sending more while earlier orders are working.
+    const Qty done = side_ == Side::Buy ? p.filled_buy_qty + p.open_buy_qty : p.filled_sell_qty + p.open_sell_qty;
     const Qty need = target_at(now) - done;
     if (need <= 0) return std::nullopt;
 

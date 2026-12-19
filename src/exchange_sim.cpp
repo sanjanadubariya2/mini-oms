@@ -20,7 +20,7 @@ void ExchangeSim::on_tick(const Tick& t) {
     for (std::size_t i = 0; i < resting_.size(); ++i) {
         const Order& o = resting_[i];
         if (crosses(o.side, o.limit_px)) {
-            report(ExecType::Fill, o.id, o.remaining(), o.limit_px);
+            report(ExecType::Fill, o, true, o.remaining(), o.limit_px);
         } else {
             resting_[kept++] = o;
         }
@@ -28,22 +28,60 @@ void ExchangeSim::on_tick(const Tick& t) {
     resting_.resize(kept);
 }
 
-void ExchangeSim::send_order(const Order& order) {
-    if (order.qty <= 0 || (order.type == OrderType::Limit && order.limit_px <= 0)) {
-        report(ExecType::Reject, order.id);
+void ExchangeSim::send_order(const Order& in) {
+    Order order = in;
+    max_seen_id_ = std::max(max_seen_id_, order.id);
+    if (order.qty <= 0 || (order.type == OrderType::Limit && order.limit_px <= 0) || !has_market_) {
+        report(ExecType::Reject, order, false);  // never accepted: no exchange order id
         return;
     }
-    if (!has_market_) {
-        report(ExecType::Reject, order.id);
-        return;
-    }
-
-    report(ExecType::Ack, order.id);
-
+    order.exch_order_id = ++next_exch_id_;
+    report(ExecType::Ack, order, false);
     if (order.type == OrderType::Market || crosses(order.side, order.limit_px)) {
-        report(ExecType::Fill, order.id, order.qty, touch_price(order.side));
+        report(ExecType::Fill, order, true, order.qty, touch_price(order.side));
     } else {
         resting_.push_back(order);
+    }
+}
+
+std::vector<Order>::iterator ExchangeSim::find_resting(OrderId id) {
+    return std::find_if(resting_.begin(), resting_.end(), [id](const Order& o) { return o.id == id; });
+}
+
+void ExchangeSim::cancel_order(OrderId id) {
+    const auto it = find_resting(id);
+    if (it == resting_.end()) {
+        Order unknown;
+        unknown.id = id;
+        report(ExecType::CancelReject, unknown, false, 0, 0,
+               id != 0 && id <= max_seen_id_ ? ExecReason::TooLateToCancel : ExecReason::UnknownOrder, ResponseTo::Cancel);
+        return;
+    }
+    const Order o = *it;
+    resting_.erase(it);
+    report(ExecType::Cancelled, o, false, o.qty, 0, ExecReason::UserCancel);
+}
+
+void ExchangeSim::replace_order(OrderId id, Qty new_qty, Price new_px) {
+    const auto it = find_resting(id);
+    if (it == resting_.end()) {
+        Order unknown;
+        unknown.id = id;
+        report(ExecType::CancelReject, unknown, false, 0, 0,
+               id != 0 && id <= max_seen_id_ ? ExecReason::TooLateToCancel : ExecReason::UnknownOrder, ResponseTo::Replace);
+        return;
+    }
+    if (new_qty <= 0 || new_px <= 0) {  // nothing has filled (touch fills are all-or-nothing)
+        report(ExecType::CancelReject, *it, false, 0, 0, ExecReason::InvalidReplace, ResponseTo::Replace);
+        return;
+    }
+    it->qty = new_qty;
+    it->limit_px = new_px;
+    const Order o = *it;
+    report(ExecType::Replaced, o, false);
+    if (crosses(o.side, o.limit_px)) {  // the new price is marketable: fill at the touch
+        resting_.erase(it);
+        report(ExecType::Fill, o, true, o.qty, touch_price(o.side));
     }
 }
 
@@ -62,13 +100,23 @@ bool ExchangeSim::crosses(Side side, Price limit_px) const {
     return side == Side::Buy ? ask_ <= limit_px : bid_ >= limit_px;
 }
 
-void ExchangeSim::report(ExecType type, OrderId id, Qty qty, Price px) {
+void ExchangeSim::report(ExecType type, const Order& o, bool filled, Qty last_qty, Price last_px, ExecReason why,
+                         ResponseTo to) {
     ExecReport r;
     r.type = type;
-    r.order_id = id;
-    r.last_qty = qty;
-    r.last_px = px;
+    r.order_id = o.id;
+    r.last_qty = last_qty;
+    r.last_px = last_px;
     r.ts_ns = now_;
+    r.reason = why;
+    r.exch_order_id = o.exch_order_id;
+    r.exec_id = ++next_exec_id_;
+    r.cum_qty = filled ? o.qty : 0;
+    const bool live = type == ExecType::Ack || type == ExecType::Replaced;
+    r.leaves_qty = live ? o.qty : 0;
+    r.order_qty = o.qty;
+    r.limit_px = o.limit_px;
+    r.response_to = to;
     outbox_.push_back(r);
 }
 

@@ -37,17 +37,64 @@ NewOrderMsg encode_new_order(const Order& o) {
     return m;
 }
 
+CancelRequestMsg encode_cancel_request(OrderId id) {
+    CancelRequestMsg m{};
+    m.hdr = header<CancelRequestMsg>(OeType::CancelRequest);
+    m.cl_ord_id = id;
+    return m;
+}
+
+ReplaceRequestMsg encode_replace_request(const ReplaceRequest& r) {
+    ReplaceRequestMsg m{};
+    m.hdr = header<ReplaceRequestMsg>(OeType::ReplaceRequest);
+    m.cl_ord_id = r.id;
+    m.new_qty = r.new_qty;
+    m.new_px = r.new_px;
+    return m;
+}
+
 ExecReportMsg encode_exec_report(const ExecReport& r) {
+    if (r.type == ExecType::CancelReject) throw std::logic_error("a cancel reject is a CancelRejectMsg");
     ExecReportMsg m{};
     m.hdr = header<ExecReportMsg>(OeType::ExecReport);
     m.exec_type = r.type;
     m.cl_ord_id = r.order_id;
+    m.exch_order_id = r.exch_order_id;
+    m.exec_id = r.exec_id;
     m.last_qty = r.last_qty;
     m.last_px = r.last_px;
-    m.ts_ns = r.ts_ns;
+    m.cum_qty = r.cum_qty;
     m.leaves_qty = r.leaves_qty;
+    m.order_qty = r.order_qty;
+    m.limit_px = r.limit_px;
+    m.ts_ns = r.ts_ns;
     m.reason = r.reason;
     return m;
+}
+
+CancelRejectMsg encode_cancel_reject(const ExecReport& r) {
+    if (r.type != ExecType::CancelReject) throw std::logic_error("not a cancel reject");
+    CancelRejectMsg m{};
+    m.hdr = header<CancelRejectMsg>(OeType::CancelReject);
+    m.cl_ord_id = r.order_id;
+    m.exch_order_id = r.exch_order_id;
+    m.exec_id = r.exec_id;
+    m.response_to = r.response_to;
+    m.reason = r.reason;
+    m.ts_ns = r.ts_ns;
+    return m;
+}
+
+void append_report(const ExecReport& r, std::vector<unsigned char>& out) {
+    const auto put = [&out](const auto& m) {
+        const auto* p = reinterpret_cast<const unsigned char*>(&m);
+        out.insert(out.end(), p, p + sizeof m);
+    };
+    if (r.type == ExecType::CancelReject) {
+        put(encode_cancel_reject(r));
+    } else {
+        put(encode_exec_report(r));
+    }
 }
 
 Order decode_new_order(const MsgView& v) {
@@ -67,22 +114,55 @@ Order decode_new_order(const MsgView& v) {
     return o;
 }
 
-ExecReport decode_exec_report(const MsgView& v) {
-    const ExecReportMsg m = copy_out<ExecReportMsg>(v, OeType::ExecReport);
-    if (m.exec_type != ExecType::Ack && m.exec_type != ExecType::Fill && m.exec_type != ExecType::Reject &&
-        m.exec_type != ExecType::Cancelled) {
-        throw std::runtime_error("bad exec type");
-    }
-    if (static_cast<std::uint8_t>(m.reason) >= static_cast<std::uint8_t>(ExecReason::Count_)) {
+OrderId decode_cancel_request(const MsgView& v) { return copy_out<CancelRequestMsg>(v, OeType::CancelRequest).cl_ord_id; }
+
+ReplaceRequest decode_replace_request(const MsgView& v) {
+    const ReplaceRequestMsg m = copy_out<ReplaceRequestMsg>(v, OeType::ReplaceRequest);
+    return ReplaceRequest{m.cl_ord_id, m.new_qty, m.new_px};
+}
+
+namespace {
+void check_reason(ExecReason r) {
+    if (static_cast<std::uint8_t>(r) >= static_cast<std::uint8_t>(ExecReason::Count_)) {
         throw std::runtime_error("bad exec reason");
     }
+}
+}  // namespace
+
+ExecReport decode_exec_report(const MsgView& v) {
     ExecReport r;
+    if (v.type == OeType::CancelReject) {
+        const CancelRejectMsg m = copy_out<CancelRejectMsg>(v, OeType::CancelReject);
+        if (m.response_to != ResponseTo::Cancel && m.response_to != ResponseTo::Replace) {
+            throw std::runtime_error("bad cancel-reject response-to");
+        }
+        check_reason(m.reason);
+        r.type = ExecType::CancelReject;
+        r.order_id = m.cl_ord_id;
+        r.exch_order_id = m.exch_order_id;
+        r.exec_id = m.exec_id;
+        r.response_to = m.response_to;
+        r.reason = m.reason;
+        r.ts_ns = m.ts_ns;
+        return r;
+    }
+    const ExecReportMsg m = copy_out<ExecReportMsg>(v, OeType::ExecReport);
+    if (m.exec_type != ExecType::Ack && m.exec_type != ExecType::Fill && m.exec_type != ExecType::Reject &&
+        m.exec_type != ExecType::Cancelled && m.exec_type != ExecType::Replaced) {
+        throw std::runtime_error("bad exec type");
+    }
+    check_reason(m.reason);
     r.type = m.exec_type;
     r.order_id = m.cl_ord_id;
+    r.exch_order_id = m.exch_order_id;
+    r.exec_id = m.exec_id;
     r.last_qty = m.last_qty;
     r.last_px = m.last_px;
-    r.ts_ns = m.ts_ns;
+    r.cum_qty = m.cum_qty;
     r.leaves_qty = m.leaves_qty;
+    r.order_qty = m.order_qty;
+    r.limit_px = m.limit_px;
+    r.ts_ns = m.ts_ns;
     r.reason = m.reason;
     return r;
 }
