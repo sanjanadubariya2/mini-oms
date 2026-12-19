@@ -72,6 +72,34 @@ struct LinkSummary {
     std::uint64_t status_requests = 0;
 };
 
+// Per-run bookkeeping that outlives the day's pipelines.
+struct DayBook {
+    LinkSummary   links;
+    std::string   risk_log;             // CSV the risk decision logs are appended to; empty = off
+    std::uint64_t risk_log_rows = 0;
+    bool          risk_log_failed = false;
+};
+
+// ---- building blocks, shared by AlgoSession and ThreadedSession (Phase 5) ----------------
+inline constexpr int         kSettleTimeoutMs = 2'000;
+inline constexpr std::size_t kReserveOrders = 4'096;  // per pipeline per day; more only costs a reallocation
+// Which pipeline handles a tick first (shared book: the first takes the best prices).
+// Deterministic: a hash of the tick's sequence number.
+std::size_t first_run(SeqNum seq, std::size_t n);
+struct RunPlan {
+    std::string                       skipped;   // non-empty: no pipeline today, and why
+    std::unique_ptr<ScheduleStrategy> strategy;  // null if skipped
+};
+// The day's strategy for one algo; VWAP's profile comes from `history` (the days before).
+RunPlan plan_run(Algo algo, const AlgoConfig& c, const std::vector<std::vector<Tick>>& history);
+RiskLimits day_limits(const AlgoConfig& c, const std::function<void(RiskLimits&)>& adjust);
+// Reservation, parent order, latency recorder and stale flag of a new day's pipeline.
+void prepare_pipeline(Pipeline& p, const AlgoConfig& c, LatencyRecorder* latency, bool market_stale);
+// Ends one algo's day: settles the pipeline (waits for reports still in flight), adds its link
+// and risk-log figures to `book`, and returns the day's result. pipeline may be null (skipped).
+DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t date, Algo algo,
+                    const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book);
+
 class AlgoSession {
 public:
     AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway = {});
@@ -82,13 +110,13 @@ public:
     // Phase 4. Adjusts the risk limits of every pipeline created from now on (after algo_limits()).
     void set_limits_hook(std::function<void(RiskLimits&)> hook) { adjust_limits_ = std::move(hook); }
     // Appends every pipeline's risk decision log to `path` (CSV) at the end of its day. Empty = off.
-    void set_risk_log(std::string path) { risk_log_ = std::move(path); }
-    std::uint64_t risk_log_rows() const { return risk_log_rows_; }
-    bool risk_log_failed() const { return risk_log_failed_; }
+    void set_risk_log(std::string path) { book_.risk_log = std::move(path); }
+    std::uint64_t risk_log_rows() const { return book_.risk_log_rows; }
+    bool risk_log_failed() const { return book_.risk_log_failed; }
     // The market-data feed is (not) trustworthy right now: applies to every pipeline, current
     // and future, until changed.
     void set_market_stale(bool stale);
-    const LinkSummary& links() const { return links_; }
+    const LinkSummary& links() const { return book_.links; }
 
     // rx_ns: when the tick was read off the network (mono_ns), 0 if unknown.
     void on_tick(const Tick& t, std::int64_t rx_ns = 0);
@@ -102,6 +130,7 @@ public:
     const AlgoConfig& config() const { return config_; }
     const std::vector<Algo>& algos() const { return algos_; }
     const std::vector<DayResult>& results(std::size_t algo_index) const { return results_[algo_index]; }
+    const std::vector<std::vector<DayResult>>& all_results() const { return results_; }
     std::size_t days() const { return history_.size(); }
 
 private:
@@ -120,11 +149,8 @@ private:
     LatencyRecorder*                    latency_ = nullptr;
     PipelineHook                        on_pipeline_;
     std::function<void(RiskLimits&)>    adjust_limits_;
-    std::string                         risk_log_;
-    std::uint64_t                       risk_log_rows_ = 0;
-    bool                                risk_log_failed_ = false;
+    DayBook                             book_;
     bool                                market_stale_ = false;
-    LinkSummary                         links_;
     std::vector<std::vector<Tick>>      history_;  // completed days
     std::vector<Tick>                   today_;
     std::int32_t                        date_ = 0;
@@ -134,8 +160,13 @@ private:
 
 // One table per algo, then a TWAP-vs-VWAP line when both ran.
 void print_algo_results(const AlgoSession& s);
+void print_algo_results(const AlgoConfig& c, const std::vector<Algo>& algos,
+                        const std::vector<std::vector<DayResult>>& results);
 
 // Writes <dir>/algo_days.csv and <dir>/fills_<algo>.csv. Returns the paths.
 std::vector<std::string> write_algo_results(const AlgoSession& s, const std::string& dir);
+std::vector<std::string> write_algo_results(const AlgoConfig& c, const std::vector<Algo>& algos,
+                                            const std::vector<std::vector<DayResult>>& results,
+                                            const std::string& dir);
 
 }  // namespace oms

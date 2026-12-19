@@ -85,7 +85,12 @@ Phase 3 options (all off or backward compatible by default, except the order ses
 | TCP gateway | `tcp_gateway.h` | `tcp_gateway.cpp` | `OrderGateway` over TCP (client side). Anonymous mode (pre-Phase 3) or session mode: logon, heartbeats + liveness, bounded exponential reconnect backoff, resume from last exec id, STATUS requests, never resends |
 | Touch fill model | `exchange_sim.h` | `exchange_sim.cpp` | `ExchangeSim`: fills at touch, rests non-crossing limits; also an in-process `OrderGateway`. The `touch` regression mode |
 | Order server | `order_server.h` | `order_server.cpp` | TCP listener; connections (`Conn`) are separate from sessions (`SessionRec`, keyed by session_key, outlive connections): report log for replay, ClOrdID dedup, heartbeats + dead-peer detection, STATUS answers, take-over of a stale connection, cancel-on-disconnect (configurable), fault injection. Book mode: each session is a `MatchingEngine` session on one shared engine; touch mode: each session owns an `ExchangeSim` |
-| Latency | `latency.h` | `latency.cpp` | Preallocated per-stage sample buffers, nearest-rank percentiles, CSV |
+| Latency | `latency.h` | `latency.cpp` | Preallocated per-stage sample buffers (only the stages in a `StageMask`), nearest-rank percentiles, merge, CSV |
+| SPSC ring | `spsc_ring.h` | – | Phase 5: bounded wait-free single-producer single-consumer ring, acquire/release indices, cached opposite index, cache-line separated fields, statistics (§16) |
+| SeqLock | `seqlock.h` | – | Phase 5: single-writer latest-value cell over atomic words (OMS → strategy position view) |
+| Threading | `threading.h` | `threading.cpp` | Phase 5: wait policies, `Doorbell` (eventfd, lost-wake-up protocol), `idle_wait`, `backoff`, `StageThread`, pinning, thread CPU time |
+| Thread gateway | `thread_gateway.h` | `thread_gateway.cpp` | Phase 5: `GatewayCmd`/`GatewayEvent`, `GatewayPort` (OMS side, cycle breaker), `QueuedGateway` (an `OrderGateway` that queues to the gateway thread), `GatewayHost` (gateway thread) |
+| Threaded session | `threaded_session.h` | `threaded_session.cpp` | Phase 5: `ThreadedSession`, the five-thread TWAP/VWAP runner (file replay or UDP), lockstep mode, queue / thread reports |
 | CLI | `cli.h` | – | Option parsing helpers |
 | Programs | – | `main.cpp`, `exchange_main.cpp` | `mini_oms` and `exchange` entry points |
 | Analysis | – | `tools/analyze.py` | Recomputes benchmarks from raw bars + fills, cross-checks the C++ run, charts, `results/analysis.md` |
@@ -93,6 +98,7 @@ Phase 3 options (all off or backward compatible by default, except the order ses
 | Baseline | – | `tools/run_baseline.sh`, `tools/baseline_summary.py` | Reproducible build/test/benchmark capture (Phase 0) |
 | Paired A/B | – | `tools/paired_latency.sh` | HEAD vs working tree, alternating, same machine state (Phase 2) |
 | Recovery benchmarks | – | `bench/bench_recovery.cpp` | Arbiter cost, MD recovery round trip over TCP, journal append, reconnect and reconciliation time (Phase 3) |
+| Threading benchmarks | – | `bench/bench_spsc.cpp`, `tools/phase5_summary.py`, `tools/tsan_tests.sh` | Ring throughput (padded / packed / mutex), ping-pong per wait policy, SeqLock; summary tables; ThreadSanitizer run (Phase 5) |
 
 ## 3. Wire formats (simulated, not NSE/BSE formats)
 
@@ -292,12 +298,20 @@ MatchingEngine ── owns arena buffer -> monotonic_buffer_resource -> unsynchr
                   OrderBook (maps on the pool), pmr client-id index, per-session outboxes
 ```
 
+`--threads mt` (Phase 5): main owns the `ThreadedSession`, which owns (in its `Impl`) the five rings, the doorbells,
+one SeqLock per algo slot, the per-thread `LatencyRecorder`s, the `MdReceiver` / `MdSequencer` (network mode), the
+`StageThread`s, and the `Pipeline`s (created and destroyed on the OMS thread only). The real gateways live in
+`GatewayHost` on the gateway thread; the OMS-side `QueuedGateway` holds only a reference to the `GatewayPort`. The
+`MatchingEngine` (book) is owned by main and touched only by the gateway thread. Every object has exactly one
+thread that may mutate it (§16).
+
 All sockets are RAII, move-only (closed in the destructor). `Pipeline` is non-copyable because `Execution` holds
-references into it. Nothing is shared between threads (§7).
+references into it. In `--threads st` nothing is shared between threads (§7).
 
 ## 7. Threading and I/O
 
-- **Both processes are single-threaded.** No locks, atomics or queues. (Phase 4 adds `ConcurrentRiskEngine`, one
+- **Both processes are single-threaded by default.** Phase 5 adds an optional five-thread trading side
+  (`--threads mt`, §16): SPSC rings, a SeqLock, eventfd doorbells, no locks on the data path. Without it: no locks, atomics or queues. (Phase 4 adds `ConcurrentRiskEngine`, one
   mutex around a `RiskEngine`, for multi-threaded callers; only tests and `bench_risk` use threads.) Each process runs one event loop
   (`poll` in `mini_oms`, `ppoll` in `exchange`). Phase 3 adds sockets to those loops (recovery connection, order
   sessions, recovery server), not threads. Timers (heartbeats, reconnect backoff, recovery timeouts) are checked on
@@ -318,6 +332,9 @@ references into it. Nothing is shared between threads (§7).
 | results | byte-identical every run and across -O0/-O2/-O3 (verified, `docs/BASELINE.md`) | identical to file mode whenever no fill is late; any late fill can change a price (Phase 3: 18 two-process comparisons, every zero-late run identical, `results/phase3/net/identity_summary.txt`) |
 | recovered ticks (Phase 3) | – | the *data* is complete (lost 0), but a recovered tick is processed after the exchange has moved on, so decisions on it fill late |
 | shared book | same: engine state depends only on the call sequence; first mover per tick from a hash of seq | order *arrival* at the exchange depends on timing, so who trades first can differ |
+
+`--threads mt --lockstep` reproduces file-mode results exactly; free-running `--threads mt` does whenever the consumer
+threads keep up, and depends on scheduling when they do not (§16).
 
 Nothing iterates an unordered container to produce output. `late_fill_orders()` uses an `unordered_set`
 but only to count.
@@ -342,6 +359,12 @@ which replaces global `operator new`. This is how:
   are allocated when the engine is built. A kill-switch trip writes and fsyncs the state file once (`--risk-state`
   only): blocking I/O on the hot path, accepted because trading is stopping.
 - `std::optional<OrderIntent>` is returned by value, and no `std::string` is built per tick.
+- Phase 5 (`--threads mt`): ring storage is allocated in the constructor; messages are trivially copyable and copied
+  by value; push / pop never allocate. Latency recorders are allocated and touched before the threads start, each
+  only for the stages its thread records. The OMS's per-slot inboxes reserve 1,024 events and grow (allocate) only if
+  more pile up while ring 4 is full. The feed thread builds the day's `DayPlan` (schedules) at each day boundary, as
+  `AlgoSession` does; pipelines are created on the OMS thread at DayStart. `test_threaded` does not count
+  allocations; the single-threaded `hot_path` test still does.
 
 Allocations that remain, all off the measured steady state:
 
@@ -365,9 +388,9 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs, 21 test executables, `bench_book`, `bench_recovery` and `bench_risk` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+programs, 23 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). `-DOMS_TSAN=ON` builds
-everything with ThreadSanitizer (Phase 4); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
+everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `tools/tsan_tests.sh`, Phase 5); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
 
 ## 12. Tests (ctest, no framework: `tests/check.h`)
@@ -395,6 +418,8 @@ everything with ThreadSanitizer (Phase 4); there are no coverage, LTO or `-march
 
 | `session_recovery` | Phase 3 over real TCP: logon new / zero key refused; disconnect after a fill but before its report (replay, fill counted once, duplicate reports ignored); replay starts after the last seen exec id; disconnect before ACK (order reached the exchange: ACK + cancel-on-disconnect replayed); order sent while down never resent (STATUS → NOT_RECEIVED → REJECTED); STATUS of a resting order; duplicate ClOrdID refused, also across a reconnect; anonymous sessions unchanged; heartbeats detect a silent exchange and a silent client; bounded reconnect gives up; exchange restart → UNKNOWN_SESSION → pipeline halts, nothing resubmitted; a TWAP pipeline survives two drops with exchange and OMS fills equal; partial writes / EINTR / EAGAIN / slow consumer and partial reads / EOF through a scripted `IoOps` |
 | `journal` | CRC-32 check value; replaying a whole day's journal twice gives the same OMS twice; torn tail cut and appending resumes cleanly; mid-file corruption stops replay; wrong session / not a journal refused; fsync policy; trading-process restart over TCP twice (unread fill replayed once; an order journalled but never sent becomes REJECTED via NOT_RECEIVED), final journal replays to the same OMS |
+| `spsc_ring` | Phase 5: empty / full / capacity rounding, peek and pop, wraparound of slots and of 64-bit counters started near 2^64, 2 M messages between two threads in order (spin, 1,024 slots) and 500k (yield, 8 slots), saturation with 2 slots, SeqLock never tears under a flat-out writer, doorbell loses no wake-up (20,000 sleeps), stop wakes a sleeping consumer, ping-pong under every policy, CPU list parsing |
+| `threaded` | Phase 5: `ThreadedSession` vs `AlgoSession` field by field (every fill): lockstep in touch and book under every policy; free-running touch; 2-slot rings everywhere (lockstep exact, free-running loses nothing, rings really fill); fills in order; paced replay; an exception on the gateway thread and on the OMS thread reaches the caller and every thread exits; 20 start / stop cycles; latency stages land in their thread's recorder with nothing dropped; stage masks |
 | `md_recovery` | arbiter hard wait bound and seq sanity window (B8); Hold policy; retransmit fills holes out of order; out-of-window → snapshot; stale until a snapshot works; timeouts and late answers; recovery buffer overflow; unfillable hole does not loop (regression); missing tail; stale data stops the strategy; over real UDP + TCP: one line dead, both lines lossy (all recovered), lost tail after end-of-session, out-of-window snapshot, unrecoverable gap → stale → trusted again; multicast A/B on loopback |
 
 ## 13. Exchange: the shared limit order book (upgrade Phase 1)
@@ -713,3 +738,126 @@ Paired against the Phase 3 build, in-process: risk stage p50 40 → 111 ns (touc
 and 75 → 616 ns; tick-to-trade p50 +75 / +81 ns. Attribution (variant builds): the log write ~15 ns, peak tracking
 ~10–30 ns, the rest the extra checks and the reservation write. Prefetching the next slots was tried: −9 ns at p50,
 within the noise, not adopted.
+
+## 16. Multithreaded mode (upgrade Phase 5, `--threads mt`)
+
+The single-threaded loop stays the default and the benchmark baseline (`--threads st`). `--threads mt` runs the
+same TWAP/VWAP work (`ThreadedSession`, `threaded_session.h/.cpp`) on five threads that each own their state and
+talk only through bounded single-producer single-consumer rings (`spsc_ring.h`). Local simulation only: nothing
+here is a claim about how an exchange-connected system must be built.
+
+```
+ [md-rx]     UDP sockets, or the CSV replayed at --pace-tps          owns: sockets (MdReceiver), the replay clock
+    │ ring 1  MdMsg: packet bytes + rx time, or a tick
+ [feed]      MdSequencer (A/B arbitration, recovery), FeedHandler,    owns: arbiter, recovery, FeedHandler, the day's
+    │        day boundaries, the day's schedules from history               history and DayPlan (schedules, benchmarks)
+    │ ring 2  MarketMsg: tick + MarketState + stale flag | DayStart(plan) | DayEnd | Stop
+ [strategy]  TWAP/VWAP decisions                                     owns: the ScheduleStrategy objects
+    │ ring 3  MarketMsg + one optional intent per algo                       ▲
+ [oms]       Pipeline::on_decided: risk + OMS + execution             │ SeqLock per algo: {generation, intents
+    │        the ONLY writer of risk and OMS state                    │  processed, PositionView} (never blocks)
+    │ ring 4  GatewayCmd: open/close slot, order, cancel, replace, reserve, status, marker, stop
+    │   ▲ ring 5  GatewayEvent: report, link change, done count, marker ack
+ [gateway]   the real gateways: ExchangeSim / BookGateway (shared MatchingEngine) / TcpOrderGateway
+```
+
+### Why every ring is genuinely SPSC
+
+Each ring has one producer thread and one consumer thread for its whole life, fixed at construction: ring 1
+md → feed, 2 feed → strategy, 3 strategy → oms, 4 oms → gateway, 5 gateway → oms. Both pipelines (TWAP, VWAP) share
+rings 3–5 but are tagged with a slot number, so no second producer appears. The one subtle case:
+`GatewayPort::push` (OMS thread) drains ring 5 while ring 4 is full. That is still the OMS thread consuming its own
+ring, not a second consumer. Where a topology is not SPSC (the strategy needs the OMS's state, the OMS needs the
+strategy's output), it is not forced into a ring: the reverse direction is a SeqLock (below).
+
+### Ring (`SpscRing<T, Align>`)
+
+Power-of-two capacity, allocated once. `tail_` counts pushes and `head_` counts pops; both are 64-bit and only
+grow (slot = index & mask; empty: head == tail; full: tail − head == capacity, so no slot is wasted). The
+producer writes the slot, then `tail_.store(release)`; the consumer `tail_.load(acquire)`, then reads the slot. The
+same pair on `head_` stops a slot being overwritten while it is read. Each side caches the other side's index and
+re-reads it only when the cache says full / empty. Producer fields, consumer fields and read-only fields sit on
+separate 64-byte lines. `T` must be trivially copyable: messages are copied by value, nothing is destroyed in the
+ring. Push and pop are wait-free (a bounded number of steps whatever the other thread does); full and empty are
+reported, not waited for: the caller's wait policy decides. Wraparound is tested with indices started near 2^64.
+
+### Feedback without a cycle (`SeqLock<T>`)
+
+The strategy decides from the position view (filled + open quantity). A ring from the OMS back to the strategy
+would close a cycle strategy → oms → strategy: with both rings full each thread would wait for the other forever.
+Instead the OMS publishes the newest view into a SeqLock per algo (writer never waits; a reader retries only while
+a write is in progress). The view carries how many intents the OMS has processed; the strategy adds the intents it
+sent beyond that to the open quantity, so it never sends the same child twice. Exact for TWAP/VWAP, which use only
+filled + open. A report that changes open quantity without a fill (an IOC remainder the book cancels) reaches the
+strategy a tick or more late in free-running mode: one reason free-running book runs can differ.
+
+The OMS ⇄ gateway pair is a cycle too (commands one way, reports back). It is broken on the OMS side: while ring 4
+is full, `GatewayPort::push` keeps taking events off ring 5 into a per-slot inbox (`stashed_events`), so the
+gateway thread can always make progress; the inbox is applied later, in order.
+
+### Wait policies (`--wait spin|yield|block`) and the doorbell
+
+| policy | idle consumer | full ring (producer) | costs |
+|---|---|---|---|
+| spin | `cpu_relax()` (PAUSE) | PAUSE, then after 1 M tries sleep 20 µs | a core per thread, always |
+| yield (default) | `sched_yield()` | yield | a core per thread when others want it; fair to them |
+| block | `poll()` on its eventfd doorbell (+ sockets), ≤ 100 ms | 64 yields, then 20 µs sleeps | a wake-up (~30 µs here) per hand-off |
+
+Lost wake-up protocol (`Doorbell`): the consumer sets `sleeping`, issues a seq_cst fence, re-checks the ring, and
+only then sleeps; the producer pushes, issues a seq_cst fence, and rings if `sleeping` is set. Without the two
+fences each side could miss the other's write (store-load reordering) and the consumer could sleep on a non-empty
+ring. The 100 ms timeout is a safety net, not part of the protocol; `test_spsc_ring` checks 20,000 sleeps/wakes
+finish without relying on it.
+
+### Backpressure and overflow
+
+| ring | when full | dropped? |
+|---|---|---|
+| 1 md → feed | the md thread waits; the kernel's socket buffer absorbs the burst (UDP), the replay simply pauses (file) | no; a UDP drop by the kernel would show as a gap and go through A/B / recovery, and is counted |
+| 2 feed → strategy, 3 strategy → oms | producer waits | no |
+| 4 oms → gateway | OMS waits, draining ring 5 meanwhile (cycle breaker) | no: order intents are never discarded |
+| 5 gateway → oms | gateway waits; the OMS always drains | no: execution reports are never discarded |
+
+Every wait checks the abort flag. `full (wait)` and `high-water` per ring are printed after a run.
+
+### Startup, shutdown, errors
+
+Rings, doorbells, latency recorders (per thread, only the stages that thread records) and UDP sockets are created
+before any thread starts (`open_network` binds the sockets before "waiting for market data" is printed). Threads
+start in pipeline order (`StageThread`: optional pinning `--cpus a,b,c,d,e`, a name for `top -H`, per-thread CPU
+time). Normal shutdown is in-band: after the last tick a Stop message follows the data through every ring, so every
+queue is drained in order and each thread exits when it has handled Stop. An exception on any thread is caught,
+the first one kept, the abort flag set and every doorbell rung; every loop and every wait then throws
+`StageAborted`, all threads are joined, and the caller gets the original exception. No `std::jthread` (C++20): a
+`std::atomic<bool>` stop/abort flag is the C++17 cooperative-stop mechanism.
+
+### Determinism
+
+| mode | results |
+|---|---|
+| `--threads mt --lockstep` | identical to `--threads st` (all output files, every policy, 1,024- and 2-slot rings). The feed waits before each tick until the OMS has processed the previous one and every report it caused (a Marker per tick through ring 4, answered by MarkerAck through ring 5). A correctness mode: ~25× lower throughput |
+| `--threads mt`, consumers keeping up | identical in the runs measured (touch; book paced at 2,000/s). Not guaranteed |
+| `--threads mt`, overloaded | results depend on scheduling: orders pile up in flight and the open-order limit refuses some (§15), the strategy sees reports later |
+
+Day boundaries need no global pause: DayStart / DayEnd travel in order with the ticks and each thread handles them
+when it reaches them. The simulator sees ticks and orders in exactly the single-threaded order (one OMS thread,
+one ring).
+
+### Found while building it
+
+- Lockstep could stall forever under yield (and slowly under block): the day-end settle consumed the MarkerAck
+  inside the pipeline, and the OMS loop checked for it only after its own top-level pump found work. Fixed: checked
+  on every pass. Spin never hit it (the ack always arrived first).
+- Two-process runs lost the first ~666 ticks in some multithreaded `--latency` runs. The test script starts the
+  exchange 0.5 s after `mini_oms`; the multithreaded constructor first allocated and zeroed latency recorders for
+  every stage on every thread (~120 MB), and only then were the UDP sockets bound, so (most likely) the first packets
+  went to a port nobody had bound yet. The kernel's RcvbufErrors counter stayed 0, which fits: such packets count as
+  NoPorts, which the first script did not read, so the cause is inferred, not observed. Fixed: sockets bound in `open_network` before the "waiting" message, recorders allocated
+  per stage mask when the threads start; 0 lost in 48 network runs since.
+
+### Metrics
+
+After a `--threads mt` run: per thread CPU ms, wall ms, busy %, pinned CPU; per ring capacity, messages, full
+events, high-water mark, consumer sleeps and doorbell rings; late events (reports for a pipeline already closed),
+stashed events, seqlock retries; `--perf` adds ticks/s and process CPU (cores). Queue waits are latency stages
+(`queue X -> Y`), so a queue's delay is measured in the same percentiles as the work.

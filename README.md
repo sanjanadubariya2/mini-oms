@@ -341,6 +341,32 @@ Keeping the hot path fast, checked by tests:
   nodes), containers are `reserve()`d at the start of each day, and nothing builds a
   `std::string` per tick.
 
+## Threads (upgrade Phase 5, `--threads mt`)
+
+The default is one thread. `--threads mt` runs the trading side on five threads, each the only owner of its state,
+joined by bounded wait-free single-producer single-consumer rings:
+
+```
+md receive → feed (A/B, recovery, feed handler) → strategy → risk + OMS ⇄ gateway (simulator / book / TCP)
+                                                     ▲ seqlock: OMS's latest position view (never blocks)
+```
+
+```bash
+./build/mini_oms --threads mt                              # yield between polls (default policy)
+./build/mini_oms --threads mt --wait block --latency       # sleep on eventfd doorbells; per-stage queue waits
+./build/mini_oms --threads mt --lockstep                   # exact single-threaded results, slow
+./build/mini_oms --threads mt --pace-tps 5000 --repeat 4 --perf   # replay at a fixed rate, ticks/s and cores
+./build/mini_oms --threads mt --cpus 0,1,2,3,3 --queue-cap 64     # pin md,feed,strategy,oms,gateway; small rings
+```
+
+After the run it prints each thread's CPU and busy %, and each ring's messages, full events (backpressure: producers
+wait, nothing is dropped), high-water mark and sleeps / wake-ups. Measured on this 4-vCPU laptop VM
+(`results/analysis.md`, `results/phase5/`): **one thread has the lower latency at every rate tested** (paced replay
+p50 2–17 µs vs 136–240 µs with `--wait block`; over UDP + TCP 52 vs 159 µs), while unpaced throughput can double with
+`--wait yield` (~400k vs ~195k ticks/s, at 4.3 cores instead of 0.9). `--lockstep` reproduces the single-threaded
+output files exactly; free-running results can differ under load (orders in flight hit the open-order limit).
+`tools/tsan_tests.sh` runs the threaded tests and pipeline under ThreadSanitizer; `bench_spsc` measures the ring.
+
 ## Post-trade analysis
 
 `tools/analyze.py` reads `results/` and the raw bars and writes [results/analysis.md](results/analysis.md)
@@ -417,8 +443,14 @@ Risk (upgrade Phase 4):
 - Market orders are reserved at the touch; a sweep through the book can fill worse. Gross exposure and drawdown
   are evaluated only when an order is decided.
 
+Threads (upgrade Phase 5):
+- Five threads on a four-vCPU VM: the spin and yield policies are oversubscribed, so their numbers measure CPU
+  contention, not the design on dedicated cores. No isolated-core or kernel-bypass experiments.
+- Free-running multithreaded results depend on scheduling under load; only `--lockstep` is exact.
+- The threaded path has no allocation-counting test (the single-threaded one does).
+
 Not built:
-- More than one symbol, and multiple threads (each process is one thread).
+- More than one symbol. The exchange is one thread; the trading side is one thread unless `--threads mt`.
 - Latency was measured in a WSL2 VM over loopback. It shows the shape of the costs (code vs kernel),
   not the absolute numbers a production server would achieve.
 
@@ -426,10 +458,11 @@ Not built:
 
 ```
 include/, src/   one header + source per box, plus the networking layer
-tests/           21 test executables (ctest), including real UDP/TCP over localhost
+tests/           23 test executables (ctest), including real UDP/TCP over localhost and real threads
 bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect),
-                 bench_risk.cpp (risk checks, mutex contention, the atomic race)
-tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis)
+                 bench_risk.cpp (risk checks, mutex contention, the atomic race),
+                 bench_spsc.cpp (ring throughput, false sharing, hand-off per wait policy, seqlock)
+tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis), tsan_tests.sh, phase5_summary.py
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
 ```
@@ -449,3 +482,4 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Upgrade Phase 2: order lifecycle, cancel/replace, protocol v3 (`IMPLEMENTATION_PROGRESS.md`)
 - [x] Upgrade Phase 3: session layer v4, reconnect and reconciliation, journal, market-data recovery, multicast
 - [x] Upgrade Phase 4: pre-trade risk engine with reservations, limits, decision log, persistent kill switch
+- [x] Upgrade Phase 5: optional five-thread pipeline over SPSC rings, wait policies, lockstep, measured trade-offs

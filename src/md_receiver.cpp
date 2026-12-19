@@ -17,26 +17,71 @@ constexpr std::int64_t kEndGraceNs = 200 * kNsPerMs;  // after EndOfSession, wai
 
 }  // namespace
 
-MdReceiver::MdReceiver(const std::vector<std::uint16_t>& ports, std::int64_t gap_timeout_ns)
-    : arbiter_(gap_timeout_ns), end_grace_ns_(kEndGraceNs) {
+// ---- MdSequencer -------------------------------------------------------------------------
+
+MdSequencer::MdSequencer(std::int64_t gap_timeout_ns) : arbiter_(gap_timeout_ns), end_grace_ns_(kEndGraceNs) {}
+
+void MdSequencer::enable_recovery(const std::string& host, std::uint16_t port, const FeedRecoveryConfig& config) {
+    client_ = std::make_unique<MdRecoveryClient>(host, port);
+    recovery_ = std::make_unique<FeedRecovery>(arbiter_, *client_, config);  // switches the arbiter to Hold
+    // At the end, leave time for a tail retransmission and a snapshot.
+    end_grace_ns_ = kEndGraceNs + config.ab_wait_ns + 2 * config.request_timeout_ns;
+}
+
+void MdSequencer::on_packet(const MdPacket& p, std::int64_t now_ns, std::vector<Tick>& ready) {
+    if (p.type == MdType::EndOfSession) {
+        got_end_ = true;
+        end_seq_ = std::max(end_seq_, p.tick.seq);
+    } else {
+        arbiter_.on_packet(p.tick, now_ns, ready);
+    }
+}
+
+int MdSequencer::client_fd() const { return client_ ? client_->fd() : -1; }
+short MdSequencer::client_events() const { return client_ ? client_->poll_events() : 0; }
+
+void MdSequencer::on_client_ready(short revents, std::int64_t now_ns, std::vector<Tick>& ready) {
+    if (client_ && revents != 0) client_->on_ready(revents, *recovery_, now_ns, ready);
+}
+
+void MdSequencer::on_timer(std::int64_t now_ns, std::vector<Tick>& ready) {
+    if (got_end_ && end_deadline_ns_ == 0) end_deadline_ns_ = now_ns + end_grace_ns_;
+    arbiter_.on_timer(now_ns, ready);  // a no-op under recovery (Hold policy)
+    if (recovery_) {
+        if (got_end_) recovery_->set_last_seq(end_seq_, now_ns);
+        recovery_->on_timer(now_ns, ready);
+        const bool s = recovery_->stale();
+        if (s != stale_) {
+            stale_ = s;
+            if (on_stale_) on_stale_(s);  // before the ticks of this moment are delivered
+        }
+    }
+}
+
+bool MdSequencer::done(std::int64_t now_ns) const {
+    // (with recovery, next_expected() passes end_seq_ once the tail is recovered)
+    return got_end_ && (arbiter_.next_expected() > end_seq_ || now_ns >= end_deadline_ns_);
+}
+
+bool MdSequencer::wants_fast_timer() const {
+    return arbiter_.waiting() || got_end_ || (recovery_ && recovery_->busy());
+}
+
+void MdSequencer::finish(std::vector<Tick>& ready) { arbiter_.finish(got_end_ ? end_seq_ : 0, ready); }
+
+// ---- MdReceiver --------------------------------------------------------------------------
+
+MdReceiver::MdReceiver(const std::vector<std::uint16_t>& ports, std::int64_t gap_timeout_ns) : seq_(gap_timeout_ns) {
     for (std::uint16_t p : ports) sockets_.push_back(UdpSocket::receiver(p));
     packets_.assign(sockets_.size(), 0);
 }
 
-MdReceiver::MdReceiver(const std::vector<MdLineSpec>& lines, std::int64_t gap_timeout_ns)
-    : arbiter_(gap_timeout_ns), end_grace_ns_(kEndGraceNs) {
+MdReceiver::MdReceiver(const std::vector<MdLineSpec>& lines, std::int64_t gap_timeout_ns) : seq_(gap_timeout_ns) {
     for (const MdLineSpec& l : lines) {
         sockets_.push_back(l.group.empty() ? UdpSocket::receiver(l.port)
                                            : UdpSocket::multicast_receiver(l.group, l.port, l.iface));
     }
     packets_.assign(sockets_.size(), 0);
-}
-
-void MdReceiver::enable_recovery(const std::string& host, std::uint16_t port, const FeedRecoveryConfig& config) {
-    client_ = std::make_unique<MdRecoveryClient>(host, port);
-    recovery_ = std::make_unique<FeedRecovery>(arbiter_, *client_, config);  // switches the arbiter to Hold
-    // At the end, leave time for a tail retransmission and a snapshot.
-    end_grace_ns_ = kEndGraceNs + config.ab_wait_ns + 2 * config.request_timeout_ns;
 }
 
 std::vector<std::uint16_t> MdReceiver::ports() const {
@@ -58,13 +103,10 @@ bool MdReceiver::run(const TickCallback& on_tick, int first_packet_timeout_ms, i
 
     bool started = false;
     std::int64_t last_rx_ns = 0;
-    std::int64_t end_deadline_ns = 0;
-
     while (true) {
         const std::int64_t now = mono_ns();
-        if (got_end_ && (arbiter_.next_expected() > end_seq_ || now >= end_deadline_ns)) break;
-        // (with recovery, next_expected() passes end_seq_ once the tail is recovered)
-        if (started && !got_end_ && now - last_rx_ns >= idle_timeout_ms * kNsPerMs) break;
+        if (seq_.done(now)) break;
+        if (started && !seq_.got_end_of_session() && now - last_rx_ns >= idle_timeout_ms * kNsPerMs) break;
 
         fds.clear();
         for (const UdpSocket& s : sockets_) fds.push_back(pollfd{s.fd(), POLLIN, 0});
@@ -72,14 +114,14 @@ bool MdReceiver::run(const TickCallback& on_tick, int first_packet_timeout_ms, i
         if (hook && hook->add_fds) hook->add_fds(extra);
         for (int fd : extra) fds.push_back(pollfd{fd, POLLIN, 0});
         const std::size_t client_at = fds.size();
-        const bool client_watch = client_ && client_->fd() >= 0;
-        if (client_watch) fds.push_back(pollfd{client_->fd(), client_->poll_events(), 0});
+        const bool client_watch = seq_.client_fd() >= 0;
+        if (client_watch) fds.push_back(pollfd{seq_.client_fd(), seq_.client_events(), 0});
 
         // Before data: block. During a hole or the end grace: wake every 1 ms
         // to run the timers. Otherwise: wake every 100 ms for the idle check.
         int timeout_ms = 100;
         if (!started) timeout_ms = first_packet_timeout_ms > 0 ? first_packet_timeout_ms : -1;
-        else if (arbiter_.waiting() || got_end_ || (recovery_ && recovery_->busy())) timeout_ms = 1;
+        else if (seq_.wants_fast_timer()) timeout_ms = 1;
 
         const int n = ::poll(fds.data(), fds.size(), timeout_ms);
         if (n < 0) {
@@ -100,48 +142,20 @@ bool MdReceiver::run(const TickCallback& on_tick, int first_packet_timeout_ms, i
         for (std::size_t i = sockets_.size(); i < client_at; ++i) {
             if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) hook_ready = true;
         }
-
         // Execution reports first: the OMS should know about fills before the
         // strategy decides on the next tick.
         if (hook_ready && hook->on_ready) hook->on_ready();
-
-        if (client_watch && fds[client_at].revents != 0) client_->on_ready(fds[client_at].revents, *recovery_, t, ready);
-        if (got_end_ && end_deadline_ns == 0) end_deadline_ns = t + end_grace_ns_;
-        arbiter_.on_timer(t, ready);  // a no-op under recovery (Hold policy)
-        if (recovery_) {
-            if (got_end_) recovery_->set_last_seq(end_seq_, t);
-            recovery_->on_timer(t, ready);
-            const bool s = recovery_->stale();
-            if (s != stale_) {
-                stale_ = s;
-                if (on_stale_) on_stale_(s);  // before the ticks of this moment are delivered
-            }
-        }
+        if (client_watch) seq_.on_client_ready(fds[client_at].revents, t, ready);
+        seq_.on_timer(t, ready);
         emit(t);
     }
-
-    arbiter_.finish(got_end_ ? end_seq_ : 0, ready);
+    seq_.finish(ready);
     emit(mono_ns());
     return true;
 }
 
 void MdReceiver::drain(std::size_t line, std::int64_t now, std::vector<Tick>& ready) {
-    alignas(8) unsigned char buf[2'048];
-    long len;
-    while ((len = sockets_[line].try_recv(buf, sizeof buf)) >= 0) {
-        const auto p = decode_md(buf, static_cast<std::size_t>(len));
-        if (!p) {
-            ++bad_packets_;
-            continue;
-        }
-        ++packets_[line];
-        if (p->type == MdType::EndOfSession) {
-            got_end_ = true;
-            end_seq_ = std::max(end_seq_, p->tick.seq);
-        } else {
-            arbiter_.on_packet(p->tick, now, ready);
-        }
-    }
+    read_line(line, [&](const MdPacket& p) { seq_.on_packet(p, now, ready); });
 }
 
 }  // namespace oms

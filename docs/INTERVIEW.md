@@ -526,3 +526,136 @@ turns "the number looks odd" into a finding.
 The kill switch blocks new orders but does not cancel working ones. Gross exposure and drawdown are only evaluated
 when an order is decided. Market orders are reserved at the touch, and a book sweep can fill worse. Journal restore
 adopts orders without re-checking limits.
+
+## Upgrade Phase 5: multithreading (concepts to explain)
+
+**What changed, in one breath.** An optional `--threads mt` mode splits the trading side over five threads (md
+receive, feed, strategy, risk + OMS, gateway), each the only writer of its own state, joined by bounded wait-free
+SPSC rings. Single-threaded stays the default because, measured on this machine, it is faster at every rate;
+threads only won on throughput, and only with the right wait policy. Say that first: the result is the trade-off,
+not "I made it faster".
+
+**Draw it like this.** `md → [ring] → feed → [ring] → strategy → [ring] → oms ⇄ [rings] ⇄ gateway`, plus a dotted
+arrow oms ⇢ strategy labelled "seqlock". Then say who owns what: the OMS thread is the only one that ever touches
+risk or OMS state, so the risk check from Phase 4 still needs no lock: atomic by construction, because only one
+thread runs it.
+
+### Atomics
+
+- `std::atomic<T>` gives two things: an indivisible operation on one object (no torn values, no lost increment),
+  and an *ordering* constraint on surrounding memory operations (the `memory_order` argument). People remember the
+  first and forget the second; the ring buffer is all about the second.
+- A plain `bool done` shared between threads is a data race: undefined behaviour, and in practice the compiler can
+  hoist the load out of a loop and spin forever. `volatile` is not a fix (no atomicity, no ordering between threads).
+- Atomics cover *one variable*. Phase 4's lesson still holds: a risk decision reads and writes ~8 values, so it is
+  either under one lock or on one thread. Phase 5 chose one thread.
+
+### Memory ordering (where each one is used here, and why)
+
+- **release / acquire (the ring).** Producer: write the slot (plain memory), then `tail.store(t + 1, release)`.
+  Consumer: `tail.load(acquire)`, then read the slot. Release means "nothing before me may be reordered after me";
+  acquire means "nothing after me may be reordered before me". When the acquire load *reads the value the release
+  store wrote*, everything the producer did before the store is visible to the consumer after the load. That is
+  the whole correctness argument, and it is why the slots themselves can be plain memory. The same pair on `head`
+  stops the producer overwriting a slot the consumer is still reading.
+- **relaxed (own index, statistics).** The producer reads its own `tail` relaxed: only it writes it. Counters
+  (pushes, full events) are relaxed: they need atomicity, not ordering.
+- **seq_cst fences (the doorbell, Block policy).** Consumer: `sleeping = true`; fence; check ring; sleep.
+  Producer: push; fence; if `sleeping`, ring. This is a store → load pattern (Dekker). Release/acquire does *not*
+  order a store before a later load of a *different* variable; x86 itself reorders exactly that (the store
+  buffer). Without the full fences both threads can see the other's old value: the consumer sleeps on a non-empty
+  ring and the producer does not ring: a lost wake-up. `test_spsc_ring` runs 20,000 sleep/wake cycles with a 10 s
+  poll timeout and must finish in under 5 s, so one lost wake-up fails the test.
+- **The seqlock's fences.** Writer: seq odd; release fence; data words (relaxed atomics); seq even (release).
+  Reader: seq (acquire); words; acquire fence; seq again; retry if changed or odd. The data words are atomics, not a
+  plain struct, because reading a plain struct while it is written is a data race even if you throw the copy away.
+- On x86 acquire and release cost nothing extra (TSO already gives them); seq_cst stores and fences cost a locked
+  instruction / `mfence` (~20–40 cycles). Correct code with the weakest sufficient ordering is also correct on ARM,
+  where acquire/release are real instructions. I write for the C++ model, not for x86.
+
+### Cache coherence (MESI) and false sharing
+
+- Caches keep each 64-byte line in one of Modified / Exclusive / Shared / Invalid. A core can write a line only
+  when it holds it exclusively; writing invalidates every other copy, and the next reader on another core takes a
+  miss and a transfer (tens of ns on one die, more across sockets).
+- **True sharing** is unavoidable: `tail` written by the producer and read by the consumer must move between cores.
+  The ring reduces it: each side keeps a *cached copy* of the other's index and re-reads the shared one only when the
+  copy says full / empty, so in a busy stream most operations touch only the thread's own line.
+- **False sharing** is two *independent* variables on one line: the producer writing `tail` evicts the consumer's
+  `head` even though neither uses the other's data. The ring puts producer fields, consumer fields and read-only
+  fields on separate `alignas(64)` lines. Measured (`bench_spsc`): packing them on one line (Align 8) drops
+  throughput to 0.37–0.51× (45–73 → ~17–29 M msgs/s). Some CPUs prefetch line pairs, which is why 128 B separation is
+  sometimes used; I kept 64 and documented it.
+
+### Race conditions vs data races
+
+- **Data race** (C++ term): two threads access the same memory, at least one writes, no happens-before between them
+  → undefined behaviour. ThreadSanitizer finds these. Mine: none reported over 9 test programs and 15 full-pipeline
+  runs (`tools/tsan_tests.sh`).
+- **Race condition** (logic): the result depends on timing even with no data race. Examples I actually hit:
+  - the lockstep stall (B14): a marker acknowledgement consumed on one code path while another waited for it, a
+    timing-dependent hang with no data race at all (TSAN cannot see it);
+  - free-running results that change with scheduling: under load, 65 orders in flight and the open-order limit
+    refuses one. All accesses are properly synchronised; the *outcome* still depends on timing.
+- **A crash in my own benchmark**: two threads pushing into one `std::vector` used as poll scratch space, a genuine
+  data race, found because it crashed, not by reasoning. The lesson: give each thread its own scratch.
+- GCC's TSAN does not model standalone `atomic_thread_fence`, so for the seqlock and doorbell a clean TSAN run means
+  nothing; their tests (no torn read ever, no lost wake-up) are the evidence. Know your tool's blind spots.
+
+### Lock-free vs wait-free (and why it matters here)
+
+- **Blocking** (mutex): a thread holding the lock can be descheduled and stall everyone.
+- **Lock-free**: some thread always makes progress (typically a CAS retry loop; one thread can starve).
+- **Wait-free**: *every* operation finishes in a bounded number of its own steps. The SPSC ring's `try_push` /
+  `try_pop` are wait-free: a few loads, one store, no retry loop, because each index has a single writer, so no CAS
+  is needed at all. That is the main reason to insist on SPSC topologies: MPMC queues need CAS loops (lock-free at
+  best) and suffer ABA and contention.
+- Wait-free does not mean "never waits": a *full* ring still makes the producer wait. Waiting is pushed to the
+  caller's policy (spin / yield / block), which is a separate decision from the data structure.
+
+### Why each mechanism, in one line each
+
+| mechanism | used for | why this and not something else |
+|---|---|---|
+| SPSC ring | every pipeline hand-off | one producer and one consumer exist, so no CAS, wait-free, no allocation; a mutex queue was 7–12× slower in `bench_spsc` |
+| SeqLock | OMS → strategy position view | the strategy wants the *latest* state, not every state, and the writer must never wait (a reverse ring would form a cycle that can deadlock) |
+| eventfd doorbell + fences | Block policy | lets an idle thread sleep in `poll()` with the sockets, no lost wake-up; costs ~30 µs per wake-up here |
+| `std::atomic<bool>` abort / stop flag | shutdown and errors | C++17 has no `std::stop_token`; every loop and every wait checks it |
+| in-band Stop message | normal shutdown | it travels behind the last data, so every ring is drained in order; no "stop now and lose what's queued" |
+| cycle breaker (drain events while the command ring is full) | OMS ⇄ gateway | two bounded queues in a cycle deadlock when both fill; one side must keep consuming |
+| single writer for risk + OMS | the compound check-and-reserve | no lock at all on the hot path; the Phase 4 race (atomic check-then-act) cannot happen |
+| no mutex anywhere on the data path | – | a descheduled lock holder stalls the pipeline; measured lock cost under contention in Phase 4 was 2–5 µs p99 |
+
+### The measured trade-offs (have these ready)
+
+- **Latency got worse in every multithreaded configuration.** Paced file replay, p50: single 2–17 µs vs block
+  136–240 µs. Each thread hand-off is a wake-up (~30 µs under WSL2 with block) or a spin that needs a free core;
+  four or five hand-offs sit between packet and order. Over UDP + TCP at 2,000 ticks/s: 51.5 µs single vs 159 µs block.
+- **Throughput can get better.** Unpaced: ~195k ticks/s single, ~400k with yield (2 of 3 runs), because stages
+  overlap. At 4.3 cores instead of 0.9.
+- **Spinning with more threads than cores is the worst case.** 5 threads (6 with the exchange) on 4 vCPUs: spin
+  p50 ranged 0.36–9 ms at 1,000 ticks/s: a spinning thread burns the time slice the thread it waits for needs.
+  Real deployments spin only on isolated, pinned cores (`isolcpus`, IRQ affinity); on a laptop VM that is not
+  available, so I report it rather than pretend.
+- **Determinism costs throughput.** Lockstep reproduces the single-threaded results exactly and runs at ~8k ticks/s
+  (~25× slower). Free-running is fast but, under load, its results depend on scheduling.
+- **Queues tell you who is slow.** High-water 12–880 of 1,024 in paced runs (never full); 1,024 and millions of
+  full events only unpaced. Per-thread busy % and queue wait percentiles show which stage is the bottleneck, which
+  is the point of measuring the queues as latency stages.
+
+### Likely questions
+
+- *Why not just one thread?* For latency that is the right answer here, and it is the default. Threads buy
+  throughput (overlap) and isolation (a slow strategy does not delay packet reading), at the cost of hand-off
+  latency, CPU, and determinism.
+- *Why five threads and not two?* Two (I/O + everything else) is what I would ship on four cores; five shows every
+  hand-off and makes the cost of each visible in the queue stages. The ring and threading code do not change.
+- *How do you know it's correct?* Lockstep mode reproduces every output file byte for byte, under every policy,
+  with 2-slot rings that force constant backpressure; TSAN on all of it; separate tests for what TSAN cannot see.
+- *What's a seqlock's weakness?* Readers can starve if the writer writes constantly (retries); it only works for
+  data that can be copied word by word; it gives the latest value, not every value.
+- *Why does your ring need a power-of-two capacity?* `index & mask` instead of `%` (no division), and the 64-bit
+  counters can wrap without breaking full/empty, because unsigned subtraction stays correct modulo 2^64.
+- *What would you change for production?* Pin to isolated cores with the NIC's interrupts elsewhere, kernel-bypass
+  receive, two or three threads not five, a bounded-lead mode instead of lockstep, and huge pages for the rings and
+  recorders.

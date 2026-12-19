@@ -25,18 +25,7 @@ RiskLimits algo_limits(const AlgoConfig& c) {
     return l;
 }
 
-// ---- AlgoSession ------------------------------------------------------------
-
-namespace {
-constexpr int kSettleTimeoutMs = 2'000;
-constexpr std::size_t kReserveOrders = 4'096;  // per pipeline per day; more only costs a reallocation
-}
-
-AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway)
-    : config_(config), algos_(std::move(algos)), make_gateway_(std::move(make_gateway)), results_(algos_.size()) {
-    if (algos_.empty()) throw std::invalid_argument("no algos to run");
-    bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);  // validates the window
-}
+// ---- building blocks (shared with ThreadedSession) ---------------------------
 
 namespace {
 // SplitMix64 finaliser: a fixed, portable bit mixer (no std:: distribution, so the same on every
@@ -48,6 +37,99 @@ std::uint64_t mix64(std::uint64_t z) {
     return z ^ (z >> 31);
 }
 }  // namespace
+
+std::size_t first_run(SeqNum seq, std::size_t n) { return n > 1 ? static_cast<std::size_t>(mix64(seq) % n) : 0; }
+
+RunPlan plan_run(Algo algo, const AlgoConfig& c, const std::vector<std::vector<Tick>>& history) {
+    RunPlan run;
+    const std::size_t n = bucket_count(c.start_sec, c.end_sec, c.slice_sec);
+    std::vector<Qty> weights(n, algo == Algo::Twap ? 1 : 0);
+    if (algo == Algo::Vwap) {
+        const std::size_t d = history.size();
+        const std::size_t first = d > c.lookback ? d - c.lookback : 0;
+        Qty total = 0;
+        for (std::size_t h = first; h < d; ++h) {
+            const std::vector<Qty> v = bucket_volumes(history[h], c.start_sec, c.end_sec, c.slice_sec);
+            for (std::size_t i = 0; i < n; ++i) {
+                weights[i] += v[i];
+                total += v[i];
+            }
+        }
+        if (total == 0) run.skipped = "no earlier days to build a volume profile from";
+    }
+    if (run.skipped.empty()) {
+        run.strategy = std::make_unique<ScheduleStrategy>(
+            c.side, build_schedule(c.qty, c.start_sec, c.slice_sec, weights), c.end_sec, c.max_child);
+    }
+    return run;
+}
+
+RiskLimits day_limits(const AlgoConfig& c, const std::function<void(RiskLimits&)>& adjust) {
+    RiskLimits limits = algo_limits(c);
+    if (adjust) adjust(limits);
+    return limits;
+}
+
+void prepare_pipeline(Pipeline& p, const AlgoConfig& c, LatencyRecorder* latency, bool market_stale) {
+    p.reserve(kReserveOrders);
+    p.set_parent(c.side, c.qty);  // the day's parent order: children never exceed it
+    p.set_latency_recorder(latency);
+    p.set_market_stale(market_stale);
+}
+
+DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t date, Algo algo,
+                    const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book) {
+    const bool buy = c.side == Side::Buy;
+    DayResult r;
+    r.date = date;
+    r.bench = bench;
+    // Over TCP, the last reports may still be on their way.
+    if (pipeline) {
+        r.unsettled = pipeline->settle(kSettleTimeoutMs);
+        const RecoveryStats& rs = pipeline->recovery();
+        book.links.outages += rs.outages;
+        book.links.reconciliations += rs.reconciliations;
+        book.links.status_requests += rs.status_requests;
+        if (pipeline->phase() == LinkPhase::Failed) ++book.links.failed;
+        if (!book.risk_log.empty()) {  // off the hot path: the day is over
+            const RiskDecisionLog& log = pipeline->risk().log();
+            const std::string label = std::to_string(date) + "_" + algo_slug(algo);
+            if (!log.write_csv(book.risk_log, label, true)) book.risk_log_failed = true;
+            book.risk_log_rows += log.size();
+        }
+    }
+    if (!bench.has_data) {
+        r.skipped = "no ticks in the window";
+    } else if (!skipped.empty()) {
+        r.skipped = skipped;
+    } else {
+        const Pipeline& p = *pipeline;
+        const OmsStats& st = p.oms().stats();
+        r.filled = buy ? st.bought_qty : st.sold_qty;
+        const Price notional = buy ? st.buy_notional : st.sell_notional;
+        r.avg_px = r.filled > 0 ? (notional + r.filled / 2) / r.filled : 0;
+        r.orders = st.orders;
+        r.vs_vwap_bps = cost_bps(c.side, r.avg_px, bench.vwap);
+        r.vs_arrival_bps = cost_bps(c.side, r.avg_px, bench.arrival_mid);
+        r.risk_rejects = p.risk_refusals();
+        r.held_intents = p.held_intents();
+        r.anomalies = st.anomalies;
+        r.late_fills = p.oms().late_fill_orders();
+        r.cancels = st.cancels;
+        r.cancelled_qty = st.cancelled_qty;
+        r.fills = p.oms().fills();
+    }
+    return r;
+}
+
+// ---- AlgoSession ------------------------------------------------------------
+
+
+AlgoSession::AlgoSession(AlgoConfig config, std::vector<Algo> algos, GatewayFactory make_gateway)
+    : config_(config), algos_(std::move(algos)), make_gateway_(std::move(make_gateway)), results_(algos_.size()) {
+    if (algos_.empty()) throw std::invalid_argument("no algos to run");
+    bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);  // validates the window
+}
 
 void AlgoSession::on_tick(const Tick& t, std::int64_t rx_ns) {
     const std::int32_t date = ist_date(t.ts_ns);
@@ -64,7 +146,7 @@ void AlgoSession::on_tick(const Tick& t, std::int64_t rx_ns) {
     // bucket start to the same algo when a bucket holds an even number of ticks). In touch
     // mode each pipeline has its own simulator, so the order makes no difference.
     const std::size_t n = runs_.size();
-    const std::size_t first = n > 1 ? static_cast<std::size_t>(mix64(t.seq) % n) : 0;
+    const std::size_t first = first_run(t.seq, n);
     for (std::size_t k = 0; k < n; ++k) {
         Run& r = runs_[(first + k) % n];
         if (r.pipeline) r.pipeline->on_tick(t, rx_ns);
@@ -92,39 +174,16 @@ void AlgoSession::start_day() {
     // Room for a whole day up front (a day is about the size of the last one),
     // so storing ticks doesn't reallocate mid-session.
     today_.reserve(history_.empty() ? 1'024 : history_.back().size() + 256);
-    const std::size_t n = bucket_count(config_.start_sec, config_.end_sec, config_.slice_sec);
-
     for (const Algo algo : algos_) {
+        RunPlan plan = plan_run(algo, config_, history_);
         Run run;
-        std::vector<Qty> weights(n, algo == Algo::Twap ? 1 : 0);
-
-        if (algo == Algo::Vwap) {
-            const std::size_t d = history_.size();
-            const std::size_t first = d > config_.lookback ? d - config_.lookback : 0;
-            Qty total = 0;
-            for (std::size_t h = first; h < d; ++h) {
-                const std::vector<Qty> v = bucket_volumes(history_[h], config_.start_sec, config_.end_sec,
-                                                          config_.slice_sec);
-                for (std::size_t i = 0; i < n; ++i) {
-                    weights[i] += v[i];
-                    total += v[i];
-                }
-            }
-            if (total == 0) run.skipped = "no earlier days to build a volume profile from";
-        }
-
-        if (run.skipped.empty()) {
-            run.strategy = std::make_unique<ScheduleStrategy>(
-                config_.side, build_schedule(config_.qty, config_.start_sec, config_.slice_sec, weights),
-                config_.end_sec, config_.max_child);
-            RiskLimits limits = algo_limits(config_);
-            if (adjust_limits_) adjust_limits_(limits);
+        run.skipped = std::move(plan.skipped);
+        run.strategy = std::move(plan.strategy);
+        if (run.strategy) {
+            const RiskLimits limits = day_limits(config_, adjust_limits_);
             run.pipeline = make_gateway_ ? std::make_unique<Pipeline>(*run.strategy, limits, make_gateway_())
                                          : std::make_unique<Pipeline>(*run.strategy, limits);
-            run.pipeline->reserve(kReserveOrders);
-            run.pipeline->set_parent(config_.side, config_.qty);  // the day's parent order: children never exceed it
-            run.pipeline->set_latency_recorder(latency_);
-            run.pipeline->set_market_stale(market_stale_);
+            prepare_pipeline(*run.pipeline, config_, latency_, market_stale_);
             if (on_pipeline_) on_pipeline_(*run.pipeline, date_, runs_.size());  // runs_ is filled in algo order
         }
         runs_.push_back(std::move(run));
@@ -140,54 +199,10 @@ void AlgoSession::set_market_stale(bool stale) {
 
 void AlgoSession::end_day() {
     const WindowBenchmark bench = window_benchmark(today_, config_.start_sec, config_.end_sec);
-    const bool buy = config_.side == Side::Buy;
-
     for (std::size_t i = 0; i < runs_.size(); ++i) {
         Run& run = runs_[i];
-        DayResult r;
-        r.date = date_;
-        r.bench = bench;
-
-        // Over TCP, the last reports may still be on their way.
-        if (run.pipeline) {
-            r.unsettled = run.pipeline->settle(kSettleTimeoutMs);
-            const RecoveryStats& rs = run.pipeline->recovery();
-            links_.outages += rs.outages;
-            links_.reconciliations += rs.reconciliations;
-            links_.status_requests += rs.status_requests;
-            if (run.pipeline->phase() == LinkPhase::Failed) ++links_.failed;
-            if (!risk_log_.empty()) {  // off the hot path: the day is over
-                const RiskDecisionLog& log = run.pipeline->risk().log();
-                const std::string label = std::to_string(date_) + "_" + algo_slug(algos_[i]);
-                if (!log.write_csv(risk_log_, label, true)) risk_log_failed_ = true;
-                risk_log_rows_ += log.size();
-            }
-        }
-
-        if (!bench.has_data) {
-            r.skipped = "no ticks in the window";
-        } else if (!run.skipped.empty()) {
-            r.skipped = run.skipped;
-        } else {
-            const Pipeline& p = *run.pipeline;
-            const OmsStats& st = p.oms().stats();
-            r.filled = buy ? st.bought_qty : st.sold_qty;
-            const Price notional = buy ? st.buy_notional : st.sell_notional;
-            r.avg_px = r.filled > 0 ? (notional + r.filled / 2) / r.filled : 0;
-            r.orders = st.orders;
-            r.vs_vwap_bps = cost_bps(config_.side, r.avg_px, bench.vwap);
-            r.vs_arrival_bps = cost_bps(config_.side, r.avg_px, bench.arrival_mid);
-            r.risk_rejects = p.risk_refusals();
-            r.held_intents = p.held_intents();
-            r.anomalies = st.anomalies;
-            r.late_fills = p.oms().late_fill_orders();
-            r.cancels = st.cancels;
-            r.cancelled_qty = st.cancelled_qty;
-            r.fills = p.oms().fills();
-        }
-        results_[i].push_back(std::move(r));
+        results_[i].push_back(close_run(run.pipeline.get(), run.skipped, date_, algos_[i], bench, config_, book_));
     }
-
     runs_.clear();
     history_.push_back(std::move(today_));
     today_.clear();
@@ -286,29 +301,37 @@ void print_comparison(const std::vector<DayResult>& twap, const std::vector<DayR
 
 }  // namespace
 
-void print_algo_results(const AlgoSession& s) {
-    for (std::size_t i = 0; i < s.algos().size(); ++i) print_table(s.algos()[i], s.config(), s.results(i));
+void print_algo_results(const AlgoSession& s) { print_algo_results(s.config(), s.algos(), s.all_results()); }
 
-    std::size_t twap = s.algos().size(), vwap = s.algos().size();
-    for (std::size_t i = 0; i < s.algos().size(); ++i) (s.algos()[i] == Algo::Twap ? twap : vwap) = i;
-    if (twap < s.algos().size() && vwap < s.algos().size()) print_comparison(s.results(twap), s.results(vwap));
+void print_algo_results(const AlgoConfig& c, const std::vector<Algo>& algos,
+                        const std::vector<std::vector<DayResult>>& results) {
+    for (std::size_t i = 0; i < algos.size(); ++i) print_table(algos[i], c, results[i]);
+
+    std::size_t twap = algos.size(), vwap = algos.size();
+    for (std::size_t i = 0; i < algos.size(); ++i) (algos[i] == Algo::Twap ? twap : vwap) = i;
+    if (twap < algos.size() && vwap < algos.size()) print_comparison(results[twap], results[vwap]);
 }
 
 std::vector<std::string> write_algo_results(const AlgoSession& s, const std::string& dir) {
+    return write_algo_results(s.config(), s.algos(), s.all_results(), dir);
+}
+
+std::vector<std::string> write_algo_results(const AlgoConfig& c, const std::vector<Algo>& algos,
+                                            const std::vector<std::vector<DayResult>>& results,
+                                            const std::string& dir) {
     std::vector<std::string> written;
-    const AlgoConfig& c = s.config();
 
     const std::string days_path = dir + "/algo_days.csv";
     std::ofstream days(days_path);
     if (!days) throw std::runtime_error("cannot write " + days_path);
     days << "algo,date,side,parent_qty,filled_qty,orders,avg_px,mkt_vwap,arrival_mid,cost_vs_vwap_bps,"
             "cost_vs_arrival_bps,late_fill_orders\n";
-    for (std::size_t i = 0; i < s.algos().size(); ++i) {
-        for (const DayResult& r : s.results(i)) {
+    for (std::size_t i = 0; i < algos.size(); ++i) {
+        for (const DayResult& r : results[i]) {
             if (!r.skipped.empty()) continue;
             char bps[64] = ",";  // no fills: no average price and no cost (empty fields)
             if (r.filled > 0) std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
-            days << algo_slug(s.algos()[i]) << ',' << format_date(r.date) << ',' << to_string(c.side) << ','
+            days << algo_slug(algos[i]) << ',' << format_date(r.date) << ',' << to_string(c.side) << ','
                  << c.qty << ',' << r.filled << ',' << r.orders << ',' << (r.filled > 0 ? format_price(r.avg_px) : "")
                  << ','
                  << format_price(r.bench.vwap) << ',' << format_price(r.bench.arrival_mid) << ',' << bps << ','
@@ -317,12 +340,12 @@ std::vector<std::string> write_algo_results(const AlgoSession& s, const std::str
     }
     written.push_back(days_path);
 
-    for (std::size_t i = 0; i < s.algos().size(); ++i) {
-        const std::string path = dir + "/fills_" + algo_slug(s.algos()[i]) + ".csv";
+    for (std::size_t i = 0; i < algos.size(); ++i) {
+        const std::string path = dir + "/fills_" + algo_slug(algos[i]) + ".csv";
         std::ofstream out(path);
         if (!out) throw std::runtime_error("cannot write " + path);
         out << "date,ts_ns,order_id,side,qty,px\n";
-        for (const DayResult& r : s.results(i)) {
+        for (const DayResult& r : results[i]) {
             for (const Fill& f : r.fills) {
                 out << format_date(r.date) << ',' << f.ts_ns << ',' << f.order_id << ',' << to_string(f.side) << ','
                     << f.qty << ',' << format_price(f.px) << '\n';

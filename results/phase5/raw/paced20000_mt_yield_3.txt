@@ -1,0 +1,90 @@
+data  data/RELIANCE_1m.csv x2 (synthetic copies, 7-day steps): 5250 ticks over 14 day(s), 2026-12-10 to 2027-01-01
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-11    5000/5000      66    1282.89    1283.36    1282.30     -3.7 bp     +4.6 bp
+2026-12-14    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-16    4848/5000      64    1253.84    1254.32    1270.00     -3.8 bp   -127.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-17    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2026-12-18    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+2026-12-24    4848/5000      64    1301.14    1296.58    1317.60    +35.2 bp   -124.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-25    4848/5000      64    1282.72    1283.36    1282.30     -5.0 bp     +3.3 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-28    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-29    4848/5000      64    1276.22    1276.68    1280.20     -3.6 bp    -31.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-30    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2026-12-31    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2027-01-01    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+mean                                                                 +2.0 bp    -40.9 bp
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.55    1283.36    1282.30     +1.5 bp     +9.7 bp
+2026-12-14    5000/5000      66    1282.58    1283.12    1292.10     -4.2 bp    -73.7 bp
+2026-12-15    5000/5000      66    1276.38    1276.68    1280.20     -2.3 bp    -29.8 bp
+2026-12-16    4810/5000      64    1253.19    1254.32    1270.00     -9.0 bp   -132.4 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-17    5000/5000      66    1236.48    1236.54    1239.20     -0.5 bp    -21.9 bp
+2026-12-18    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+2026-12-24    4845/5000      64    1300.95    1296.58    1317.60    +33.7 bp   -126.4 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-25    4830/5000      64    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-28    5000/5000      66    1282.85    1283.12    1292.10     -2.1 bp    -71.6 bp
+2026-12-29    4832/5000      64    1276.39    1276.68    1280.20     -2.3 bp    -29.8 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-30    5000/5000      66    1253.33    1254.32    1270.00     -7.9 bp   -131.3 bp
+2026-12-31    5000/5000      66    1236.48    1236.54    1239.20     -0.5 bp    -21.9 bp
+2027-01-01    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+mean                                                                 +0.0 bp    -33.8 bp
+
+== TWAP vs VWAP on the 13 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -0.2 bp   VWAP +0.0 bp
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume)
+book  trades 2107  shares 133709 (133709 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv
+
+== latency in nanoseconds (one clock read costs ~30 ns)
+stage                       count       p50       p90       p95       p99     p99.9        max
+feed handler                 5250        30        40        51       200       521        701
+strategy                    10125        90       221       260       461      1854     271780
+risk check                   1782       110       391       641      1663      4308       9318
+tick-to-trade                1766   8934211  26280021  30507164  38525334  40463243   40465978
+order round trip             1766    715546   7890057   8584953  12995844  13058326   13060240
+queue md -> feed             5250     13346   7509746  14995675  24854817  27773523   28020294
+queue feed -> strategy       5250     15881    227157    248760    455950    657062     660438
+queue strategy -> oms        5250    927007  12300589  26179024  32065393  38733261   38943111
+oms enqueue                  1766       160       451       661      1262     15169      16672
+tick-to-enqueue              1766   5674057  24570251  27992760  36287860  38249225   38253934
+queue oms -> gateway        11946    283433   7760404   8321549  12714034  12741398   35050223
+gateway send                 1766       210       551       812      1954     20801     274956
+queue gateway -> oms         3873     72422    607565    701318   1064175   5476189    5476811
+written: results/latency.csv
+
+== threads (--threads mt, wait yield, ring capacity 1024, lockstep off)
+thread       cpu   pinned     cpu ms    wall ms   busy
+md-rx        any        -      160.3      263.6    61%
+feed         any        -       92.9      264.0    35%
+strategy     any        -       93.3      264.7    35%
+oms          any        -      129.3      269.5    48%
+gateway      any        -       89.1      269.7    33%
+ring                  cap   messages  full (wait) high-water     sleeps   wake-ups
+md -> feed           1024       5251            0        558          0          0
+feed -> strategy     1024       5279            0        562          0          0
+strategy -> oms      1024       5279            0        782          0          0
+oms -> gateway       1024      11946            0        879          0          0
+gateway -> oms       1024       3873            0        281          0          0
+(sleeps / wake-ups: Block policy only; oms sleeps on one doorbell for both of its rings)
+late reports for closed pipelines 0  events taken while the command ring was full 0  position-view reads retried 2
+
+== perf (--threads mt)
+throughput  5250 ticks in 269.9 ms = 19449 ticks/s
+cpu         user 219.1 ms + sys 354.7 ms = 2.13 cores busy on average

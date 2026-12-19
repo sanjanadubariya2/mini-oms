@@ -1,0 +1,75 @@
+data  udp 127.0.0.1:30001,127.0.0.1:30002: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2628 B 2628  duplicates 2620  arrived early 0  lost 0  bad 0  end-of-session received
+orders  tcp 127.0.0.1:31001, one session per pipeline, logon + heartbeat 500 ms
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      67    1298.41    1296.58    1317.60    +14.1 bp   -145.6 bp
+2026-12-11    1560/5000      65    1283.70    1283.36    1282.30     +2.6 bp    +10.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-14    4460/5000      70    1279.36    1283.12    1292.10    -29.3 bp    -98.6 bp
+2026-12-15    5000/5000      68    1275.29    1276.68    1280.20    -10.9 bp    -38.4 bp
+2026-12-16    5000/5000      68    1247.19    1254.32    1270.00    -56.8 bp   -179.6 bp
+2026-12-17    5000/5000      71    1243.73    1236.54    1239.20    +58.1 bp    +36.6 bp
+2026-12-18    5000/5000      66    1255.89    1253.60    1242.00    +18.3 bp   +111.8 bp
+mean                                                                 -0.6 bp    -43.3 bp
+late fills: 312 of 475 orders filled on a later tick than the one they were decided on
+partial fills: 128 of 475 orders ran out of book liquidity; 9751 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11     821/5000      65    1283.92    1283.36    1282.30     +4.4 bp    +12.6 bp
+            ^ 3 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-14    3563/5000      72    1280.19    1283.12    1292.10    -22.8 bp    -92.2 bp
+2026-12-15    5000/5000      70    1275.57    1276.68    1280.20     -8.7 bp    -36.2 bp
+2026-12-16    4540/5000      72    1248.15    1254.32    1270.00    -49.2 bp   -172.0 bp
+2026-12-17    5000/5000      71    1244.87    1236.54    1239.20    +67.4 bp    +45.8 bp
+2026-12-18    5000/5000      66    1255.87    1253.60    1242.00    +18.1 bp   +111.7 bp
+mean                                                                 +1.5 bp    -21.7 bp
+late fills: 186 of 416 orders filled on a later tick than the one they were decided on
+partial fills: 201 of 416 orders ran out of book liquidity; 17004 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -3.0 bp   VWAP +1.5 bp
+
+order links  outages 0  reconciled 0  halted 0  status requests 0
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv
+
+== latency in nanoseconds (one clock read costs ~30 ns)
+stage                       count       p50       p90       p95       p99     p99.9        max
+feed handler                 2625        30        80       120       300       822      25009
+strategy                     4875        90       230       381       882      1733     146076
+risk check                    896       111       721      1042      2104    417336     417336
+tick-to-trade                 891   6779588  35842931  35957605  42049034  42068121   42068121
+order round trip              891    797709   2869070   2937783   6683586   6702072    6702072
+queue md -> feed             5246     32468   1107229   2637837   7630387   8067405    8234032
+queue feed -> strategy       2625     15140    120586    206393    515498    518153    1477349
+queue strategy -> oms        2625     43555   7976463  12417315  15803284  16787940   16788000
+oms enqueue                   891       190       722       912      1943     84475      84475
+tick-to-enqueue               891   5442234  33734008  33787323  41837150  41843171   41843171
+queue oms -> gateway          918    309149   2142830   2297111   6097300   6140896    6140896
+gateway send                  891      8637     58515     72572    170193    443146     443146
+queue gateway -> oms         1986       972     67212    181410    613770   5746404    7823234
+written: results/latency.csv
+
+== threads (--threads mt, wait yield, ring capacity 1024, lockstep off)
+thread       cpu   pinned     cpu ms    wall ms   busy
+md-rx        any        -      566.3      772.9    73%
+feed         any        -      359.6      773.1    47%
+strategy     any        -      453.6      773.5    59%
+oms          any        -      599.2      774.1    77%
+gateway      any        -      394.9      774.2    51%
+ring                  cap   messages  full (wait) high-water     sleeps   wake-ups
+md -> feed           1024       5256            0        194          0          0
+feed -> strategy     1024       2640            0        308          0          0
+strategy -> oms      1024       2640            0        246          0          0
+oms -> gateway       1024        918            0        127          0          0
+gateway -> oms       1024       1986            0        171          0          0
+(sleeps / wake-ups: Block policy only; oms sleeps on one doorbell for both of its rings)
+late reports for closed pipelines 0  events taken while the command ring was full 0  position-view reads retried 5
+
+== perf (--threads mt)
+throughput  2625 ticks in 774.6 ms = 3389 ticks/s
+cpu         user 378.6 ms + sys 2026.3 ms = 3.10 cores busy on average

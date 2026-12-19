@@ -119,6 +119,21 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
         lat->record(Stage::Strategy, decided - feed_done);
     }
     if (!intent) return;
+    act_on(*intent, m, feed_.data_stale(), rx_ns > 0 ? rx_ns : entry, decided);
+}
+
+void Pipeline::on_decided(const Tick& t, const MarketState* m, bool stale, const OrderIntent* intent,
+                          std::int64_t t0_ns) {
+    gateway_->on_market_tick(t);
+    deliver_reports();
+    if (!m || !intent) return;
+    act_on(*intent, *m, stale, t0_ns, latency_ ? mono_ns() : 0);
+}
+
+void Pipeline::act_on(const OrderIntent& intent, const MarketState& m, bool stale, std::int64_t t0_ns,
+                      std::int64_t decided) {
+    LatencyRecorder* const lat = latency_;
+    const auto now = [lat] { return lat ? mono_ns() : 0; };
     ++intents_;
     if (phase_ != LinkPhase::Live) {  // nothing new while live orders may be uncertain
         ++held_intents_;
@@ -127,20 +142,20 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
 
     // Check and reserve in one call: the reservation exists before the order is sent.
     const bool was_killed = risk_->killed();
-    const RiskDecision d = risk_->check_and_reserve(*intent, parent_, m, feed_.data_stale(), m.ts_ns);
+    const RiskDecision d = risk_->check_and_reserve(intent, parent_, m, stale, m.ts_ns);
     const bool pass = d.result == RiskResult::Pass;
     if (!pass) ++risk_refusals_;
     const std::int64_t checked = now();
     if (lat) lat->record(Stage::Risk, checked - decided);
 
     if (pass) {
-        execution_.send(*intent, m.ts_ns);
+        execution_.send(intent, m.ts_ns);
         reservations_.push_back(d.id);  // indexed by order id, like sent_ns_
         const std::int64_t sent = now();
         sent_ns_.push_back(checked);  // indexed by order id; round trip starts when the order goes to Execution
         if (lat) {
-            lat->record(Stage::Send, sent - checked);
-            lat->record(Stage::TickToTrade, sent - (rx_ns > 0 ? rx_ns : entry));
+            lat->record(send_stage_, sent - checked);
+            lat->record(t2t_stage_, sent - t0_ns);
         }
         deliver_reports();
     }

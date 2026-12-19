@@ -16,6 +16,9 @@ add_library(oms_core
   src/feed_handler.cpp
   src/strategy.cpp
   src/risk.cpp
+  src/threading.cpp
+  src/thread_gateway.cpp
+  src/threaded_session.cpp
   src/execution.cpp
   src/oms.cpp
   src/exchange_sim.cpp
@@ -44,7 +47,10 @@ target_link_libraries(oms_core PUBLIC Threads::Threads)
 # -DOMS_TSAN=ON: build everything with ThreadSanitizer (data-race checking of the threaded tests)
 option(OMS_TSAN "Build with ThreadSanitizer" OFF)
 if(OMS_TSAN)
-  target_compile_options(oms_core PUBLIC -fsanitize=thread)
+  # -Wno-tsan: GCC's TSAN does not model std::atomic_thread_fence and says so once per use.
+  # The two fenced places (SeqLock, Doorbell) guard only atomic words, so there is no plain
+  # memory TSAN could misjudge; their logic is checked by their own tests (see BASELINE/phase5).
+  target_compile_options(oms_core PUBLIC -fsanitize=thread -Wno-tsan)
   target_link_options(oms_core PUBLIC -fsanitize=thread)
 endif()
 
@@ -58,7 +64,7 @@ target_link_libraries(exchange PRIVATE oms_core)
 
 # One executable per test file: tests/test_<name>.cpp
 enable_testing()
-foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp order_protocol tcp latency hot_path order_book matching_engine order_lifecycle session_recovery journal md_recovery)
+foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp order_protocol tcp latency hot_path order_book matching_engine order_lifecycle session_recovery journal md_recovery spsc_ring threaded)
   add_executable(test_${name} tests/test_${name}.cpp)
   target_link_libraries(test_${name} PRIVATE oms_core)
   add_test(NAME ${name} COMMAND test_${name})
@@ -71,3 +77,5 @@ add_executable(bench_recovery bench/bench_recovery.cpp)
 target_link_libraries(bench_recovery PRIVATE oms_core)
 add_executable(bench_risk bench/bench_risk.cpp)
 target_link_libraries(bench_risk PRIVATE oms_core)
+add_executable(bench_spsc bench/bench_spsc.cpp)
+target_link_libraries(bench_spsc PRIVATE oms_core)

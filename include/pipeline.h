@@ -78,6 +78,18 @@ public:
 
     // rx_ns: when the tick was read off the network (mono_ns), 0 if unknown.
     void on_tick(const Tick& t, std::int64_t rx_ns = 0);
+    // Phase 5, multithreaded mode: the feed handler and the strategy ran on other threads; this
+    // is the rest of on_tick (gateway sees the tick, reports, risk, execution). m: the feed
+    // handler's state, nullptr if it dropped the tick. intent: the strategy's decision (nullptr =
+    // none). stale: the feed's stale flag. t0_ns: where tick-to-trade starts (packet read).
+    // This pipeline's own FeedHandler and Strategy are not used.
+    void on_decided(const Tick& t, const MarketState* m, bool stale, const OrderIntent* intent, std::int64_t t0_ns);
+    // Multithreaded mode: the gateway is a queue to the gateway thread, so "send" here ends when
+    // the order is queued. Records those times under these stages instead of Send / TickToTrade.
+    void set_send_stages(Stage send, Stage tick_to_send) {
+        send_stage_ = send;
+        t2t_stage_ = tick_to_send;
+    }
     void run(const std::vector<Tick>& ticks);
 
     // Cancel / replace a live order (Phase 2). False if the OMS refuses (not live, another
@@ -123,6 +135,9 @@ public:
 
 private:
     void deliver_reports();
+    // Intent -> risk -> execution, shared by on_tick and on_decided. decided_ns: when the
+    // strategy finished (latency only).
+    void act_on(const OrderIntent& intent, const MarketState& m, bool stale, std::int64_t t0_ns, std::int64_t decided_ns);
     void sync_risk(OrderId id);  // hands the OMS's view of order `id` to risk
     void check_connection();
     void enter_outage();
@@ -140,6 +155,8 @@ private:
     ParentId                      parent_ = 0;
 
     LatencyRecorder*          latency_ = nullptr;
+    Stage                     send_stage_ = Stage::Send;
+    Stage                     t2t_stage_ = Stage::TickToTrade;
     std::vector<std::int64_t> sent_ns_;  // sent_ns_[id - 1]: when order id went to Execution
 
     std::uint64_t intents_ = 0;

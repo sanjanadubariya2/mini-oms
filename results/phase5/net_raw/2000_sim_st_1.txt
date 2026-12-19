@@ -1,0 +1,49 @@
+data  udp 127.0.0.1:30001,127.0.0.1:30002: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2628 B 2628  duplicates 2625  arrived early 0  lost 0  bad 0  end-of-session received
+orders  tcp 127.0.0.1:31001, one session per pipeline, logon + heartbeat 500 ms
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.48    1296.58    1317.60    +30.1 bp   -129.9 bp
+2026-12-11    5000/5000      66    1282.95    1283.36    1282.30     -3.2 bp     +5.1 bp
+2026-12-14    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.20    1276.68    1280.20     -3.8 bp    -31.2 bp
+2026-12-16    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2026-12-17    5000/5000      66    1236.00    1236.54    1239.20     -4.4 bp    -25.8 bp
+2026-12-18    5000/5000      66    1253.66    1253.60    1242.00     +0.5 bp    +93.9 bp
+mean                                                                 +1.7 bp    -41.2 bp
+late fills: 19 of 462 orders filled on a later tick than the one they were decided on
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.82    1283.36    1282.30     +3.6 bp    +11.9 bp
+2026-12-14    5000/5000      66    1282.59    1283.12    1292.10     -4.1 bp    -73.6 bp
+2026-12-15    5000/5000      66    1276.44    1276.68    1280.20     -1.9 bp    -29.4 bp
+2026-12-16    5000/5000      66    1253.01    1254.32    1270.00    -10.4 bp   -133.8 bp
+2026-12-17    5000/5000      66    1236.46    1236.54    1239.20     -0.6 bp    -22.1 bp
+2026-12-18    5000/5000      66    1253.45    1253.60    1242.00     -1.2 bp    +92.2 bp
+mean                                                                 -2.5 bp    -25.8 bp
+late fills: 16 of 396 orders filled on a later tick than the one they were decided on
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -3.0 bp   VWAP -2.5 bp
+
+order links  outages 0  reconciled 0  halted 0  status requests 0
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv
+
+== latency in nanoseconds (one clock read costs ~30 ns)
+stage                       count       p50       p90       p95       p99     p99.9        max
+md receive -> pipeline       4875      6182     37292     66309    303884   3320736    4882285
+feed handler                 4875        80       220       291       460      1073      18336
+strategy                     4875       291       572       701      1052     22103     148430
+risk check                    858      1413      2625      3026      4028     71620      71620
+order send                    858     35920     73303     85316    126897    543501     543501
+tick-to-trade                 858     67712    126066    154853    282573    643728     643728
+order round trip              858     93273    158810    194550    446422   1250493    1250493
+written: results/latency.csv
+
+== perf (--threads st)
+throughput  2625 ticks in 1819.6 ms = 1443 ticks/s
+cpu         user 17.3 ms + sys 103.3 ms = 0.07 cores busy on average

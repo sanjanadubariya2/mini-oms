@@ -1,0 +1,136 @@
+# bench_spsc, Release build, 2026-12-19T15:16:44+00:00, 4 vCPUs, load: 3.03 5.37 6.48
+### run 1, cpus none
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus -1,-1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       48.3
+  SpscRing, fields packed together (8)                22.8   (0.47x of padded)
+  mutex + std::deque                                   6.9   (0.14x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          210       300      114571
+  SpscRing, yield         641      1273     2487161
+  SpscRing, block       28107    119080     4636741
+  mutex queue, spin       972      2244      431681
+
+seqlock (48-byte view)   store 8.0 ns   load 2.2 ns   contended load 22.6 ns   retries 0.011 per load   torn reads 0
+### run 2, cpus none
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus -1,-1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       50.3
+  SpscRing, fields packed together (8)                19.1   (0.38x of padded)
+  mutex + std::deque                                   5.8   (0.12x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          201       261      413038
+  SpscRing, yield         701      1532     2266816
+  SpscRing, block        7373    127959     6976860
+  mutex queue, spin       922      2565    14007331
+
+seqlock (48-byte view)   store 9.8 ns   load 2.9 ns   contended load 33.1 ns   retries 0.005 per load   torn reads 0
+### run 3, cpus none
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus -1,-1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       44.7
+  SpscRing, fields packed together (8)                23.0   (0.51x of padded)
+  mutex + std::deque                                   6.9   (0.15x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          201       331      109314
+  SpscRing, yield         611      1252      328426
+  SpscRing, block       28889    134817     3184757
+  mutex queue, spin      1052      2876    40420529
+
+seqlock (48-byte view)   store 8.7 ns   load 2.2 ns   contended load 23.0 ns   retries 0.003 per load   torn reads 0
+### run 1, cpus 0,1
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus 0,1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       73.3
+  SpscRing, fields packed together (8)                28.7   (0.39x of padded)
+  mutex + std::deque                                   6.0   (0.08x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          210       280      888958
+  SpscRing, yield         651      1393      318278
+  SpscRing, block       28458    104332     6222367
+  mutex queue, spin       901      2165     8688423
+
+seqlock (48-byte view)   store 8.9 ns   load 2.9 ns   contended load 20.0 ns   retries 0.009 per load   torn reads 0
+### run 2, cpus 0,1
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus 0,1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       61.5
+  SpscRing, fields packed together (8)                22.4   (0.37x of padded)
+  mutex + std::deque                                   6.1   (0.10x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          220       300      239223
+  SpscRing, yield         632      1312      276608
+  SpscRing, block       31614    147558     6041777
+  mutex queue, spin       942      2164     8292956
+
+seqlock (48-byte view)   store 9.2 ns   load 2.7 ns   contended load 23.8 ns   retries 0.003 per load   torn reads 0
+### run 3, cpus 0,1
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus 0,1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       55.2
+  SpscRing, fields packed together (8)                24.5   (0.44x of padded)
+  mutex + std::deque                                   5.7   (0.10x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          190       270       77627
+  SpscRing, yield         601      1153     1297255
+  SpscRing, block       28948    113098     3459414
+  mutex queue, spin       912      2124     2486031
+
+seqlock (48-byte view)   store 8.2 ns   load 2.6 ns   contended load 20.9 ns   retries 0.003 per load   torn reads 0
+### run 1, cpus 0,2
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus 0,2 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       55.1
+  SpscRing, fields packed together (8)                25.0   (0.45x of padded)
+  mutex + std::deque                                   5.4   (0.10x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          220       281      391249
+  SpscRing, yield         641      1312     3646992
+  SpscRing, block       29299    239212    20969491
+  mutex queue, spin       942      2144      621172
+
+seqlock (48-byte view)   store 8.8 ns   load 2.7 ns   contended load 24.6 ns   retries 0.020 per load   torn reads 0
+### run 2, cpus 0,2
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus 0,2 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       48.6
+  SpscRing, fields packed together (8)                22.8   (0.47x of padded)
+  mutex + std::deque                                   7.2   (0.15x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          230       290      403183
+  SpscRing, yield         632      1323     2722377
+  SpscRing, block       32154    154700     5935702
+  mutex queue, spin       922      2204     1162427
+
+seqlock (48-byte view)   store 10.0 ns   load 3.5 ns   contended load 21.8 ns   retries 0.008 per load   torn reads 0
+### run 3, cpus 0,2
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus 0,2 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       66.0
+  SpscRing, fields packed together (8)                29.2   (0.44x of padded)
+  mutex + std::deque                                   7.0   (0.11x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          220       280      258788
+  SpscRing, yield         611      1273      127625
+  SpscRing, block       30071    123017     5702032
+  mutex queue, spin       912      2185     2958762
+
+seqlock (48-byte view)   store 8.1 ns   load 2.4 ns   contended load 20.9 ns   retries 0.003 per load   torn reads 0

@@ -1,0 +1,82 @@
+data  data/RELIANCE_1m.csv x2 (synthetic copies, 7-day steps): 5250 ticks over 14 day(s), 2026-12-10 to 2027-01-01
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-11    5000/5000      66    1282.89    1283.36    1282.30     -3.7 bp     +4.6 bp
+2026-12-14    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-16    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2026-12-17    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2026-12-18    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+2026-12-24    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-25    5000/5000      66    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+2026-12-28    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-29    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-30    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2026-12-31    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2027-01-01    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+mean                                                                 +1.5 bp    -41.3 bp
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.55    1283.36    1282.30     +1.5 bp     +9.7 bp
+2026-12-14    5000/5000      66    1282.58    1283.12    1292.10     -4.2 bp    -73.7 bp
+2026-12-15    5000/5000      66    1276.38    1276.68    1280.20     -2.3 bp    -29.8 bp
+2026-12-16    5000/5000      66    1253.01    1254.32    1270.00    -10.4 bp   -133.8 bp
+2026-12-17    5000/5000      66    1236.48    1236.54    1239.20     -0.5 bp    -21.9 bp
+2026-12-18    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+2026-12-24    5000/5000      66    1300.27    1296.58    1317.60    +28.5 bp   -131.5 bp
+2026-12-25    5000/5000      66    1283.09    1283.36    1282.30     -2.1 bp     +6.2 bp
+2026-12-28    5000/5000      66    1282.85    1283.12    1292.10     -2.1 bp    -71.6 bp
+2026-12-29    5000/5000      66    1276.27    1276.68    1280.20     -3.2 bp    -30.7 bp
+2026-12-30    5000/5000      66    1253.33    1254.32    1270.00     -7.9 bp   -131.3 bp
+2026-12-31    5000/5000      66    1236.48    1236.54    1239.20     -0.5 bp    -21.9 bp
+2027-01-01    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+mean                                                                 -0.4 bp    -34.3 bp
+
+== TWAP vs VWAP on the 13 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -0.6 bp   VWAP -0.4 bp
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume)
+book  trades 2125  shares 135000 (135000 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv
+
+== latency in nanoseconds (one clock read costs ~30 ns)
+stage                       count       p50       p90       p95       p99     p99.9        max
+feed handler                 5250        70       270       361       601      3346    3428641
+strategy                    10125       160       631       822      1322     18496     281773
+risk check                   1782       892      2104      2455      3627     32543      83655
+tick-to-trade                1782    358308   7943623  11017947  30375755  47007785   47010059
+order round trip             1782     11593   6939804   8002760  20970193  44272359   44275385
+queue md -> feed             5250      1493    721030   2382934   6332323  23541612   35139829
+queue feed -> strategy       5250      1443   1057665   2899608   5123100  18012370   23581105
+queue strategy -> oms        5250      1262   1958291   4006821  16541189  22200817   22410734
+oms enqueue                  1782       761      1283      1473      2034     39852      49161
+tick-to-enqueue              1782     30840   4960919   8728633  24769274  44757731   44760116
+queue oms -> gateway        11962      7495   3974652   4021390  13035426  40298865   40301670
+gateway send                 1782       812      2625      3046      4869    101108    1029460
+queue gateway -> oms         3907       762   3959968   3985870   4022049  21860730   21861061
+written: results/latency.csv
+
+== threads (--threads mt, wait spin, ring capacity 1024, lockstep off)
+thread       cpu   pinned     cpu ms    wall ms   busy
+md-rx        any        -      216.9     5250.0     4%
+feed         any        -     4268.8     5255.1    81%
+strategy     any        -     4142.2     5255.2    79%
+oms          any        -     4308.2     5255.7    82%
+gateway      any        -     4042.1     5255.7    77%
+ring                  cap   messages  full (wait) high-water     sleeps   wake-ups
+md -> feed           1024       5251            0         32          0          0
+feed -> strategy     1024       5279            0         33          0          0
+strategy -> oms      1024       5279            0         41          0          0
+oms -> gateway       1024      11962            0        122          0          0
+gateway -> oms       1024       3907            0         41          0          0
+(sleeps / wake-ups: Block policy only; oms sleeps on one doorbell for both of its rings)
+late reports for closed pipelines 0  events taken while the command ring was full 0  position-view reads retried 3
+
+== perf (--threads mt)
+throughput  5250 ticks in 5256.2 ms = 999 ticks/s
+cpu         user 16758.3 ms + sys 229.2 ms = 3.23 cores busy on average

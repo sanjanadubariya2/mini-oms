@@ -23,7 +23,7 @@ ln -s "$ROOT/data" "$RUN/data"; mkdir -p "$RUN/results"; cd "$RUN"
       bin=$W/b/mini_oms; [ $b = worktree ] && bin=$ROOT/build/mini_oms
       for m in touch book; do
         "$bin" --fill-model $m --latency 2>/dev/null | awk -v i="$i" -v b="$b" -v m="$m" \
-          '/^risk check/{r50=$4; r99=$6} /^tick-to-trade/{t50=$3; t99=$5} END{print i","b","m","t50","t99","r50","r99}'
+          '/^stage /{for(k=1;k<=NF;k++) c[$k]=k} /^risk check/{r50=$(c["p50"]+1); r99=$(c["p99"]+1)} /^tick-to-trade/{t50=$(c["p50"]); t99=$(c["p99"])} END{print i","b","m","t50","t99","r50","r99}'
       done
     done
   done

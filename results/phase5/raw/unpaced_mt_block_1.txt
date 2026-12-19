@@ -1,0 +1,226 @@
+data  data/RELIANCE_1m.csv x8 (synthetic copies, 7-day steps): 21000 ticks over 56 day(s), 2026-12-10 to 2027-03-26
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-11    5000/5000      66    1282.89    1283.36    1282.30     -3.7 bp     +4.6 bp
+2026-12-14    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-16    4848/5000      64    1253.84    1254.32    1270.00     -3.8 bp   -127.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-17    4848/5000      64    1235.98    1236.54    1239.20     -4.5 bp    -26.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-18    4848/5000      64    1253.58    1253.60    1242.00     -0.2 bp    +93.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-24    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-25    4848/5000      64    1282.72    1283.36    1282.30     -5.0 bp     +3.3 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-28    4848/5000      64    1282.91    1283.12    1292.10     -1.6 bp    -71.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-29    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-30    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2026-12-31    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2027-01-01    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+2027-01-07    4848/5000      64    1301.14    1296.58    1317.60    +35.2 bp   -124.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-08    5000/5000      66    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+2027-01-11    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2027-01-12    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2027-01-13    4848/5000      64    1253.84    1254.32    1270.00     -3.8 bp   -127.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-14    4848/5000      64    1235.98    1236.54    1239.20     -4.5 bp    -26.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-15    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+2027-01-21    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2027-01-22    4848/5000      64    1282.72    1283.36    1282.30     -5.0 bp     +3.3 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-25    4848/5000      64    1282.90    1283.12    1292.10     -1.7 bp    -71.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-26    4848/5000      64    1276.22    1276.68    1280.20     -3.6 bp    -31.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-27    4848/5000      64    1253.84    1254.32    1270.00     -3.8 bp   -127.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-28       0/5000      64          -    1236.54    1239.20    no fills    no fills
+            ^ 2 risk rejects, 0 OMS anomalies, 64 orders unanswered at day end; left out of the mean
+2027-01-29    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+2027-02-04    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2027-02-05    5000/5000      66    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+2027-02-08    4848/5000      64    1282.90    1283.12    1292.10     -1.7 bp    -71.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-09    4848/5000      64    1276.22    1276.68    1280.20     -3.6 bp    -31.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-10    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2027-02-11    4848/5000      64    1235.99    1236.54    1239.20     -4.4 bp    -25.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-12    4848/5000      64    1253.58    1253.60    1242.00     -0.2 bp    +93.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-18    4848/5000      64    1301.14    1296.58    1317.60    +35.2 bp   -124.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-19    5000/5000      66    1282.89    1283.36    1282.30     -3.7 bp     +4.6 bp
+2027-02-22    4848/5000      64    1282.90    1283.12    1292.10     -1.7 bp    -71.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-23    4848/5000      64    1276.22    1276.68    1280.20     -3.6 bp    -31.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-24    4848/5000      64    1253.84    1254.32    1270.00     -3.8 bp   -127.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-25    4848/5000      64    1235.99    1236.54    1239.20     -4.4 bp    -25.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-26    4848/5000      64    1253.58    1253.60    1242.00     -0.2 bp    +93.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-04    4848/5000      64    1301.14    1296.58    1317.60    +35.2 bp   -124.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-05    4848/5000      64    1282.72    1283.36    1282.30     -5.0 bp     +3.3 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-08    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2027-03-09    4848/5000      64    1276.23    1276.68    1280.20     -3.5 bp    -31.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-10    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2027-03-11    4848/5000      64    1235.99    1236.54    1239.20     -4.4 bp    -25.9 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-12    4848/5000      64    1253.58    1253.60    1242.00     -0.2 bp    +93.2 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-18    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2027-03-19    4848/5000      64    1282.72    1283.36    1282.30     -5.0 bp     +3.3 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-22    4848/5000      64    1282.91    1283.12    1292.10     -1.6 bp    -71.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-23    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2027-03-24    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2027-03-25    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2027-03-26    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+mean                                                                 +2.0 bp    -41.3 bp
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.55    1283.36    1282.30     +1.5 bp     +9.7 bp
+2026-12-14    5000/5000      66    1282.58    1283.12    1292.10     -4.2 bp    -73.7 bp
+2026-12-15    5000/5000      66    1276.38    1276.68    1280.20     -2.3 bp    -29.8 bp
+2026-12-16    4810/5000      64    1253.19    1254.32    1270.00     -9.0 bp   -132.4 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-17    4824/5000      64    1236.46    1236.54    1239.20     -0.6 bp    -22.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-18    4869/5000      64    1253.39    1253.60    1242.00     -1.7 bp    +91.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-24    5000/5000      66    1300.27    1296.58    1317.60    +28.5 bp   -131.5 bp
+2026-12-25    4830/5000      64    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-28    4849/5000      64    1282.92    1283.12    1292.10     -1.6 bp    -71.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-29    5000/5000      66    1276.27    1276.68    1280.20     -3.2 bp    -30.7 bp
+2026-12-30    5000/5000      66    1253.33    1254.32    1270.00     -7.9 bp   -131.3 bp
+2026-12-31    5000/5000      66    1236.48    1236.54    1239.20     -0.5 bp    -21.9 bp
+2027-01-01    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+2027-01-07    4845/5000      64    1300.94    1296.58    1317.60    +33.6 bp   -126.4 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-08    5000/5000      66    1283.09    1283.36    1282.30     -2.1 bp     +6.2 bp
+2027-01-11    5000/5000      66    1282.86    1283.12    1292.10     -2.0 bp    -71.5 bp
+2027-01-12    5000/5000      66    1276.27    1276.68    1280.20     -3.2 bp    -30.7 bp
+2027-01-13    4804/5000      64    1253.54    1254.32    1270.00     -6.2 bp   -129.6 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-14    4824/5000      64    1236.46    1236.54    1239.20     -0.6 bp    -22.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-15    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+2027-01-21    5000/5000      66    1300.27    1296.58    1317.60    +28.5 bp   -131.5 bp
+2027-01-22    4830/5000      64    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-25    4849/5000      64    1282.92    1283.12    1292.10     -1.6 bp    -71.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-26    4832/5000      64    1276.39    1276.68    1280.20     -2.3 bp    -29.8 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-27    4804/5000      64    1253.54    1254.32    1270.00     -6.2 bp   -129.6 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-01-28       0/5000      64          -    1236.54    1239.20    no fills    no fills
+            ^ 2 risk rejects, 0 OMS anomalies, 64 orders unanswered at day end; left out of the mean
+2027-01-29    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+2027-02-04    5000/5000      66    1300.27    1296.58    1317.60    +28.5 bp   -131.5 bp
+2027-02-05    5000/5000      66    1283.09    1283.36    1282.30     -2.1 bp     +6.2 bp
+2027-02-08    4849/5000      64    1282.92    1283.12    1292.10     -1.6 bp    -71.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-09    4832/5000      64    1276.39    1276.68    1280.20     -2.3 bp    -29.8 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-10    5000/5000      66    1253.33    1254.32    1270.00     -7.9 bp   -131.3 bp
+2027-02-11    4824/5000      64    1236.46    1236.54    1239.20     -0.6 bp    -22.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-12    4869/5000      64    1253.39    1253.60    1242.00     -1.7 bp    +91.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-18    4845/5000      64    1300.95    1296.58    1317.60    +33.7 bp   -126.4 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-19    5000/5000      66    1283.09    1283.36    1282.30     -2.1 bp     +6.2 bp
+2027-02-22    4849/5000      64    1282.93    1283.12    1292.10     -1.5 bp    -71.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-23    4832/5000      64    1276.39    1276.68    1280.20     -2.3 bp    -29.8 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-24    4804/5000      64    1253.54    1254.32    1270.00     -6.2 bp   -129.6 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-25    4824/5000      64    1236.46    1236.54    1239.20     -0.6 bp    -22.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-02-26    4869/5000      64    1253.39    1253.60    1242.00     -1.7 bp    +91.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-04    4845/5000      64    1300.94    1296.58    1317.60    +33.6 bp   -126.4 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-05    4830/5000      64    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-08    5000/5000      66    1282.86    1283.12    1292.10     -2.0 bp    -71.5 bp
+2027-03-09    4832/5000      64    1276.39    1276.68    1280.20     -2.3 bp    -29.8 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-10    5000/5000      66    1253.33    1254.32    1270.00     -7.9 bp   -131.3 bp
+2027-03-11    4824/5000      64    1236.46    1236.54    1239.20     -0.6 bp    -22.1 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-12    4869/5000      64    1253.39    1253.60    1242.00     -1.7 bp    +91.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-18    5000/5000      66    1300.27    1296.58    1317.60    +28.5 bp   -131.5 bp
+2027-03-19    4830/5000      64    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-22    4849/5000      64    1282.92    1283.12    1292.10     -1.6 bp    -71.0 bp
+            ^ 2 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2027-03-23    5000/5000      66    1276.27    1276.68    1280.20     -3.2 bp    -30.7 bp
+2027-03-24    5000/5000      66    1253.33    1254.32    1270.00     -7.9 bp   -131.3 bp
+2027-03-25    5000/5000      66    1236.48    1236.54    1239.20     -0.5 bp    -21.9 bp
+2027-03-26    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+mean                                                                 +1.6 bp    -39.6 bp
+
+== TWAP vs VWAP on the 54 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP +1.5 bp   VWAP +1.6 bp
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume)
+book  trades 8550  shares 545510 (545510 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv
+
+== latency in nanoseconds (one clock read costs ~30 ns)
+stage                       count       p50       p90       p95       p99     p99.9        max
+feed handler                21000        30        41        50        81       350      11793
+strategy                    41625       160       270       350       591      2736     146015
+risk check                   7326        90       201       271       721      2084    1173438
+tick-to-trade                7206  27999364  37923768  39352374  40973796  42747891   42768652
+order round trip             7078    859527   1363539   1518542   1928441   2188137    2251551
+queue md -> feed            21000   9419921  14111800  14847535  15247195  15619320   15621785
+queue feed -> strategy      21000   8850230  14006130  14740902  15230653  15291691   15295969
+queue strategy -> oms       21000   8849398  14020833  14719305  15282548  15494437   15509937
+oms enqueue                  7206       721      1072      1473      9449     29568     417173
+tick-to-enqueue              7206  27665462  37217291  38724609  40239084  41981777   42015773
+queue oms -> gateway        49054    580192    845368   1000702   1278252   1550334    3247313
+gateway send                 7206       181       471       632      1353      6092      21583
+queue gateway -> oms        15756    221072    560924    709132   1910376   2138781    2155223
+written: results/latency.csv
+
+== threads (--threads mt, wait block, ring capacity 1024, lockstep off)
+thread       cpu   pinned     cpu ms    wall ms   busy
+md-rx        any        -       31.8      178.3    18%
+feed         any        -       49.1      182.2    27%
+strategy     any        -       58.2      186.0    31%
+oms          any        -      126.3      187.7    67%
+gateway      any        -       50.5      187.8    27%
+ring                  cap   messages  full (wait) high-water     sleeps   wake-ups
+md -> feed           1024      21001        14549       1024          0          0
+feed -> strategy     1024      21113        17259       1024          9        133
+strategy -> oms      1024      21113        45224       1024        242      13674
+oms -> gateway       1024      49054            0        910       2498      43577
+gateway -> oms       1024      15756            0        296        242      13674
+(sleeps / wake-ups: Block policy only; oms sleeps on one doorbell for both of its rings)
+late reports for closed pipelines 280  events taken while the command ring was full 0  position-view reads retried 195
+
+== perf (--threads mt)
+throughput  21000 ticks in 188.1 ms = 111620 ticks/s
+cpu         user 81.3 ms + sys 554.6 ms = 3.38 cores busy on average

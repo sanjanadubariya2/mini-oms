@@ -10,7 +10,8 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 2 | Order lifecycle: states, cancel/replace, protocol v3 | **done** | 2026-12-19 |
 | 3 | Market-data and order-session recovery, journal, protocol v4 | **done** | 2026-12-19 |
 | 4 | Pre-trade risk engine: limits, reservations, kill switch, decision log | **done** | 2026-12-19 |
-| 5+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| 5 | Optional multithreaded pipeline: SPSC rings, wait policies, lockstep, metrics | **done** | 2026-12-19 |
+| 6+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -449,14 +450,110 @@ running, high load average: comparisons are paired, absolute numbers are not.
 - Peak worst-case exposure is observability only; it costs ~10–30 ns and is not a control.
 - Cost: risk stage +70–80 ns at p50, about +25% tick-to-trade on the touch model.
 
+## Phase 5: optional multithreaded pipeline (done)
+
+**Problem.** Every stage of the trading side ran on one thread, so a tick could not be decoded while the previous
+one was in risk, and nothing showed what a threaded design would cost or gain. The assignment: an optional
+multithreaded mode with clear thread ownership and SPSC rings, the single-threaded mode kept as the baseline, and a
+measured comparison that does not assume threads are faster.
+
+**Assessment of the previous implementation.** Reusable as is: `Pipeline`, `RiskEngine`, `OMS`, the gateways, the
+matching engine and the feed handler are single-owner objects with no hidden globals, so each can move to one thread
+unchanged. Needed refactoring: `MdReceiver` mixed socket reading with arbitration and recovery (split into
+`MdReceiver` + `MdSequencer`, so they can sit on different threads); `AlgoSession` mixed day planning with running
+pipelines (`plan_run`, `prepare_pipeline`, `close_run`, `DayBook` extracted so both runners share them); `Pipeline`
+had no entry point for a decision made elsewhere (`on_decided`, sharing `act_on` with `on_tick`). Not thread-safe
+and kept on one thread: everything the OMS touches, the matching engine, every gateway.
+
+**Design** ([docs/architecture.md §16](docs/architecture.md))
+- Five threads, each the only writer of its state: md receive → feed (arbitration, recovery, feed handler, day
+  plans) → strategy → OMS (risk + OMS + execution, `Pipeline::on_decided`) → gateway (the real gateways). Five rings,
+  each with exactly one producer and one consumer thread for its whole life.
+- `SpscRing<T>`: power-of-two, preallocated, 64-bit monotonic indices, acquire/release, cached opposite index,
+  cache-line separated fields, wait-free push/pop, statistics (pushes, full events, high-water).
+- Feedback the other way is not a ring: OMS → strategy through a `SeqLock` per algo (newest position view; the
+  strategy adds its own unprocessed intents), so no cycle can deadlock. OMS ⇄ gateway: the OMS keeps draining
+  events while the command ring is full.
+- Wait policies `--wait spin|yield|block` (block: eventfd doorbell with a fenced lost-wake-up protocol);
+  `--cpus` pinning; `--queue-cap`; `--lockstep` (exact results); `--pace-tps` and `--repeat` for file replay.
+- Control messages (day start / end, stop) travel in order with the data; shutdown drains every ring; the first
+  exception on any thread aborts every wait and reaches the caller after all threads are joined.
+- Backpressure everywhere is waiting, never dropping: no order intent and no execution report can be discarded.
+
+**Decisions and trade-offs**
+- **Default stays single-threaded.** It is faster here at every rate measured, deterministic, and is what every
+  earlier checksum describes.
+- **Rings carry copies of trivially-copyable messages** (`GatewayCmd` 216 B, `GatewayEvent` 168 B, the market
+  message a few hundred bytes): no allocation and no shared mutable data per message; the cost is a few cache lines
+  copied per hop. The one exception is once a day: the `DayPlan` (schedules) is lent by pointer, filled by the feed
+  thread before the message is pushed and never touched by it again, its strategies moved out by the strategy
+  thread, then only read by the OMS thread; the session keeps it alive to the end.
+- **SeqLock instead of a reverse ring** for the position view: the strategy needs the latest state, not every
+  state, and the writer must never wait on the strategy.
+- **Keep the matching engine and gateways on one thread:** they stay single-threaded on the gateway thread; the OMS
+  talks to them only through rings (`QueuedGateway` implements `OrderGateway`, so `Pipeline` did not change).
+- **Lockstep as a separate mode**, not the default: exactness costs ~25× throughput.
+- **Yield as default policy:** spin is unusable with more threads than cores; block adds ~30 µs per hand-off.
+- **Not done:** a bounded-lead mode between lockstep and free running; NUMA / isolated-core experiments
+  (impossible on this machine).
+
+**Tests** (23 suites, all pass in Debug / RelWithDebInfo / Release, 0 warnings)
+- `test_spsc_ring` (new): empty / full / capacity, peek / pop, wraparound of slots and of counters started near
+  2^64, 2 M messages in order between two threads (spin) and 500k (yield, 8 slots), saturation with 2 slots, SeqLock
+  never tears under a flat-out writer, the doorbell loses no wake-up in 20,000 sleeps, stop wakes a sleeping
+  consumer, ping-pong under every policy.
+- `test_threaded` (new): `ThreadedSession` equals `AlgoSession` field by field (every fill) in lockstep, touch and
+  book, all policies; free-running touch; 2-slot rings everywhere (exact in lockstep, nothing lost free-running,
+  rings verified to fill); fills in order; paced replay; an exception on the gateway thread and on the OMS thread
+  reaches the caller with every thread exited; 20 start / stop cycles; latency samples land per thread with nothing
+  dropped; stage masks.
+- Regression: `--threads st` touch outputs match Phase 0 (6/6), book outputs match Phase 1 (6/6);
+  `--threads mt --lockstep` matches both (4/4 files) under every policy with 1,024- and 2-slot rings.
+- ThreadSanitizer (`tools/tsan_tests.sh`): 9 test programs + 15 full-pipeline runs, no report. GCC's TSAN does not
+  model `atomic_thread_fence` (`-Wno-tsan`); the fenced SeqLock and Doorbell guard only atomic words and have their
+  own tests.
+
+**Found and fixed:** B14 lockstep stall under yield (MarkerAck consumed by the day-end settle); B15 lost first
+ticks in two-process MT runs (sockets bound after a slow recorder allocation); latency recorder too small for ring 4;
+`--latency` start-up +16 ms from pre-faulting unused stages (`StageMask`). Two bugs in my own benchmark, not the
+library, found by its output: a pollfd vector shared by two threads (crash), and a consistency check that counted a
+stale initial value as torn reads.
+
+**Measurements** ([results/analysis.md](results/analysis.md), raw in `results/phase5/`). 4 vCPUs, mains power,
+Docker running. Five threads (six with the exchange) on four vCPUs: spinning configurations are oversubscribed.
+
+| metric (medians of 3 runs) | single-threaded | multithreaded |
+|---|---:|---:|
+| tick-to-trade p50, file replay paced 1,000 / 5,000 / 20,000 ticks/s (µs) | 17.0 / 6.6 / 1.9 | block 136 / 149 / 240; yield 47 / 18 / 2,168; spin 3,708 / 635 / 6,227 |
+| tick-to-trade p99 at 1,000 ticks/s (µs) | 735 | block 1,423; yield 34,016; spin 74,950 |
+| two processes, UDP A/B at 2,000 ticks/s, TCP orders: t2t p50 / p99 (µs) | 51.5 / 251 | block 159 / 621 |
+| unpaced throughput (ticks/s) and cores | 194,502 at 0.93 | yield 399,892 at 4.34; block 111,620 at 2.15; spin 92,772 at 3.66; lockstep 8,052 |
+| ring high-water (of 1,024), paced runs | – | 12–880; full 0 times |
+| risk refusals from in-flight orders (3 runs) | 0 | 0 paced ≤ 5,000/s; 4–18 at 20,000/s; 16–260 unpaced |
+| ring hand-off, ping-pong round trip p50 (ns) | – | spin 190–230, yield 600–700, block 7,400–32,000, mutex queue 900–1,050 |
+| ring throughput (Mmsg/s) | – | 45–73 padded; packed fields 0.37–0.51×; mutex + deque 0.08–0.15× |
+| single-threaded mode vs Phase 4, t2t p50 touch / book (ns, 10 pairs) | 241 / 807 → 241 / 836 | – |
+
+**Limitations**
+- Simulated: thread ownership and queueing are modelled on common low-latency designs, but nothing here is
+  exchange-certified or production-ready, and the numbers come from a laptop VM with four shared vCPUs.
+- Free-running multithreaded results depend on scheduling under load; only lockstep is exact.
+- The OMS inbox can grow (allocate) if events pile up while the command ring is full; no threaded allocation test.
+- Spin and yield need dedicated cores to mean anything; here they measure oversubscription.
+- One OMS thread for both algos: the design does not scale the OMS stage itself.
+- Lockstep is in-process orders only (a remote exchange's timing cannot be stepped).
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
 - [x] Phase 1 committed (`7b796ab`).
 - [x] Phase 2 committed (`d4cadde`).
 - [x] Phase 3 committed (`f3406ac`).
-- [ ] Commit Phase 4 (left to the user).
+- [ ] Commit Phase 4 (left to the user; staged in the index).
+- [ ] Commit Phase 5 (left to the user; unstaged on top of the staged Phase 4).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
 - [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
   full-speed runs ok); B3, B13 and the risk part of P4 fixed in Phase 4.
 - [ ] Phase 4 follow-ups: cancel working orders on a kill-switch trip; one account across both algos in `mini_oms`.
+- [ ] Phase 5 follow-ups: a bounded-lead mode between lockstep and free running; an allocation test for the threaded
+  path; bound the OMS inbox; measure on isolated cores (not possible on this machine).

@@ -6,18 +6,23 @@
 //                                     then ./build/exchange in another terminal)
 //   ./build/mini_oms --algo periodic  the Phase 2 placeholder strategy
 //   ./build/mini_oms --latency        also time every stage of the hot path
+//   ./build/mini_oms --threads mt     the same work on five threads (upgrade Phase 5)
 
 #include "cli.h"
+#include "clock.h"
 #include "csv_loader.h"
 #include "journal.h"
 #include "latency.h"
 #include "md_receiver.h"
 #include "pipeline.h"
 #include "session.h"
+#include "threaded_session.h"
+#include "threading.h"
 #include "tcp_gateway.h"
 #include "time_util.h"
 #include "types.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <exception>
@@ -68,6 +73,15 @@ struct Options {
     bool          latency  = false;
     FillModel     fill_model = FillModel::Book;  // in-process exchange model (--orders sim)
     BookConfig    book;
+    // Phase 5: threads and measurement
+    std::string      threads = "st";         // st: one thread (the baseline) | mt: five stage threads
+    WaitPolicy       wait = WaitPolicy::Yield;
+    std::vector<int> cpus;                   // mt: md, feed, strategy, oms, gateway
+    std::size_t      queue_cap = 1'024;
+    bool             lockstep = false;
+    std::int64_t     pace_tps = 0;           // file feed: ticks per second, 0 = as fast as possible
+    int              repeat = 1;             // file feed: replay the file this many times (7 days apart)
+    bool             perf = false;           // print throughput and CPU use
 };
 
 constexpr const char* kUsage = R"(usage: mini_oms [options]
@@ -112,8 +126,21 @@ risk (each pipeline is one account; limits per pipeline):
   --trip-kill-switch WHY  with --risk-state: trip it by hand and exit
   --reset-kill-switch WHY with --risk-state: reset it (needs a reason) and exit
 measurement:
-  --latency          time every stage of the hot path; prints p50/p99/max and
+  --latency          time every stage of the hot path; prints p50/p95/p99/max and
                      writes results/latency.csv (off by default: no clock reads)
+  --perf             print throughput (ticks/s) and CPU use (cores) of the run
+  --pace-tps N       file feed: release N ticks per second; latency starts at each
+                     tick's scheduled time (default 0 = as fast as possible)
+  --repeat N         file feed: replay the file N times, each copy 7 days later
+                     (synthetic, for benchmarks; default 1)
+threads (upgrade Phase 5; TWAP/VWAP only):
+  --threads MODE     st: one thread, the baseline (default) | mt: five threads
+                     (md receive, feed, strategy, risk+OMS, gateway) joined by SPSC rings
+  --wait POLICY      mt: what an idle thread does: spin | yield (default) | block
+  --cpus LIST        mt: pin md,feed,strategy,oms,gateway to these CPUs (-1 = any)
+  --queue-cap N      mt: capacity of every ring (rounded up to a power of 2; default 1024)
+  --lockstep         mt, in-process orders: the feed waits until the OMS has finished
+                     each tick; reproduces the single-threaded results exactly
 )";
 
 // Returns nullopt when --help was printed.
@@ -130,6 +157,14 @@ std::optional<Options> parse_args(int argc, char** argv) {
         }
         if (key == "--latency") {  // a flag: takes no value
             o.latency = true;
+            continue;
+        }
+        if (key == "--lockstep") {
+            o.lockstep = true;
+            continue;
+        }
+        if (key == "--perf") {
+            o.perf = true;
             continue;
         }
         if (i + 1 >= argc) throw std::invalid_argument("missing value for " + key);
@@ -203,6 +238,19 @@ std::optional<Options> parse_args(int argc, char** argv) {
             a.slice_sec = static_cast<std::int32_t>(cli::integer(val, key, 1, 24 * 60) * 60);
         } else if (key == "--max-child") {
             a.max_child = cli::positive(val, key);
+        } else if (key == "--threads") {
+            if (val != "st" && val != "mt") throw std::invalid_argument("--threads must be st or mt");
+            o.threads = val;
+        } else if (key == "--wait") {
+            if (!parse_wait_policy(val, o.wait)) throw std::invalid_argument("--wait must be spin, yield or block");
+        } else if (key == "--cpus") {
+            o.cpus = parse_cpu_list(val);
+        } else if (key == "--queue-cap") {
+            o.queue_cap = static_cast<std::size_t>(cli::integer(val, key, 2, 1 << 20));
+        } else if (key == "--pace-tps") {
+            o.pace_tps = cli::integer(val, key, 0, 100'000'000);
+        } else if (key == "--repeat") {
+            o.repeat = static_cast<int>(cli::integer(val, key, 1, 10'000));
         } else if (key == "--lookback") {
             a.lookback = static_cast<std::size_t>(cli::integer(val, key, 1, 10'000));
         } else {
@@ -218,6 +266,14 @@ std::optional<Options> parse_args(int argc, char** argv) {
     if (o.orders == "tcp" && o.feed != "udp") {
         throw std::invalid_argument("--orders tcp needs --feed udp: the exchange's market must be the one you trade on");
     }
+    if (o.threads == "mt" && o.algo == "periodic") throw std::invalid_argument("--threads mt runs TWAP/VWAP only");
+    if (o.lockstep && (o.threads != "mt" || o.orders != "sim")) {
+        throw std::invalid_argument("--lockstep needs --threads mt with in-process orders");
+    }
+    if ((o.pace_tps > 0 || o.repeat > 1) && o.feed != "file") {
+        throw std::invalid_argument("--pace-tps / --repeat apply to --feed file (the exchange paces UDP with --rate)");
+    }
+    if (o.cpus.size() > 5) throw std::invalid_argument("--cpus takes at most 5 entries");
     return o;
 }
 
@@ -281,6 +337,67 @@ struct StreamInfo {
     TimestampNs   last_ts  = 0;
 };
 
+// The file's ticks; with --repeat, N copies, each 7 days (and one sequence range) after the last,
+// so day boundaries, time-of-day windows and sequence checks behave as for real data.
+std::vector<Tick> file_ticks(const Options& o) {
+    std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), kHalfSpread);
+    if (o.repeat <= 1 || ticks.empty()) return ticks;
+    const std::size_t n = ticks.size();
+    const SeqNum seq_span = ticks.back().seq - ticks.front().seq + 1;
+    const TimestampNs week = 7LL * 24 * 3600 * 1'000'000'000LL;
+    const TimestampNs span = ticks.back().ts_ns - ticks.front().ts_ns;
+    const TimestampNs shift = (span / week + 1) * week;
+    ticks.reserve(n * static_cast<std::size_t>(o.repeat));
+    for (int r = 1; r < o.repeat; ++r) {
+        for (std::size_t i = 0; i < n; ++i) {
+            Tick t = ticks[i];
+            t.seq += seq_span * static_cast<SeqNum>(r);
+            t.ts_ns += shift * r;
+            ticks.push_back(t);
+        }
+    }
+    return ticks;
+}
+
+std::string file_label(const Options& o) {
+    return o.repeat > 1 ? o.data + " x" + std::to_string(o.repeat) + " (synthetic copies, 7-day steps)" : o.data;
+}
+
+// "packets A ... lost ... " and the recovery line, for either receiver.
+std::string feed_report(const Options& o, const MdReceiver& rx, const FeedArbiter& arb, bool got_end,
+                        const FeedRecovery* rec) {
+    const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "packets A %llu%s  duplicates %llu  arrived early %llu  lost %llu  bad %llu  %s",
+                  u(rx.packets(0)), o.port_b ? (" B " + std::to_string(rx.packets(1))).c_str() : "",
+                  u(arb.duplicates()), u(arb.held()), u(arb.lost()), u(rx.bad_packets()),
+                  got_end ? "end-of-session received" : "ended by idle timeout");
+    std::string out = buf;
+    if (rec) {
+        const FeedRecoveryStats& s = rec->stats();
+        std::snprintf(buf, sizeof buf,
+                      "\n      recovery: %llu tick(s) retransmitted (%llu request(s), %llu failed), %llu snapshot(s),"
+                      " %llu stale episode(s), recovery max %.1f ms, ended %s",
+                      u(s.recovered_ticks), u(s.retransmit_requests), u(s.retransmit_failed), u(s.snapshots_applied),
+                      u(s.stale_episodes), static_cast<double>(s.max_recovery_ns) / 1e6, to_string(rec->state()));
+        out += buf;
+    }
+    return out;
+}
+
+std::vector<MdLineSpec> md_lines(const Options& o) {
+    std::vector<MdLineSpec> lines{MdLineSpec{o.port_a, o.mcast_a, o.mcast_iface}};
+    if (o.port_b != 0) lines.push_back(MdLineSpec{o.port_b, o.mcast_b, o.mcast_iface});
+    return lines;
+}
+
+std::string udp_label(const Options& o) {
+    const auto where = [](const std::string& group, std::uint16_t port) {
+        return (group.empty() ? std::string("127.0.0.1") : group) + ":" + std::to_string(port);
+    };
+    return "udp " + where(o.mcast_a, o.port_a) + (o.port_b ? "," + where(o.mcast_b, o.port_b) : "");
+}
+
 // Calls on_tick for every tick from the chosen source, in sequence order.
 // For UDP, `hook` lets order sessions share the receive loop.
 StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const PollHook* hook = nullptr,
@@ -293,45 +410,37 @@ StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const Pol
     };
 
     if (o.feed == "file") {
-        info.label = o.data;
-        for (const Tick& t : bars_to_ticks(load_bars_csv(o.data), kHalfSpread)) count(t, 0);
+        info.label = file_label(o);
+        const std::vector<Tick> ticks = file_ticks(o);
+        if (o.pace_tps <= 0) {
+            for (const Tick& t : ticks) count(t, 0);
+            return info;
+        }
+        // Paced: each tick "arrives" at its scheduled time; latency is measured from there, so
+        // falling behind shows up as latency, as it would with a real feed.
+        const std::int64_t start = mono_ns() + 1'000'000;
+        for (std::size_t i = 0; i < ticks.size(); ++i) {
+            const std::int64_t at =
+                start + static_cast<std::int64_t>(static_cast<double>(i) * 1e9 / static_cast<double>(o.pace_tps));
+            wait_until_ns(at);
+            count(ticks[i], at);
+        }
         return info;
     }
 
-    std::vector<MdLineSpec> lines{MdLineSpec{o.port_a, o.mcast_a, o.mcast_iface}};
-    if (o.port_b != 0) lines.push_back(MdLineSpec{o.port_b, o.mcast_b, o.mcast_iface});
-    MdReceiver rx(lines, 10'000'000);
+    MdReceiver rx(md_lines(o), 10'000'000);
     if (o.recovery_port != 0) {
         rx.enable_recovery("127.0.0.1", o.recovery_port);
         rx.set_stale_callback(on_stale);
     }
 
-    const auto where = [](const std::string& group, std::uint16_t port) {
-        return (group.empty() ? std::string("127.0.0.1") : group) + ":" + std::to_string(port);
-    };
-    info.label = "udp " + where(o.mcast_a, o.port_a) + (o.port_b ? "," + where(o.mcast_b, o.port_b) : "");
+    info.label = udp_label(o);
     std::fprintf(stderr, "waiting for market data on %s ...\n", info.label.c_str());
     if (!rx.run(count, o.wait_sec * 1'000, 2'000, hook)) {
         throw std::runtime_error("no market data within " + std::to_string(o.wait_sec) + " s (is ./build/exchange running?)");
     }
 
-    const FeedArbiter& arb = rx.arbiter();
-    const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "packets A %llu%s  duplicates %llu  arrived early %llu  lost %llu  bad %llu  %s",
-                  u(rx.packets(0)), o.port_b ? (" B " + std::to_string(rx.packets(1))).c_str() : "",
-                  u(arb.duplicates()), u(arb.held()), u(arb.lost()), u(rx.bad_packets()),
-                  rx.got_end_of_session() ? "end-of-session received" : "ended by idle timeout");
-    info.feed_report = buf;
-    if (const FeedRecovery* r = rx.recovery()) {
-        const FeedRecoveryStats& s = r->stats();
-        std::snprintf(buf, sizeof buf,
-                      "\n      recovery: %llu tick(s) retransmitted (%llu request(s), %llu failed), %llu snapshot(s),"
-                      " %llu stale episode(s), recovery max %.1f ms, ended %s",
-                      u(s.recovered_ticks), u(s.retransmit_requests), u(s.retransmit_failed), u(s.snapshots_applied),
-                      u(s.stale_episodes), static_cast<double>(s.max_recovery_ns) / 1e6, to_string(r->state()));
-        info.feed_report += buf;
-    }
+    info.feed_report = feed_report(o, rx, rx.arbiter(), rx.got_end_of_session(), rx.recovery());
     return info;
 }
 
@@ -406,7 +515,7 @@ void run_periodic(const Options& o) {
     const GatewayFactory make_gateway = gateway_factory(o, engine.get());
 
     std::unique_ptr<LatencyRecorder> latency;
-    if (o.latency) latency = std::make_unique<LatencyRecorder>();
+    if (o.latency) latency = std::make_unique<LatencyRecorder>(200'000, kSingleThreadStages);
 
     // Built on the first tick: by then the exchange is up and accepting orders.
     std::unique_ptr<Pipeline> pipeline;
@@ -487,30 +596,25 @@ void run_periodic(const Options& o) {
 
 // ---- TWAP / VWAP ------------------------------------------------------------
 
-void run_algos(const Options& o) {
+std::vector<Algo> algos_of(const Options& o) {
     std::vector<Algo> algos;
     if (o.algo == "both" || o.algo == "twap") algos.push_back(Algo::Twap);
     if (o.algo == "both" || o.algo == "vwap") algos.push_back(Algo::Vwap);
+    return algos;
+}
 
-    const std::unique_ptr<MatchingEngine> engine = make_engine(o);
-    AlgoSession session(o.algo_cfg, algos, gateway_factory(o, engine.get()));
-    std::unique_ptr<LatencyRecorder> latency;
-    if (o.latency) {
-        latency = std::make_unique<LatencyRecorder>();
-        session.set_latency_recorder(latency.get());
-    }
-
+// Risk options, risk log, kill-switch state and journals: the same for both modes. The hook
+// runs wherever pipelines are made (the OMS thread in mt mode); `journals` outlives them.
+template <typename Session>
+void configure_session(const Options& o, Session& session, std::vector<std::unique_ptr<OrderJournal>>& journals) {
     session.set_limits_hook([&o](RiskLimits& l) { apply_risk_options(o, l); });
     if (!o.risk_log.empty()) {
         std::filesystem::remove(o.risk_log);  // each run logs afresh
         session.set_risk_log(o.risk_log);
     }
-    bool killed_at_end = false;
-
-    std::vector<std::unique_ptr<OrderJournal>> journals;  // outlive their pipelines
     if (!o.journal_dir.empty()) std::filesystem::create_directories(o.journal_dir);
     if (!o.journal_dir.empty() || !o.risk_state.empty()) {
-        session.set_pipeline_hook([&](Pipeline& p, std::int32_t date, std::size_t algo) {
+        session.set_pipeline_hook([&o, &session, &journals](Pipeline& p, std::int32_t date, std::size_t algo) {
             attach_risk_state(o, p.risk());
             if (o.journal_dir.empty()) return;
             const std::string path = o.journal_dir + "/" + std::to_string(date) + "_" +
@@ -520,14 +624,13 @@ void run_algos(const Options& o) {
             p.set_journal(journals.back().get());
         });
     }
+}
 
-    const PollHook hook{[&](std::vector<int>& fds) { session.add_order_fds(fds); }, [&] { session.poll_reports(); }};
-    const StreamInfo info =
-        stream_ticks(o, [&](const Tick& t, std::int64_t rx_ns) { session.on_tick(t, rx_ns); }, &hook,
-                     [&](bool stale) { session.set_market_stale(stale); });
-    session.finish();
+// Everything printed and written after a run, identical for both modes.
+template <typename Session>
+void report_algo_run(const Options& o, const Session& session, const StreamInfo& info, const MatchingEngine* engine,
+                     const std::vector<std::unique_ptr<OrderJournal>>& journals) {
     if (info.ticks == 0) throw std::runtime_error("no ticks received");
-
     std::printf("data  %s: %llu ticks over %zu day(s), %s to %s\n", info.label.c_str(),
                 static_cast<unsigned long long>(info.ticks), session.days(),
                 format_date(ist_date(info.first_ts)).c_str(), format_date(ist_date(info.last_ts)).c_str());
@@ -536,8 +639,8 @@ void run_algos(const Options& o) {
         std::printf("orders  %s\n", orders_label(o).c_str());
     }
 
-    print_algo_results(session);
-    print_engine(engine.get());
+    print_algo_results(session.config(), session.algos(), session.all_results());
+    print_engine(engine);
     if (o.orders == "tcp" && o.order_session == "logon") {
         const LinkSummary& l = session.links();
         std::printf("\norder links  outages %llu  reconciled %llu  halted %llu  status requests %llu\n",
@@ -554,17 +657,131 @@ void run_algos(const Options& o) {
                     o.journal_dir.c_str(), static_cast<unsigned long long>(records), static_cast<unsigned long long>(bytes));
     }
 
+    bool killed_at_end = false;
     if (!o.risk_state.empty()) {
         RiskEngine probe{RiskLimits{}};  // what the file says now, after every pipeline ran
         attach_risk_state(o, probe);
         killed_at_end = probe.killed();
     }
     print_risk_files(o, session.risk_log_rows(), session.risk_log_failed(), killed_at_end);
-    const std::vector<std::string> written = write_algo_results(session, "results");
+    const std::vector<std::string> written =
+        write_algo_results(session.config(), session.algos(), session.all_results(), "results");
     std::printf("\nwritten: ");
     for (std::size_t i = 0; i < written.size(); ++i) std::printf("%s%s", i ? ", " : "", written[i].c_str());
     std::printf("\n");
+}
+
+// --perf: throughput and CPU of the streaming part of the run.
+void print_perf(const char* mode, std::uint64_t ticks, std::int64_t wall_ns, const ProcessCpu& before,
+                const ProcessCpu& after) {
+    const double wall_ms = static_cast<double>(wall_ns) / 1e6;
+    const double user_ms = static_cast<double>(after.user_ns - before.user_ns) / 1e6;
+    const double sys_ms = static_cast<double>(after.sys_ns - before.sys_ns) / 1e6;
+    std::printf("\n== perf (%s)\nthroughput  %llu ticks in %.1f ms = %.0f ticks/s\n", mode,
+                static_cast<unsigned long long>(ticks), wall_ms,
+                wall_ms > 0 ? static_cast<double>(ticks) / (wall_ms / 1e3) : 0.0);
+    std::printf("cpu         user %.1f ms + sys %.1f ms = %.2f cores busy on average\n", user_ms, sys_ms,
+                wall_ms > 0 ? (user_ms + sys_ms) / wall_ms : 0.0);
+}
+
+void run_algos(const Options& o) {
+    const std::vector<Algo> algos = algos_of(o);
+    const std::unique_ptr<MatchingEngine> engine = make_engine(o);
+    AlgoSession session(o.algo_cfg, algos, gateway_factory(o, engine.get()));
+    std::unique_ptr<LatencyRecorder> latency;
+    if (o.latency) {
+        latency = std::make_unique<LatencyRecorder>(200'000, kSingleThreadStages);
+        session.set_latency_recorder(latency.get());
+    }
+    std::vector<std::unique_ptr<OrderJournal>> journals;  // outlive their pipelines
+    configure_session(o, session, journals);
+
+    const ProcessCpu cpu0 = process_cpu();
+    const std::int64_t t0 = mono_ns();
+    const PollHook hook{[&](std::vector<int>& fds) { session.add_order_fds(fds); }, [&] { session.poll_reports(); }};
+    const StreamInfo info =
+        stream_ticks(o, [&](const Tick& t, std::int64_t rx_ns) { session.on_tick(t, rx_ns); }, &hook,
+                     [&](bool stale) { session.set_market_stale(stale); });
+    session.finish();
+    const std::int64_t wall = mono_ns() - t0;
+    const ProcessCpu cpu1 = process_cpu();
+
+    report_algo_run(o, session, info, engine.get(), journals);
     if (latency) report_latency(*latency);
+    if (o.perf) print_perf("--threads st", info.ticks, wall, cpu0, cpu1);
+}
+
+void print_threads(const Options& o, const ThreadedSession& s) {
+    const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    std::printf("\n== threads (--threads mt, wait %s, ring capacity %zu, lockstep %s)\n", to_string(o.wait),
+                s.queues().front().capacity, o.lockstep ? "on" : "off");
+    std::printf("%-10s %5s %8s %10s %10s %6s\n", "thread", "cpu", "pinned", "cpu ms", "wall ms", "busy");
+    for (const ThreadReport& t : s.threads()) {
+        const double c = static_cast<double>(t.cpu_ns) / 1e6, w = static_cast<double>(t.wall_ns) / 1e6;
+        std::printf("%-10s %5s %8s %10.1f %10.1f %5.0f%%\n", t.name.c_str(),
+                    t.cpu < 0 ? "any" : std::to_string(t.cpu).c_str(), t.cpu < 0 ? "-" : t.pinned ? "yes" : "FAILED",
+                    c, w, w > 0 ? 100.0 * c / w : 0.0);
+    }
+    std::printf("%-18s %6s %10s %12s %10s %10s %10s\n", "ring", "cap", "messages", "full (wait)", "high-water",
+                "sleeps", "wake-ups");
+    for (const QueueReport& q : s.queues()) {
+        std::printf("%-18s %6zu %10llu %12llu %10llu %10llu %10llu\n", q.name, q.capacity, u(q.pushes),
+                    u(q.full_events), u(q.high_water), u(q.consumer_sleeps), u(q.rings));
+    }
+    std::printf("(sleeps / wake-ups: Block policy only; oms sleeps on one doorbell for both of its rings)\n");
+    std::printf("late reports for closed pipelines %llu  events taken while the command ring was full %llu"
+                "  position-view reads retried %llu\n",
+                u(s.late_events()), u(s.stashed_events()), u(s.view_retries()));
+}
+
+void run_algos_mt(const Options& o) {
+    const std::unique_ptr<MatchingEngine> engine = make_engine(o);  // used only by the gateway thread
+    ThreadingConfig tc;
+    tc.wait = o.wait;
+    tc.cpus = o.cpus;
+    tc.queue_capacity = o.queue_cap;
+    tc.lockstep = o.lockstep;
+    tc.latency = o.latency;
+    std::vector<Tick> ticks;
+    if (o.feed == "file") {
+        ticks = file_ticks(o);
+        tc.latency_capacity = std::max<std::size_t>(ticks.size() * 3 + 1'024, 4'096);  // oms -> gateway carries ~2.3 messages a tick
+    } else {
+        tc.latency_capacity = 50'000;  // per stage per thread: ~20 days of minute ticks
+    }
+    ThreadedSession session(o.algo_cfg, algos_of(o), gateway_factory(o, engine.get()), o.orders == "tcp", tc);
+    std::vector<std::unique_ptr<OrderJournal>> journals;  // written on the OMS thread, read after the join
+    configure_session(o, session, journals);
+
+    StreamInfo info;
+    const ProcessCpu cpu0 = process_cpu();
+    if (o.feed == "file") {
+        info.label = file_label(o);
+        session.run_file(ticks, o.pace_tps);
+    } else {
+        info.label = udp_label(o);
+        NetworkFeedConfig fc;
+        fc.lines = md_lines(o);
+        fc.recovery_port = o.recovery_port;
+        fc.first_packet_timeout_ms = o.wait_sec * 1'000;
+        session.open_network(fc);
+        std::fprintf(stderr, "waiting for market data on %s ...\n", info.label.c_str());
+        if (!session.run_network()) {
+            throw std::runtime_error("no market data within " + std::to_string(o.wait_sec) +
+                                     " s (is ./build/exchange running?)");
+        }
+        const MdSequencer& seq = *session.sequencer();
+        info.feed_report = feed_report(o, *session.receiver(), seq.arbiter(), seq.got_end_of_session(), seq.recovery());
+    }
+    const ProcessCpu cpu1 = process_cpu();
+    info.ticks = session.ticks();
+    info.first_ts = session.first_ts();
+    info.last_ts = session.last_ts();
+
+    report_algo_run(o, session, info, engine.get(), journals);
+    if (session.latency()) report_latency(*session.latency());
+    print_threads(o, session);
+    if (o.perf) print_perf("--threads mt", info.ticks, session.run_wall_ns(), cpu0, cpu1);
 }
 
 }  // namespace
@@ -594,6 +811,8 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories("results");
         if (opts->algo == "periodic") {
             run_periodic(*opts);
+        } else if (opts->threads == "mt") {
+            run_algos_mt(*opts);
         } else {
             run_algos(*opts);
         }

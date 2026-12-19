@@ -75,7 +75,7 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 | 3 | **Market-data and order-session recovery** (as assigned, replaces the proposals below where they overlap): multicast option, gap detection with TCP retransmission and snapshot recovery, stale-data marking; logon/heartbeat, partial I/O and EINTR/EAGAIN handling, bounded reconnect, exchange-side dedup, reconciliation, journal + restart replay; fixes B4, B5, B6 and the arbiter issues in B8 | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md |
 | 4 (assigned) | **Pre-trade risk** (as assigned, replaces proposal 3'): child / notional / parent / long / short / gross / open-order / rate limits, price collar, stale data, loss and drawdown kill switch persisted with manual reset, atomic check-and-reserve, reservations through the lifecycle, reason codes and decision log, `ConcurrentRiskEngine`; fixes B3, the risk part of P4, and B13 | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md. Not done from 3': cancel-all on kill switch |
 | 4' | *Proposed (renumber when assigned):* feed robustness: per-line RNG (B7) and an allocation-free pending buffer. The sequence window, hold bound and snapshot recovery moved into Phase 3 | proposed |
-| 5 | *Proposed:* threading: feed thread → strategy thread over a lock-free SPSC ring, core pinning, before/after latency | proposed |
+| 5 (assigned) | **Optional multithreaded pipeline** (as assigned): five threads (md receive, feed + arbitration, strategy, risk + OMS, gateway) over bounded wait-free SPSC rings, SeqLock feedback, eventfd doorbells, spin / yield / block wait policies, optional pinning, in-band shutdown and error propagation, lockstep mode, queue / thread metrics, ThreadSanitizer run; single-threaded mode kept as the default and baseline | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md. Measured: higher throughput possible (yield, ~2×), higher latency in every configuration on this 4-vCPU machine |
 | 6 | *Proposed:* passive and participation algos: limit orders resting in the book, POV, end-of-window urgency (P5). Needs a better passive-fill model than Phase 1's (no queue position, no trade-through volume) | proposed |
 
 Later phases are proposals only. Each phase is scoped when it is assigned, and each must re-run
@@ -106,3 +106,21 @@ Later phases are proposals only. Each phase is scoped when it is assigned, and e
 | B13 | `session.cpp` (Phase 3 code) | intents held back while the order link was down or reconciling were reported as "risk rejects" (`intents − passes`): 25–26 a day in the fault-injection runs, while risk refused nothing | the Phase 4 risk log of a fault-injection run showed only passes | `Pipeline` counts `risk_refusals()` and `held_intents()` separately; the day line reports both |
 | – | `main.cpp` (new code) | `--reset-kill-switch ""` was taken as "option not given" and started a full trading run | the Phase 4 CLI checks | an empty or blank reason is an error (exit 1) |
 
+### Found and fixed during Phase 5
+
+| id | where | problem | how found | fix |
+|---|---|---|---|---|
+| B14 | `threaded_session.cpp` (new code) | lockstep stalled forever under yield (block recovered only through its 100 ms timeouts): the day-end settle consumed the gateway's MarkerAck, and the OMS loop looked for it only after its own pump found work | `test_threaded` hung; real data reproduced it (lockstep yield > 60 s, spin 0.2 s) | the marker flag is checked on every loop pass; lockstep block 1.35 → 0.52 s |
+| B15 | `main.cpp` / `threaded_session.cpp` (new code) | multithreaded two-process runs lost the first ~666 ticks: with `--latency` the constructor zeroed ~120 MB of recorders before the UDP sockets were bound, longer than the 0.5 s the script waits before starting the exchange (cause inferred: kernel receive-buffer drops were 0) | Phase 5 network runs | `open_network` binds before "waiting" is printed; recorders allocated at thread start, per stage mask; 0 lost in 48 runs |
+| – | `main.cpp` (new code) | the recorder held 2 samples per tick, but ring 4 carries ~2.3 messages per tick: 438 samples dropped in a paced run | the dropped-sample line in a measurement run | 3 per tick; markers (lockstep bookkeeping) are not recorded as queue samples |
+| – | `latency.h` (Phase 0 code) | every recorder pre-faulted every stage: +16 ms start-up for the single-threaded `--latency` run once Phase 5 added 8 stages | paired wall-time check against Phase 4 | `StageMask`: each recorder touches only the stages it records |
+
+### Open after Phase 5
+
+- Free-running `--threads mt` results depend on scheduling under load (open-order limit, late view of IOC
+  cancels). Lockstep is exact but slow; nothing in between is implemented (e.g. a bounded lead: the feed waits only
+  when more than N ticks are unfinished).
+- The OMS inbox (`GatewayPort`) can grow past its 1,024 reserved events while ring 4 is full: an allocation in a
+  rare path, not bounded.
+- No allocation-counting test for the threaded path (`hot_path` covers the single-threaded one).
+- Five threads on four vCPUs: the measurements cannot show what the design does on dedicated, isolated cores.
