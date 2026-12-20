@@ -91,9 +91,32 @@ RunPlan plan_run(Algo algo, const AlgoConfig& c, const std::vector<std::vector<T
     RunPlan run;
     const std::size_t n = bucket_count(c.start_sec, c.end_sec, c.slice_sec);
     switch (algo) {
-        case Algo::Pov:
-            run.strategy = std::make_unique<PovStrategy>(parent_of(c), c.pov);
+        case Algo::Pov: {
+            PovParams pp = c.pov;
+            if (pp.rate_bps == 0) {  // Phase 8, walk-forward: calibrate from EARLIER days only
+                std::vector<Qty> vols;
+                const std::size_t d = history.size();
+                const std::size_t first = c.lookback == 0 || d <= c.lookback ? 0 : d - c.lookback;
+                for (std::size_t h = first; h < d; ++h) {
+                    const WindowBenchmark b = window_benchmark(history[h], c.start_sec, c.end_sec);
+                    if (b.volume > 0) vols.push_back(b.volume);
+                }
+                if (vols.empty()) {
+                    run.skipped = "no earlier days to calibrate the POV rate from";
+                    return run;
+                }
+                std::sort(vols.begin(), vols.end());
+                const std::size_t m = vols.size();
+                const Qty median = m % 2 ? vols[m / 2] : (vols[m / 2 - 1] + vols[m / 2]) / 2;
+                // ours / (median + ours) = r  =>  r = parent / (median + parent), rounded up.
+                const Qty den = median + c.qty;
+                pp.rate_bps = std::clamp<std::int64_t>((c.qty * 10'000 + den - 1) / den, 1, 9'999);
+                pp.max_rate_bps = std::max(pp.max_rate_bps, std::min<std::int64_t>(3 * pp.rate_bps, 9'999));
+            }
+            run.pov_rate_bps = pp.rate_bps;
+            run.strategy = std::make_unique<PovStrategy>(parent_of(c), pp);
             return run;
+        }
         case Algo::Iceberg:
             run.strategy = std::make_unique<IcebergStrategy>(parent_of(c), c.iceberg);
             return run;
@@ -176,6 +199,10 @@ DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t
         r.cancelled_qty = st.cancelled_qty;
         r.fills = p.oms().fills();
         r.fill_count = r.fills.size();
+        r.order_log.reserve(p.oms().order_count());
+        for (OrderId id = 1; id <= p.oms().order_count(); ++id) {
+            if (const Order* o = p.oms().find(id)) r.order_log.push_back(*o);
+        }
         for (const Fill& f : r.fills) {
             const Order* o = p.oms().find(f.order_id);
             if (o && o->type == OrderType::Limit && o->tif == TimeInForce::Day) r.resting_qty += f.qty;
@@ -246,6 +273,7 @@ void AlgoSession::start_day() {
         Run run;
         run.skipped = std::move(plan.skipped);
         run.strategy = std::move(plan.strategy);
+        run.pov_rate_bps = plan.pov_rate_bps;
         if (run.strategy) {
             const RiskLimits limits = day_limits(config_, adjust_limits_);
             run.pipeline = make_gateway_ ? std::make_unique<Pipeline>(*run.strategy, limits, make_gateway_())
@@ -270,6 +298,10 @@ void AlgoSession::end_day() {
         Run& run = runs_[i];
         results_[i].push_back(
             close_run(run.pipeline.get(), run.skipped, date_, algos_[i], bench, config_, book_, &today_));
+        DayResult& r = results_[i].back();
+        r.pov_rate_bps = run.pov_rate_bps;
+        if (const auto* s = dynamic_cast<const ScheduleStrategy*>(run.strategy.get())) r.schedule = s->steps();
+        if (const auto* s = dynamic_cast<const PassiveStrategy*>(run.strategy.get())) r.schedule = s->steps();
     }
     runs_.clear();
     history_.push_back(std::move(today_));
@@ -511,14 +543,16 @@ std::vector<std::string> write_algo_results(const AlgoConfig& c, const std::vect
         std::ofstream out(path);
         if (!out) throw std::runtime_error("cannot write " + path);
         out << "algo,date,parent_qty,filled_qty,completion_pct,orders,fills,cancel_requests,replace_requests,"
-               "cost_vs_vwap_bps,cost_vs_arrival_bps,participation_pct,tracking_gap_pct,window_volume,resting_qty\n";
+               "cost_vs_vwap_bps,cost_vs_arrival_bps,participation_pct,tracking_gap_pct,window_volume,resting_qty,"
+               "risk_rejects,exchange_cancels,cancelled_qty,anomalies,unsettled,pov_rate_bps\n";
         char buf[256];
         for (std::size_t i = 0; i < algos.size(); ++i) {
             for (const DayResult& r : results[i]) {
                 if (!r.skipped.empty()) continue;
                 char bps[64] = ",";
                 if (r.filled > 0) std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
-                std::snprintf(buf, sizeof buf, "%s,%s,%lld,%lld,%.2f,%llu,%llu,%llu,%llu,%s,%.4f,%.2f,%lld,%lld\n",
+                std::snprintf(buf, sizeof buf,
+                              "%s,%s,%lld,%lld,%.2f,%llu,%llu,%llu,%llu,%s,%.4f,%.2f,%lld,%lld,%llu,%llu,%lld,%llu,%llu,%lld\n",
                               algo_slug(algos[i]), format_date(r.date).c_str(), static_cast<long long>(c.qty),
                               static_cast<long long>(r.filled),
                               100.0 * static_cast<double>(r.filled) / static_cast<double>(c.qty),
@@ -526,11 +560,42 @@ std::vector<std::string> write_algo_results(const AlgoConfig& c, const std::vect
                               static_cast<unsigned long long>(r.cancel_requests),
                               static_cast<unsigned long long>(r.replace_requests), bps, r.participation_pct,
                               r.tracking_gap_pct, static_cast<long long>(r.bench.volume),
-                              static_cast<long long>(r.resting_qty));
+                              static_cast<long long>(r.resting_qty), static_cast<unsigned long long>(r.risk_rejects),
+                              static_cast<unsigned long long>(r.cancels), static_cast<long long>(r.cancelled_qty),
+                              static_cast<unsigned long long>(r.anomalies), static_cast<unsigned long long>(r.unsettled),
+                              static_cast<long long>(r.pov_rate_bps));
                 out << buf;
             }
         }
         written.push_back(path);
+
+        // Phase 8 execution logs, for independent reconciliation (tools/tca.py).
+        for (std::size_t i = 0; i < algos.size(); ++i) {
+            const std::string opath = dir + "/orders_" + algo_slug(algos[i]) + ".csv";
+            std::ofstream o(opath);
+            if (!o) throw std::runtime_error("cannot write " + opath);
+            o << "date,order_id,side,type,tif,qty,limit_px,cum_qty,cum_notional_paise,status,created_ts_ns\n";
+            for (const DayResult& r : results[i]) {
+                for (const Order& x : r.order_log) {
+                    o << format_date(r.date) << ',' << x.id << ',' << to_string(x.side) << ','
+                      << (x.type == OrderType::Market ? "market" : "limit") << ','
+                      << (x.tif == TimeInForce::Day ? "day" : x.tif == TimeInForce::Ioc ? "ioc" : "fok") << ','
+                      << x.qty << ',' << x.limit_px << ',' << x.cum_qty << ',' << x.cum_notional << ','
+                      << to_string(x.status) << ',' << x.created_ns << '\n';
+                }
+            }
+            written.push_back(opath);
+            const std::string spath = dir + "/schedule_" + algo_slug(algos[i]) + ".csv";
+            std::ofstream sc(spath);
+            if (!sc) throw std::runtime_error("cannot write " + spath);
+            sc << "date,start_sec,cum_qty\n";
+            for (const DayResult& r : results[i]) {
+                for (const ScheduleStep& st : r.schedule) {
+                    sc << format_date(r.date) << ',' << st.start_sec << ',' << st.cum_qty << '\n';
+                }
+            }
+            written.push_back(spath);
+        }
     }
     return written;
 }

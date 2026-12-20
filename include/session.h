@@ -80,6 +80,10 @@ struct DayResult {
     std::uint64_t     cancel_requests   = 0;  // sent by the strategy (iceberg, passive)
     std::uint64_t     replace_requests  = 0;
     std::vector<Fill> fills;
+    // Phase 8 execution log (written with algo_metrics.csv)
+    std::int64_t              pov_rate_bps = 0;  // POV: the rate used today (calibrated when auto)
+    std::vector<Order>        order_log;         // every order of the day, final state
+    std::vector<ScheduleStep> schedule;          // TWAP / VWAP / passive: the day's target
 };
 
 // Makes the order gateway for one pipeline, e.g. a new TCP session.
@@ -113,6 +117,7 @@ std::size_t first_run(SeqNum seq, std::size_t n);
 struct RunPlan {
     std::string                       skipped;   // non-empty: no pipeline today, and why
     std::unique_ptr<Strategy>         strategy;  // null if skipped
+    std::int64_t                      pov_rate_bps = 0;  // POV: the rate chosen (calibrated if auto)
 };
 // The day's strategy for one algo; VWAP's profile comes from `history` (the days before).
 RunPlan plan_run(Algo algo, const AlgoConfig& c, const std::vector<std::vector<Tick>>& history);
@@ -164,6 +169,7 @@ private:
         std::string                       skipped;
         std::unique_ptr<Strategy>         strategy;
         std::unique_ptr<Pipeline>         pipeline;
+        std::int64_t                      pov_rate_bps = 0;
     };
 
     void start_day();

@@ -1,0 +1,28 @@
+data  /mnt/c/Desktop/mini_oms/data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== ICEBERG  BUY 200000 shares/day  09:30-15:00 IST  5-min buckets  max child 3000
+   urgency medium, parent limit none, display 3000, re-peg 0 ticks (broker-side replenishment, not a native iceberg)
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  75000/200000      25    1305.99    1296.66    1317.60    +72.0 bp    -88.1 bp
+            ^ 75 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-11  21000/200000       8    1277.22    1283.34    1279.40    -47.7 bp    -17.0 bp
+2026-12-14  48100/200000      17    1284.11    1283.32    1291.40     +6.2 bp    -56.5 bp
+2026-12-15  24000/200000       9    1275.78    1276.71    1280.00     -7.3 bp    -33.0 bp
+2026-12-16  54695/200000      19    1257.00    1254.39    1270.00    +20.8 bp   -102.4 bp
+2026-12-17  36000/200000      13    1234.38    1236.55    1241.40    -17.5 bp    -56.5 bp
+2026-12-18  6000/200000       3    1242.25    1253.58    1243.40    -90.4 bp     -9.2 bp
+mean                                                                 -9.1 bp    -51.8 bp
+late fills: 90 of 94 orders filled on a later tick than the one they were decided on
+cancelled: 6 of 94 orders ended cancelled, 17205 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+ICEBERG       18.9%      37828     -9.1 bp    -51.8 bp    0.401%      13     123     100%     36.4 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 858  shares 264795 (264795 against synthetic depth)  rejects 0  cancels 6  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_iceberg.csv, results/algo_metrics.csv, results/orders_iceberg.csv, results/schedule_iceberg.csv

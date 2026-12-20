@@ -1,0 +1,7 @@
+algo,date,parent_qty,filled_qty,completion_pct,orders,fills,cancel_requests,replace_requests,cost_vs_vwap_bps,cost_vs_arrival_bps,participation_pct,tracking_gap_pct,window_volume,resting_qty,risk_rejects,exchange_cancels,cancelled_qty,anomalies,unsettled,pov_rate_bps
+vwap,2026-12-11,5000,5000,100.00,66,71,0,0,7.72,30.64,0.0243,11.62,20560790,0,0,0,0,0,0,0
+vwap,2026-12-14,5000,5000,100.00,67,78,0,0,7.10,-64.12,0.0509,18.04,9813596,0,0,0,0,0,0,0
+vwap,2026-12-15,5000,5000,100.00,66,77,0,0,-5.33,-31.33,0.0323,9.67,15478376,0,0,0,0,0,0,0
+vwap,2026-12-16,5000,5000,100.00,66,75,0,0,-7.96,-119.53,0.0391,11.74,12789018,0,0,0,0,0,0,0
+vwap,2026-12-17,5000,5000,100.00,66,70,0,0,2.67,-44.14,0.0283,5.50,17692557,0,0,0,0,0,0,0
+vwap,2026-12-18,5000,5000,100.00,66,70,0,0,-8.21,80.59,0.0368,5.03,13571273,0,0,0,0,0,0,0

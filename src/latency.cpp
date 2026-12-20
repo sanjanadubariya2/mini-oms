@@ -93,6 +93,15 @@ void LatencyRecorder::write_csv(const std::string& path) const {
     }
 }
 
+void LatencyRecorder::write_samples_csv(const std::string& path) const {
+    std::ofstream f(path);
+    if (!f) throw std::runtime_error("cannot write " + path);
+    f << "stage,ns\n";
+    for (std::size_t i = 0; i < kStages; ++i) {
+        for (std::size_t k = 0; k < count_[i]; ++k) f << stage_name(static_cast<Stage>(i)) << ',' << samples_[i][k] << '\n';
+    }
+}
+
 void LatencyRecorder::merge(const LatencyRecorder& other) {
     for (std::size_t i = 0; i < kStages; ++i) {
         for (std::size_t k = 0; k < other.count_[i]; ++k) {

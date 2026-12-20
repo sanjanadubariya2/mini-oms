@@ -64,6 +64,7 @@ void validate(const ParentOrder& p);  // throws std::invalid_argument
 // ---------------------------------------------------------------------------
 struct PovParams {
     std::int64_t rate_bps        = 10;     // target participation, basis points of total volume (10 = 0.1%)
+                                           // (AlgoConfig: 0 = calibrate each day from earlier days, Phase 8)
     std::int64_t max_rate_bps    = 30;     // in the final window, Medium / High urgency
     std::int32_t catchup_sec     = 30 * 60;
     std::int32_t finish_margin_sec = 60;  // High: the straight line reaches the parent this long before end_sec
@@ -193,6 +194,7 @@ public:
     void on_sent(OrderId id, const OrderIntent& intent) override;
 
     Qty target_at(std::int32_t sec) const;   // schedule target (0 before the first step)
+    const std::vector<ScheduleStep>& steps() const { return steps_; }
     Qty tolerance() const;
     std::uint64_t passive_sent() const { return passive_sent_; }
     std::uint64_t crossing_sent() const { return crossing_sent_; }

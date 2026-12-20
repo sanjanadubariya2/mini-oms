@@ -74,7 +74,7 @@ target_link_libraries(desk PRIVATE oms_core)
 
 # One executable per test file: tests/test_<name>.cpp
 enable_testing()
-foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp order_protocol tcp latency hot_path order_book matching_engine order_lifecycle session_recovery journal md_recovery spsc_ring threaded instrument multi_md account_risk desk exec_algos)
+foreach(name csv_loader feed_handler risk oms exchange_sim strategy analytics pipeline session md_feed udp order_protocol tcp latency hot_path order_book matching_engine order_lifecycle session_recovery journal md_recovery spsc_ring threaded instrument multi_md account_risk desk exec_algos tca_models)
   add_executable(test_${name} tests/test_${name}.cpp)
   target_link_libraries(test_${name} PRIVATE oms_core)
   add_test(NAME ${name} COMMAND test_${name})

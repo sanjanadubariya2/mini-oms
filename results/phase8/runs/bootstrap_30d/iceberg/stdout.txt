@@ -1,0 +1,51 @@
+data  /mnt/c/Desktop/mini_oms/results/phase8/scenarios/bootstrap_30d.csv: 11250 ticks over 30 day(s), 2031-01-06 to 2031-02-14
+
+== ICEBERG  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit none, display 200, re-peg 0 ticks (broker-side replenishment, not a native iceberg)
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2031-01-06    5000/5000      25    1240.50    1241.68    1250.15     -9.5 bp    -77.2 bp
+2031-01-07    2200/5000      12    1240.22    1245.09    1242.70    -39.1 bp    -20.0 bp
+2031-01-08    3600/5000      19    1231.09    1230.69    1237.60     +3.3 bp    -52.6 bp
+2031-01-09    5000/5000      25    1216.81    1216.44    1225.60     +3.0 bp    -71.7 bp
+2031-01-10    5000/5000      25    1196.48    1193.57    1206.70    +24.4 bp    -84.7 bp
+2031-01-13    2600/5000      14    1182.60    1184.40    1186.85    -15.2 bp    -35.8 bp
+2031-01-14     200/5000       2    1188.95    1193.14    1189.00    -35.1 bp     -0.4 bp
+2031-01-15    5000/5000      25    1171.44    1163.84    1181.70    +65.3 bp    -86.8 bp
+2031-01-16    3000/5000      16    1149.47    1148.96    1155.50     +4.4 bp    -52.2 bp
+2031-01-17    4800/5000      25    1138.51    1137.37    1146.35    +10.0 bp    -68.4 bp
+2031-01-20     800/5000       5    1133.21    1142.62    1134.75    -82.4 bp    -13.6 bp
+2031-01-21    4000/5000      21    1138.14    1138.38    1147.50     -2.1 bp    -81.6 bp
+2031-01-22    4800/5000      25    1118.61    1124.64    1125.60    -53.6 bp    -62.1 bp
+2031-01-23    5000/5000      25    1107.61    1097.00    1115.95    +96.7 bp    -74.7 bp
+2031-01-24    4200/5000      22    1093.28    1091.60    1102.25    +15.4 bp    -81.4 bp
+2031-01-27    5000/5000      25    1088.98    1086.01    1097.20    +27.3 bp    -74.9 bp
+2031-01-28     200/5000       2    1066.65    1074.25    1066.70    -70.7 bp     -0.5 bp
+2031-01-29    5000/5000      25    1067.95    1069.22    1075.55    -11.9 bp    -70.7 bp
+2031-01-30    4200/5000      22    1049.82    1051.14    1057.65    -12.6 bp    -74.0 bp
+2031-01-31     400/5000       3    1041.83    1047.33    1042.15    -52.5 bp     -3.1 bp
+2031-02-03    4000/5000      21    1038.18    1042.16    1042.95    -38.2 bp    -45.7 bp
+2031-02-04    2800/5000      15    1024.80    1025.23    1029.40     -4.2 bp    -44.7 bp
+2031-02-05    4200/5000      22    1024.13    1028.96    1030.85    -46.9 bp    -65.2 bp
+2031-02-06       0/5000       1          -    1033.12    1018.95    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2031-02-07    1600/5000       9    1036.44    1037.44    1039.05     -9.6 bp    -25.1 bp
+2031-02-10    3400/5000      18    1027.84    1031.04    1031.75    -31.0 bp    -37.9 bp
+2031-02-11     600/5000       4    1023.95    1026.37    1025.00    -23.6 bp    -10.2 bp
+2031-02-12    1200/5000       7    1017.60    1025.88    1019.30    -80.7 bp    -16.7 bp
+2031-02-13    1000/5000       6    1028.34    1034.67    1029.95    -61.2 bp    -15.6 bp
+2031-02-14    1200/5000       7    1039.58    1042.40    1040.95    -27.1 bp    -13.2 bp
+mean                                                                -15.8 bp    -46.9 bp
+late fills: 450 of 473 orders filled on a later tick than the one they were decided on
+cancelled: 23 of 473 orders ended cancelled, 4600 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== strategy comparison: means over the 30 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+ICEBERG       60.0%       3000    -15.8 bp    -46.9 bp    0.034%      16      22     100%     28.0 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 654  shares 90000 (90000 against synthetic depth)  rejects 0  cancels 23  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_iceberg.csv, results/algo_metrics.csv, results/orders_iceberg.csv, results/schedule_iceberg.csv

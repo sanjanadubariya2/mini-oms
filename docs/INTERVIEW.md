@@ -859,3 +859,83 @@ Numbers from `results/analysis.md` (4-vCPU laptop VM, synthetic instruments, 90 
 - **Integer arithmetic** in paise, shares, bps and ppm. POV rounds down, so it never over-participates.
 - **No allocation per tick** in the new strategies: their state is a few integers and the precomputed schedule.
   `vwap_weights` allocates, but once per day at planning time.
+
+## Upgrade Phase 8: transaction cost analysis (concepts to explain)
+
+### Execution quality vs trading profitability (they will ask)
+
+- **Execution quality** asks: given the decision to buy 5,000 shares today, how much did *carrying it out* cost
+  compared with a fair reference price? It is measured against benchmarks (arrival price, market VWAP) and
+  broken into spread, impact, timing and opportunity cost. It belongs to the execution desk or broker.
+- **Profitability** asks: was buying a good idea at all? It depends on where the price goes after the trade
+  (alpha), over days or months. It belongs to the portfolio manager.
+- They are separate. In my falling-market scenario every algo shows about −67 to −82 bp shortfall: a "saving",
+  but only because the price fell while we bought, not because the execution was good. In the rising
+  scenario everyone pays about +50 to +90 bp. A good execution can sit inside a losing trade, and the reverse.
+- So a fair comparison is *paired*: same days, same parent, strategy minus TWAP. The market move cancels out of
+  the difference and what is left is the execution.
+
+### Implementation shortfall, and why unfilled shares must be charged
+
+`IS = Σ q (fill − arrival) + (parent − filled) (last − arrival)`, over parent × arrival, sign flipped for sells.
+The second term is the opportunity cost. Without it, an algo that does not trade looks free. My iceberg on the
+rising synthetic days filled only 27%. Its cost vs VWAP on what it did fill was −75 bp, which looks
+brilliant, but its shortfall including unfilled shares was +87 bp, the worst of the five. A benchmark that
+ignores unfilled quantity can be gamed by not trading.
+
+### Benchmarks: which one, and how each can mislead
+
+- **Arrival price** (decision-time mid): the true cost of the decision, but noisy, dominated by the day's drift.
+- **Market VWAP**: low noise and what VWAP algos target, but partly made of our own trades at size, and it can be
+  beaten by simply trading less when price moves against you. Mine is a bar approximation (closes weighted by
+  volume); there are no trade-level data.
+- **Spread cost**: each fill vs the mid when its order was *decided*. Crossing pays half the spread, a passive
+  fill earns it. Measured at the fill's own tick, passive fills look aggressive: they happen on the bar the
+  price trades down through them. That is adverse selection, and my first version got it wrong this way.
+
+### Statistics without fooling yourself
+
+- **Paired** differences per day (strategy − TWAP) remove the shared market move.
+- **Bootstrap CI**: resample the days, recompute the mean, take the 2.5–97.5% quantiles. No normality assumed.
+- **Sign-flip permutation test**: if the strategies were equivalent, each day's difference would be equally
+  likely to be + or −. Enumerate all 2^n sign patterns; p is the fraction whose |mean| is at least the observed
+  one. Exact and assumption-light.
+- **Multiple comparisons**: 4 strategies × 2 metrics = 8 tests; Holm controls the family-wise error.
+- **Power**: with 6 days the smallest possible p is 2/64 = 0.031, which can never pass Holm over 8 tests. So on
+  the real data **no strategy difference is statistically supported**, and I say so. The 30-day bootstrap
+  scenario gives small p-values, but its days are resampled from the same 7, so they overstate independence.
+- The one difference that is consistent everywhere (passive ~ +3 to +5 bp vs TWAP under the conservative
+  trade-through fill rule) is a property of the fill model. Change the model and the number moves:
+  1-bar latency brings it to +1.6 bp.
+
+### Walk-forward and look-ahead
+
+Every calibrated parameter (VWAP profile, POV rate) is built only from days before the one traded. Two checks:
+the Python recomputes each day's schedule and rate from earlier days and compares them with what the C++ used;
+and the C++ run with the last day removed must reproduce every earlier day exactly. Look-ahead bias is the most
+common way a backtest lies.
+
+### Models vs reality (be upfront)
+
+Quotes, depth, impact, latency, queue position and fees are assumptions, each a flag, each in the summary.
+Real NSE behaviour differs: real spreads and depth vary; impact is concave (roughly square-root in size), not
+linear per bar; real queue position depends on who was ahead of you. The value here is the *sensitivity*: I
+rerun with one model changed (latency 1 bar, impact ×10, touch never / always, range-based spread, a large
+parent) and show which conclusions survive. For example, impact ×10 moves POV +9.5 bp vs TWAP, because it takes
+more of its quantity in bursts with the volume.
+
+### Risk limits show up in TCA too
+
+A 200,000-share parent (about ₹26 crore) under the default limits completed only about 39%: the gross-exposure
+limit (₹10 crore) rejected children, and as the price fell the ₹10 lakh loss limit tripped the kill switch. That is the
+risk engine doing its job, and the reason a TCA report shows rejections next to costs.
+
+### C++ / Python design points
+
+- **Decorator** (`DelayedGateway`): latency added without touching the pipeline or the exchange; delay 0 is a
+  pass-through, so the default path is unchanged.
+- **Deterministic randomness**: touch fills use a hash of (sequence, price, side), not an RNG. The result
+  doesn't depend on call order, and replays are identical.
+- **Integer money, 128-bit intermediate** for the impact product, plus a cap; models never touch the risk numbers.
+- **Independent reconciliation**: Python recomputes from raw logs and fails loudly. Tampering with one schedule
+  line, one rate or one fill price is caught (I checked by doing it).

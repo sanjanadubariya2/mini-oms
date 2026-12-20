@@ -1,0 +1,11 @@
+== tsan
+tsan exit 0
+desk mt2 yield lockstep ring1                exit 0    1s  reports 0
+desk mt3 yield paced                         exit 0    1s  reports 0
+TSAN: no reports
+== paired
+paired exit 0
+== models
+wrote /mnt/c/Desktop/mini_oms/results/phase8/latency_models.csv
+models exit 0
+PERFDONE

@@ -1,0 +1,25 @@
+data  /mnt/c/Desktop/mini_oms/results/phase8/scenarios/volume_spikes.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== POV  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit none, rate 0.00% (final 30 min: 0.30%), min child 1
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to calibrate the POV rate from
+2026-12-11    5000/5000     209    1281.46    1282.33    1279.40     -6.8 bp    +16.1 bp
+2026-12-14    5000/5000     310    1280.99    1282.21    1291.40     -9.5 bp    -80.6 bp
+2026-12-15    5000/5000     304    1276.55    1276.67    1280.00     -0.9 bp    -27.0 bp
+2026-12-16    4983/5000     329    1254.24    1255.82    1270.00    -12.6 bp   -124.1 bp
+2026-12-17    5000/5000     201    1234.16    1235.59    1241.40    -11.6 bp    -58.3 bp
+2026-12-18    5000/5000     301    1254.48    1254.45    1243.40     +0.2 bp    +89.1 bp
+mean                                                                 -6.9 bp    -30.8 bp
+
+== strategy comparison: means over the 6 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+POV           99.9%       4997     -6.9 bp    -30.8 bp    0.035%     276     276       0%      9.7 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 1654  shares 29983 (29983 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_pov.csv, results/algo_metrics.csv, results/orders_pov.csv, results/schedule_pov.csv

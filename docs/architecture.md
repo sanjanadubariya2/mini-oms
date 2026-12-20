@@ -75,6 +75,7 @@ Phase 3 options (all off or backward compatible by default, except the order ses
 | [1] Feed handler | `feed_handler.h` | `feed_handler.cpp` | Seq gaps / stale, price sanity, maintains `MarketState` (incl. running VWAP) |
 | [2] Strategy | `strategy.h` | `strategy.cpp` | `Strategy` interface (+ Phase 7 optional order-control hooks, `OrderControl`); `PeriodicStrategy` (Phase 2); `ScheduleStrategy` (TWAP/VWAP via cumulative schedule + catch-up) |
 | Execution algos | `exec_algos.h` | `exec_algos.cpp` | Phase 7: `PovStrategy`, `IcebergStrategy` (broker-side), `PassiveStrategy`; `vwap_weights` (sum / median / capped / TWAP blend); `volume_tracking_gap_pct` |
+| Simulation models | `delayed_gateway.h`, `csv_loader.h`, `matching_engine.h` | `csv_loader.cpp`, `matching_engine.cpp` | Phase 8: `DelayedGateway` (order latency in bars), `SpreadModel`, synthetic impact and touch-fill probability in the book; TCA in `tools/tca.py` (§19) |
 | Analytics | `analytics.h` | `analytics.cpp` | Day split, bucket volumes for VWAP profile, window benchmarks, `cost_bps` |
 | [3] Risk | `risk.h` | `risk.cpp` | Phase 4 `RiskEngine` (one account): child / notional / parent / long / short / gross / open-order / rate limits, price collar, stale data, loss and drawdown kill switch (persistent, manual reset), atomic check-and-reserve, reservations synced from the OMS, decision log; `ConcurrentRiskEngine` for threads (§15) |
 | [4] Execution | `execution.h` | `execution.cpp` | Registers the order in the OMS, then `gateway.send_order` |
@@ -394,7 +395,7 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs (`desk`, Phase 6, is a third), 28 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+programs (`desk`, Phase 6, is a third), 29 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). `-DOMS_TSAN=ON` builds
 everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `tools/tsan_tests.sh`, Phase 5); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
@@ -430,6 +431,7 @@ everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `to
 | `account_risk` | Phase 6: unknown pairs / clients / instruments; orders on three instruments exhaust one account gross limit (the fourth is refused though its pair would pass; a cancel frees room); clients independent; partial fills and UNCERTAIN keep reservations; open orders and rate across instruments; loss limit kills every instrument, reset needs a reason; pair refusals pass through untouched; overflow refused; 4,000-step random sequence over 2 clients × 5 instruments with invariants and gross at approval <= limit |
 | `desk` | Phase 6: two parents of one client on one instrument plus another client's opposite parent (independent OMSs, per (client, instrument) positions); determinism; account limit binding across instruments; invalid instrument / client / quantity, unknown-id packets, a parent refused at registration; Zipf rates with sparse instruments (no child without an update, sparse parents underfill); per-instrument recovery leaves untouched instruments identical to a clean run; sharded lockstep == single-threaded (2 and 3 shards, spin and yield); free-running sharded consistent; account limits hold across 3 shards (gross and open orders); 1-slot request ring loses nothing; 10 start / stop cycles; run configuration checked |
 | `exec_algos` | Phase 7: POV arithmetic, volume before the window ignored, open orders counted, own fills off the tape, parent limit (IOC, nothing beyond it), deadline by urgency (low underfills < medium < high completes); iceberg: one child at a time, replenish after full fill only (not on a partial), amend down / below filled, cancel_all, window end cancels; touching the price fills under `at` but not under `through`, trading through does; passive re-prices, crosses when behind, completes at medium, low ends within tolerance, nothing left resting; VWAP sum / median / capped / blend / lookback; no look-ahead for all five algos; bar stamp; threaded mode refuses Phase 7 algos |
+| `tca_models` | Phase 8: delayed orders meet a later tick (and stay open meanwhile); impact moves the synthetic book, decays, resets daily, and is capped at ±50% both ways; touch fills: 0% never, 100% always, 50% about half and reproducible; spread from the bar range, rounded up to the tick; walk-forward POV rate from earlier days only (today's volume cannot change it), first day skipped; order and schedule logs |
 | `threaded` | Phase 5: `ThreadedSession` vs `AlgoSession` field by field (every fill): lockstep in touch and book under every policy; free-running touch; 2-slot rings everywhere (lockstep exact, free-running loses nothing, rings really fill); fills in order; paced replay; an exception on the gateway thread and on the OMS thread reaches the caller and every thread exits; 20 start / stop cycles; latency stages land in their thread's recorder with nothing dropped; stage masks |
 | `md_recovery` | arbiter hard wait bound and seq sanity window (B8); Hold policy; retransmit fills holes out of order; out-of-window → snapshot; stale until a snapshot works; timeouts and late answers; recovery buffer overflow; unfillable hole does not loop (regression); missing tail; stale data stops the strategy; over real UDP + TCP: one line dead, both lines lossy (all recovered), lost tail after end-of-session, out-of-window snapshot, unrecoverable gap → stale → trusted again; multicast A/B on loopback |
 
@@ -1063,3 +1065,63 @@ volume-tracking gap: the mean over bucket ends of |our filled share of the paren
 window volume|. `tools/phase7_summary.py` recomputes each of these from the fills and the bars CSV, adds the
 shortfall vs arrival with unfilled shares charged at the window's last price, and fails on any mismatch.
 
+
+## 19. Transaction cost analysis and simulation models (upgrade Phase 8)
+
+Phase 8 adds a reproducible evaluation pipeline in Python (`tools/tca.py`, configured by `tools/tca_config.json`)
+and the C++ model switches it drives. Results: `results/phase8/` and the Phase 8 section of `results/analysis.md`.
+
+### What is observed and what is modelled
+
+| | source | where it is set |
+|---|---|---|
+| prices, volumes per minute | **observed**: `data/RELIANCE_1m.csv` | – |
+| bid / ask | model: close ± half spread, optionally widened by the bar's range | `--half-spread`, `--spread-range-pct` (`SpreadModel`) |
+| liquidity, partial fills | model: synthetic depth levels sized from bar volume (Phase 1) | `--depth-levels/-bps/-min` |
+| order latency | model: requests reach the exchange N bars later | `--order-delay-ticks` (`DelayedGateway`) |
+| market impact | model: net taking flow moves later quotes, decaying | `--impact-bps`, `--impact-decay-pct` |
+| passive queue position | model: trade-through only, or a seeded chance at the touch | `--passive-fill`, `--touch-fill-pct` |
+| fees | model: illustrative Indian delivery charges, in Python | `tca_config.json` `fees` |
+| scenarios other than `historical` | **synthetic**: transforms / resamples of the observed bars | `tca_config.json` `scenarios` |
+
+### C++ additions (all default to the earlier behaviour; every earlier checksum still matches)
+
+- **`SpreadModel`** (`csv_loader.h`): `half = max(half_spread, ceil_to_tick((high − low) × range_pct / 200))`.
+- **`DelayedGateway`** (`delayed_gateway.h`): a decorator over any `OrderGateway`. New / cancel / replace requests
+  wait in a `std::deque` with a due tick and are released, in order, after the inner gateway has seen that tick.
+  Delay 0 passes straight through. In-process (`--orders sim --threads st`) only.
+- **Impact** (`MatchingEngine`): taker quantity against synthetic depth accumulates in `flow_` (+ buys, − sells).
+  At each tick `impact = impact × decay + bps × flow / volume × 100 × price`, in milli-paise, rounded to the
+  nearest tick and added to both synthetic sides. 128-bit intermediate, capped at ±50% of the price; reset daily.
+- **Touch fills**: under `through`, a resting order whose price the opposite side reaches exactly trades with
+  probability `touch_fill_pct`, decided by a hash of (sequence, price, side): reproducible, no RNG state.
+- **Walk-forward POV rate** (`--pov-rate-bps 0`): rate = parent / (median earlier-day window volume + parent),
+  rounded up; the first day (no history) is skipped, as VWAP's is.
+- **Logs** for reconciliation (with `--metrics 1` or a Phase 7 algo): `orders_<algo>.csv` (every child: qty,
+  limit, cumulative quantity and notional, final status, creation time), `schedule_<algo>.csv` (the target the
+  strategy used), extra `algo_metrics.csv` columns (risk rejects, exchange cancels, anomalies, unsettled, POV
+  rate); `--latency-samples F` writes every latency sample.
+
+### The Python pipeline (`tools/tca.py prepare | run | analyze | all`)
+
+1. **prepare**: writes the synthetic scenarios (seeded) and a run plan: every experiment × algo, each algo alone.
+   Rising / falling / sideways replace each day's straight-line trend and keep the deviations; high volatility
+   scales the deviations (bar ranges too); low liquidity scales volume and thins the depth; volume spikes multiply
+   random 10-minute windows; `bootstrap_30d` builds 30 days from 15-minute blocks of the real days. Every bar is
+   checked: OHLC order, 5-paise grid, volume ≥ 0. Sensitivity runs change one model on the observed bars.
+2. **run**: one shell script (`results/phase8/runs.sh`, WSL on Windows), 4 runs in parallel, then one serial
+   latency run per algo.
+3. **analyze**: recomputes every metric from the raw fills, orders and bars, never from the C++ summaries, then
+   reconciles (exit 1 on any mismatch): fills vs each order's cumulative quantity and notional; filled quantity,
+   fills, orders, participation, tracking gap and costs vs `algo_metrics.csv`; each schedule and POV rate vs a
+   walk-forward recompute from earlier days; a repeat run byte-identical; and a run with the last day removed
+   giving identical results for the earlier days (no look-ahead).
+
+Statistics: per experiment, the days every algo traded; paired differences vs TWAP per day; 95% percentile
+bootstrap CI of the mean (10,000 resamples); two-sided sign-flip permutation test (exact up to 16 days); Holm
+correction over the experiment's 8 comparisons. With 6 days the smallest possible p is 2/64 = 0.031, which can
+never survive Holm over 8 comparisons; the summary says so instead of ranking.
+
+Tests: `test_tca_models` (C++: delay, impact incl. the cap, touch probability, spread model, POV calibration and
+logs) and `tests/python/test_tca.py` (scenario transforms keep OHLC and the grid and are seeded, shortfall with
+opportunity cost, cost decomposition, fees, walk-forward schedule and rate, permutation test, Holm, bootstrap).

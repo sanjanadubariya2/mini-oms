@@ -9,6 +9,7 @@
 #include "time_util.h"
 
 #include <atomic>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -104,6 +105,19 @@ bool same_results(const Results& a, const Results& b) {
                 x.avg_px != y.avg_px || x.risk_rejects != y.risk_rejects || x.anomalies != y.anomalies ||
                 x.late_fills != y.late_fills || x.unsettled != y.unsettled || x.cancels != y.cancels ||
                 x.cancelled_qty != y.cancelled_qty || !same_fills(x.fills, y.fills)) {
+                std::fprintf(stderr,
+                             "  differs: algo %zu day %d: filled %lld/%lld orders %llu/%llu avg %lld/%lld "
+                             "risk_rejects %llu/%llu anomalies %llu/%llu late %llu/%llu unsettled %llu/%llu "
+                             "cancels %llu/%llu fills %zu/%zu\n",
+                             k, static_cast<int>(x.date), static_cast<long long>(x.filled), static_cast<long long>(y.filled),
+                             static_cast<unsigned long long>(x.orders), static_cast<unsigned long long>(y.orders),
+                             static_cast<long long>(x.avg_px), static_cast<long long>(y.avg_px),
+                             static_cast<unsigned long long>(x.risk_rejects), static_cast<unsigned long long>(y.risk_rejects),
+                             static_cast<unsigned long long>(x.anomalies), static_cast<unsigned long long>(y.anomalies),
+                             static_cast<unsigned long long>(x.late_fills), static_cast<unsigned long long>(y.late_fills),
+                             static_cast<unsigned long long>(x.unsettled), static_cast<unsigned long long>(y.unsettled),
+                             static_cast<unsigned long long>(x.cancels), static_cast<unsigned long long>(y.cancels),
+                             x.fills.size(), y.fills.size());
                 return false;
             }
         }

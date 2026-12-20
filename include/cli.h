@@ -62,6 +62,11 @@ constexpr const char* kBookUsage = R"(exchange model:
   --passive-fill R   when a resting limit order fills (an assumption about the queue ahead):
                      at: once the opposite touch reaches its price (default, Phase 1 rule)
                      through: only when the market trades through its price (conservative)
+  --touch-fill-pct N with through: a level reaching a resting order's price exactly trades with it
+                     N % of the time (deterministic; 0 = through, 100 = at) (default 0)
+  --impact-bps N     synthetic market impact: net liquidity taken in a bar moves the next bar's
+                     synthetic book N bps per 1% of bar volume (default 0 = off)
+  --impact-decay-pct N  share of the shift left after each bar (default 50)
 )";
 
 // Consumes one exchange-model option. Returns false if `key` is not one of them.
@@ -72,6 +77,9 @@ inline bool book_option(const std::string& key, const std::string& val, FillMode
     else if (key == "--depth-bps") b.depth_bps = integer(val, key, 0, 10'000);
     else if (key == "--depth-min") b.depth_min_qty = integer(val, key, 0, 1'000'000'000);
     else if (key == "--passive-fill") b.passive_fill = parse_passive_fill(val);
+    else if (key == "--touch-fill-pct") b.touch_fill_pct = integer(val, key, 0, 100);
+    else if (key == "--impact-bps") b.impact_bps_per_pct = integer(val, key, 0, 10'000);
+    else if (key == "--impact-decay-pct") b.impact_decay_pct = integer(val, key, 0, 100);
     else return false;
     return true;
 }

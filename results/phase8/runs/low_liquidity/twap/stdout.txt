@@ -1,0 +1,24 @@
+data  /mnt/c/Desktop/mini_oms/results/phase8/scenarios/low_liquidity.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.87    1296.66    1317.60    +32.5 bp   -127.0 bp
+2026-12-11    5000/5000      66    1282.93    1283.34    1279.40     -3.2 bp    +27.6 bp
+2026-12-14    5000/5000      66    1283.20    1283.32    1291.40     -0.9 bp    -63.5 bp
+2026-12-15    5000/5000      66    1276.40    1276.71    1280.00     -2.4 bp    -28.1 bp
+2026-12-16    5000/5000      66    1253.99    1254.39    1270.00     -3.2 bp   -126.1 bp
+2026-12-17    5000/5000      66    1236.32    1236.55    1241.40     -1.9 bp    -40.9 bp
+2026-12-18    5000/5000      66    1253.83    1253.58    1243.40     +2.0 bp    +83.9 bp
+mean                                                                 +3.3 bp    -39.2 bp
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+TWAP         100.0%       5000     +3.3 bp    -39.2 bp    0.359%      66     253       0%      5.6 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(20 sh, 0.30% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 1768  shares 35000 (35000 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/algo_metrics.csv, results/orders_twap.csv, results/schedule_twap.csv

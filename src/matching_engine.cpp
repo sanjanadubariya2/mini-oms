@@ -1,5 +1,7 @@
 #include "matching_engine.h"
 
+#include "rng.h"
+
 #include "prefault.h"
 #include "time_util.h"
 
@@ -33,6 +35,11 @@ std::string describe(const BookConfig& c) {
     std::string out = buf;
     // Only mentioned when not the Phase 1 default, so earlier outputs stay byte-identical.
     if (c.passive_fill == PassiveFill::Through) out += "; resting orders fill only when traded through";
+    if (c.touch_fill_pct > 0) out += " (or at their price " + std::to_string(c.touch_fill_pct) + "% of the time)";
+    if (c.impact_bps_per_pct > 0) {
+        out += "; synthetic impact " + std::to_string(c.impact_bps_per_pct) + " bps per 1% of bar volume, " +
+               std::to_string(c.impact_decay_pct) + "% left per bar";
+    }
     return out;
 }
 
@@ -218,6 +225,8 @@ void MatchingEngine::expire_day() {
     }
     client_ids_.clear();  // client order ids are unique per session per trading day
     clients_.clear();
+    flow_ = 0;            // impact does not carry over to the next day
+    impact_mp_ = 0;
 }
 
 Qty MatchingEngine::level_qty(std::uint32_t bar_volume) const {
@@ -231,8 +240,31 @@ void MatchingEngine::refresh_synthetic(const Tick& t) {
     if (config_.depth_levels <= 0) return;
 
     const Qty q = level_qty(t.volume);
+    // Impact: last tick's net taking flow shifts this tick's synthetic book (decaying).
+    Price shift = 0;
+    if (config_.impact_bps_per_pct > 0) {
+        const std::int64_t vol = std::max<std::int64_t>(t.volume, 1);
+        // bps per 1% of volume: shift = bps * (flow * 100 / vol) / 10,000 * price, in milli-paise.
+        // 128-bit intermediate: bps (<= 10,000) x flow x price can pass 2^63 with deep synthetic
+        // books. The shift is capped at +-50% of the price, so the bid stays above zero.
+        __extension__ using Wide = __int128;
+        const Wide cap = static_cast<Wide>(std::max<Price>(t.last, 0)) * 500;
+        Wide next = static_cast<Wide>(impact_mp_) * config_.impact_decay_pct / 100 +
+                    static_cast<Wide>(config_.impact_bps_per_pct) * flow_ * t.last * 10 / vol;
+        if (next > cap) next = cap;
+        if (next < -cap) next = -cap;
+        impact_mp_ = static_cast<std::int64_t>(next);
+        flow_ = 0;
+        const std::int64_t tick_mp = config_.tick_size * 1'000;
+        const std::int64_t half = impact_mp_ >= 0 ? tick_mp / 2 : -tick_mp / 2;
+        shift = (impact_mp_ + half) / tick_mp * config_.tick_size;  // nearest tick
+        if (shift != 0) {
+            ++stats_.impact_ticks;
+            stats_.impact_max_paise = std::max(stats_.impact_max_paise, shift < 0 ? -shift : shift);
+        }
+    }
     if (q <= 0) return;
-    const Price ask = t.ask, bid = t.bid;
+    const Price ask = t.ask + shift, bid = t.bid + shift;
     for (int i = 0; i < config_.depth_levels; ++i) submit_synthetic(Side::Sell, ask + i * config_.tick_size, q);
     for (int i = 0; i < config_.depth_levels; ++i) {
         const Price px = bid - i * config_.tick_size;
@@ -248,7 +280,15 @@ void MatchingEngine::submit_synthetic(Side side, Price px, Qty qty) {
     // Through: trade only with participants priced strictly better than this level, and if one
     // still rests AT this price, don't rest here either (that would lock the book): the unknown
     // real queue ahead of the participant is assumed to absorb this level.
-    const bool through = config_.passive_fill == PassiveFill::Through;
+    bool through = config_.passive_fill == PassiveFill::Through;
+    if (through && config_.touch_fill_pct > 0) {  // Phase 8: sometimes the queue ahead was short enough
+        const std::uint64_t h = mix64(last_seq_ * 0x9E37'79B9ull ^ static_cast<std::uint64_t>(px) << 1 ^
+                                      (side == Side::Buy ? 1u : 0u));
+        if (static_cast<std::int64_t>(h % 100) < config_.touch_fill_pct) {
+            through = false;
+            ++stats_.touch_fills_allowed;
+        }
+    }
     const Price limit = !through ? px : side == Side::Sell ? px + config_.tick_size : px - config_.tick_size;
     const Qty traded = book_.match(side, limit, qty, kSyntheticSession, events_);
     for (const BookEvent& e : events_) {
@@ -307,7 +347,10 @@ void MatchingEngine::execute(SessionId session, OrderId id, std::uint32_t ref, T
         report(session, ExecType::Fill, id, c, e.qty, e.px, qty - done, ExecReason::None);
         ++stats_.trades;
         stats_.participant_qty += e.qty;
-        if (e.maker.session == kSyntheticSession) stats_.synthetic_qty += e.qty;
+        if (e.maker.session == kSyntheticSession) {
+            stats_.synthetic_qty += e.qty;
+            flow_ += c.side == Side::Buy ? e.qty : -e.qty;  // impact model input (taking flow only)
+        }
     }
     sum.executed_qty = done;
     if (done > 0) sum.avg_px = rounded_avg_price(sum.notional, done);

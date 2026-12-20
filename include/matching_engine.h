@@ -90,6 +90,20 @@ struct BookConfig {
     //            queue was ahead at X must have been used up. Conservative; touching never fills.
     // Orders that take liquidity (market, marketable limit) are not affected.
     PassiveFill passive_fill = PassiveFill::AtPrice;
+    // Phase 8, with Through only: on each tick, each synthetic level that reaches a resting
+    // participant's price exactly trades with it with this probability (deterministic: a hash of
+    // the tick's sequence number and the price). 0 = Through, 100 = AtPrice. A queue-position
+    // ASSUMPTION: "some of the time, the queue ahead of us was short enough".
+    std::int64_t touch_fill_pct = 0;
+
+    // Phase 8: synthetic market impact, an ASSUMPTION. Participants' net liquidity-taking flow
+    // in a tick (buys - sells, against synthetic depth) moves the next tick's synthetic book by
+    // impact_bps_per_pct basis points per 1% of that bar's volume; the shift then decays to
+    // impact_decay_pct % of itself each tick, and resets at the day's end. Only the simulated
+    // book moves: the historical feed the strategies see does not (they meet their impact only in
+    // their fills). 0 = off (the Phase 1 book).
+    std::int64_t impact_bps_per_pct = 0;
+    std::int64_t impact_decay_pct   = 50;
 
     // Memory: resting orders preallocated, and the arena behind the price-level maps and
     // the client-id index. Beyond these the engine still works but allocates.
@@ -121,6 +135,9 @@ struct EngineStats {
     Qty           participant_qty  = 0;  // shares traded by participants (each trade counted once)
     Qty           synthetic_qty    = 0;  // of those, shares whose counterparty was synthetic depth
     std::uint64_t synthetic_withheld = 0;  // Phase 7, Through: synthetic levels not rested (a participant sat there)
+    std::uint64_t touch_fills_allowed = 0; // Phase 8: synthetic levels allowed to trade at a participant's price
+    Price         impact_max_paise    = 0; // Phase 8: largest |shift| applied to the synthetic book
+    std::uint64_t impact_ticks        = 0; // Phase 8: ticks on which the book was shifted
     std::uint64_t cancels          = 0;  // participant orders/remainders cancelled, any reason
     std::uint64_t expired          = 0;
     std::uint64_t self_trade_cancels = 0;
@@ -226,6 +243,8 @@ private:
     std::vector<SessionState> sessions_;   // index = SessionId; [0] is the synthetic owner
     std::vector<BookEvent>    events_;     // reused scratch buffers
     std::vector<BookId>  synthetic_ids_;
+    std::int64_t         flow_ = 0;       // Phase 8: participants' net taking flow this tick (buy +)
+    std::int64_t         impact_mp_ = 0;  // Phase 8: current shift of the synthetic book, milli-paise
     std::vector<BookOrder>    scratch_;
 
     bool          has_market_ = false;

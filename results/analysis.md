@@ -634,4 +634,115 @@ Passive's strategy stage includes `manage()`: its replace requests go through ri
 once warm.
 
 
+### Upgrade Phase 8: transaction cost analysis, 2026-12-20 (working tree on top of 98d92d5)
+
+Machine as before (Ryzen 7 6800H, WSL2, 4 vCPUs, g++ 15.2). Pipeline: `python tools/tca.py all` (config
+`tools/tca_config.json`, outputs `results/phase8/`). Parent: buy 5,000 shares 09:30–15:00 IST, 5-minute buckets, max
+child 500; each algo alone in its own process and book; `--bar-stamp close`, walk-forward VWAP profile (all earlier
+days) and POV rate (`--pov-rate-bps 0`). **Observed:** the 1-minute bars only. **Modelled (assumptions):** half
+spread 5 paise, 5 synthetic depth levels of 1% of bar volume (min 100), impact 5 bp per 1% of bar volume (50% decay
+per bar), passive fills on trade-through plus 25% at the touch, no order delay, illustrative fees 15.4 bp per buy.
+Statistics over the days every algo traded (the first day has no history for VWAP and POV).
+
+**Reconciliation.** 141,115 independent checks, 0 mismatches (`results/phase8/reconciliation.txt`). Covered: every
+child's cumulative quantity and notional against its fills; filled quantity, fills, orders, participation, tracking
+gap and both costs against `algo_metrics.csv`; every schedule and POV rate against a walk-forward recompute; a repeat
+run byte-identical; a run with the last day removed giving identical earlier days. Tampering with one schedule line,
+one POV rate and one fill price was caught, each by several checks.
+
+**Observed bars** (6 days; shortfall vs arrival including unfilled shares at the last price; + = cost):
+
+| algo | completion | shortfall bp [95% bootstrap CI] | vs VWAP bp | spread bp | depth + impact bp | fees bp | fills / orders | at/below bid |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TWAP | 100% | −26.0 [−77.4, +28.7] | −3.1 | +0.4 | +0.1 | 15.4 | 66 / 66 | 0% |
+| VWAP | 100% | −25.4 [−78.6, +28.7] | −2.5 | +0.4 | +0.2 | 15.4 | 70 / 66 | 0% |
+| POV | 98.1% | −24.8 [−79.0, +32.3] | −1.8 | +0.4 | +1.1 | 15.1 | 312 / 312 | 0% |
+| iceberg | 61.3% | −22.7 [−63.2, +25.1] | −21.4 | −0.4 | +0.0 | 9.4 | 20 / 16 | 100% |
+| passive | 100% | −21.9 [−72.5, +31.6] | +1.0 | +0.0 | +3.9 | 15.4 | 63 / 60 | 45% |
+
+**Paired difference vs TWAP in shortfall** (bp, mean [95% bootstrap CI], Holm-adjusted sign-flip p over the
+experiment's 8 comparisons). Days: 6 except bootstrap (29).
+
+| experiment | data | VWAP | POV | iceberg | passive |
+|---|---|---:|---:|---:|---:|
+| historical | observed | +0.6 [−2.3, +3.4] 1.00 | +1.2 [−3.1, +5.5] 1.00 | +3.3 [−10.2, +21.6] 1.00 | +4.1 [+3.0, +5.3] 0.25 |
+| rising | synthetic | +6.3 [+3.7, +8.8] 0.25 | +11.6 [+2.5, +21.9] 0.25 | +34.3 [+26.1, +42.0] 0.25 | +2.5 [+1.1, +3.9] 0.25 |
+| falling | synthetic | −3.9 [−7.5, −0.7] 0.75 | −4.3 [−16.4, +4.0] 1.00 | +10.3 [−14.8, +35.9] 1.00 | +5.0 [+3.8, +6.2] 0.25 |
+| sideways | synthetic | +1.2 [−0.9, +3.3] 1.00 | +3.6 [+0.7, +7.6] 0.47 | −6.2 [−18.2, +7.5] 1.00 | +4.0 [+2.5, +5.5] 0.25 |
+| high volatility | synthetic | +2.4 [−2.1, +6.9] 1.00 | +5.2 [−2.8, +15.1] 1.00 | −14.4 [−39.4, +12.6] 1.00 | +10.0 [+7.0, +13.5] 0.25 |
+| low liquidity | synthetic | +2.2 [−0.4, +4.8] 0.78 | +3.2 [−2.2, +8.6] 1.00 | −3.1 [−10.9, +2.9] 1.00 | +4.3 [+3.1, +5.7] 0.25 |
+| volume spikes | synthetic | +1.4 [−1.3, +4.7] 1.00 | −4.8 [−12.1, +2.4] 1.00 | +3.3 [−10.2, +21.3] 1.00 | +4.1 [+3.0, +5.3] 0.25 |
+| bootstrap 30d | synthetic | −2.0 [−3.4, −0.6] 0.06 | −1.1 [−6.6, +3.8] 1.00 | +0.1 [−14.0, +16.3] 1.00 | +4.2 [+3.5, +4.8] <0.001 |
+| latency 1 bar | observed + model | +0.6 [−2.4, +3.4] 1.00 | +1.5 [−2.5, +5.5] 1.00 | +0.8 [−10.7, +15.5] 1.00 | +1.6 [+0.3, +2.8] 0.75 |
+| impact ×10 | observed + model | +0.7 [−2.0, +3.5] 1.00 | +9.5 [+6.7, +12.5] 0.25 | +1.8 [−11.6, +20.5] 1.00 | +2.7 [+1.3, +4.1] 0.25 |
+| touch never / always | observed + model | +0.6 / +0.6 | +1.2 / +1.2 | +3.3 / +4.5 | +4.4 / +3.8 |
+| range-based spread | observed + model | +0.6 [−2.3, +3.3] 1.00 | +2.0 [−2.5, +6.4] 1.00 | −0.1 [−11.0, +10.4] 1.00 | +2.9 [+1.4, +4.4] 0.25 |
+| 50,000-share parent | observed + model | +1.8 [−0.8, +4.6] 1.00 | +1.7 [−5.3, +8.5] 1.00 | −4.9 [−13.8, +4.1] 1.00 | +1.5 [−1.1, +4.0] 1.00 |
+
+Findings:
+- **No ranking is statistically supported on the observed data.** With 6 paired days the smallest possible
+  sign-flip p is 2/64 = 0.031, and none of the 8 comparisons can pass Holm. Every "p 0.25" above is that floor:
+  all 6 days had the same sign. The 30-day bootstrap gives p < 0.001 for passive, but its days are resampled
+  from the same 7, so it overstates the evidence.
+- **The day's drift dominates every level.** TWAP's shortfall is −26 bp on the observed days, about +53 bp on
+  rising days and −77 bp on falling days (same noise, trend replaced). Paired differences cancel most of it.
+- **Iceberg** (display 200, peg at the bid) finishes only 61% on the observed days and 27% on rising days, where
+  it "beats" VWAP by 75 bp on what it filled but has the worst shortfall (+87 bp) once unfilled shares are charged.
+- **Passive** pays +3 to +5 bp vs TWAP in almost every setting, +10 bp under high volatility. Its fills arrive
+  as the price trades through it (adverse selection: +3.9 bp depth + impact against the decision mid), and it
+  crosses when behind. The touch rule hardly matters (+4.4 never, +4.1 at 25%, +3.8 always); a one-bar order
+  delay cuts it to +1.6.
+- **POV** is the most sensitive to impact: ×10 impact adds +9.5 bp vs TWAP. It trades with the volume, in bursts
+  that move the synthetic book, while TWAP's fixed slices are smaller relative to busy bars.
+- **Risk limits show in TCA.** A 200,000-share parent (about ₹26 crore) under the default limits: 39% completion,
+  933–1,214 risk rejects over the 6 days for TWAP, VWAP, POV and passive (iceberg, one slice at a time, none). The
+  decision log of a TWAP rerun over all 7 days shows the two reasons: 960 gross-exposure refusals (₹10 crore
+  limit) and 462 after the loss kill switch tripped (₹10 lakh), against 588 passes. Sized at 50,000 shares with
+  the loss limit scaled, TWAP, VWAP and passive complete (POV 88%, iceberg 48%) and depth + impact rises to 5–7 bp.
+- Fees (illustrative, 15.4 bp per buy) are proportional to filled value. They never reorder strategies that fill
+  the same quantity, and they make an unfinished parent look cheaper.
+
+**Execution quality vs profitability.** These numbers measure how well a decision to buy was carried out, against
+the arrival price and the market VWAP. They say nothing about whether buying was right: the falling-market
+"savings" come from the market, not the algorithm, and a well-executed buy before a fall still loses money.
+
+**Hot path** (paired against `98d92d5`, 8 pairs, RelWithDebInfo, `--latency`, `results/phase8/paired/`; medians
+of the runs' percentiles, ns). Absolute values are higher than in Phase 7 on both builds: the machine was slower
+today, which the pairing cancels.
+
+| fill model | t2t p50 HEAD → tree | per-pair p50 difference | t2t p99 HEAD → tree | risk p50 |
+|---|---:|---:|---:|---:|
+| touch | 386 → 380 | −120 to +90, no consistent sign | 1,107 → 751 | 116 → 111 |
+| book | 1,332 → 1,352 | −41 to +39, 7 of 8 higher | 2,976 → 2,720 | 120 → 120 |
+
+The book path gained one add per synthetic trade (the impact flow) and one branch per tick; +20 ns (1.5%) at p50 is
+at the edge of the noise. `bench_book` (3 alternating runs each): every operation within the run-to-run spread
+(engine `add_order` 1,013–1,113 vs 1,028–1,143 ns/op).
+
+Cost of turning the models on (`tools/phase8_latency.sh`, 5 reps, medians of tick-to-trade p50 / p99, ns):
+
+| algo | off | impact + touch | + 1-bar order delay |
+|---|---:|---:|---:|
+| TWAP | 1,433 / 3,116 | 1,573 / 3,547 | 1,493 / 3,096 |
+| VWAP | 1,453 / 3,738 | 1,593 / 4,479 | 1,463 / 3,056 |
+| POV | 1,453 / 2,635 | 1,573 / 2,755 | 1,763 / 3,507 |
+| iceberg | 1,753 / 4,048 | 1,844 / 5,891 | 1,964 / 4,539 |
+| passive | 1,533 / 3,658 | 1,653 / 5,721 | 1,613 / 3,687 |
+
+The impact model adds ~120–140 ns per tick at p50: the 128-bit shift computation and shifted rebuild of the
+synthetic book. With a delay, tick-to-trade is measured when the delayed order is finally sent, so that column
+compares different paths. Latency ECDFs per stage: `results/phase8/plots/latency_distributions.png`.
+
+Tests: `tools/phase6_regression.sh results/phase8/regression` → RelWithDebInfo, Release and Debug: 0 warnings,
+29/29 suites; touch 6/6 and book 6/6 checksums match; desk identical. `tools/tsan_tests.sh`: 33 runs, no reports.
+`tests/python`: 15 tests pass. Two earlier regression runs had `threaded` fail once each (B20: an existing,
+intermittent failure of the free-running comparison, 7 of 20 runs on HEAD itself).
+
+Limitations: one stock, 7 recorded days; bar-based VWAP; quotes, depth, impact (linear, per bar), queue position,
+latency (whole bars) and fees are assumptions, not calibrated to NSE; synthetic scenarios reuse the observed noise
+and are not independent evidence; nothing here describes real exchange behaviour.
+
+Reproduce: `python tools/tca.py all` (about 1 minute of simulator runs plus 15 s of analysis), `python -m unittest
+discover -s tests/python`, `bash tools/paired_latency.sh 8 results/phase8/paired`, `bash tools/phase8_latency.sh`.
+
 <!-- measurements:end -->

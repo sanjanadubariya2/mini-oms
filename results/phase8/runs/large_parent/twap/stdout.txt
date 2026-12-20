@@ -1,0 +1,25 @@
+data  /mnt/c/Desktop/mini_oms/data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== TWAP  BUY 50000 shares/day  09:30-15:00 IST  5-min buckets  max child 2000
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  50000/50000      69    1300.88    1296.66    1317.60    +32.5 bp   -126.9 bp
+2026-12-11  50000/50000      81    1283.06    1283.34    1279.40     -2.2 bp    +28.6 bp
+2026-12-14  50000/50000     109    1284.11    1283.32    1291.40     +6.2 bp    -56.5 bp
+2026-12-15  50000/50000     100    1276.90    1276.71    1280.00     +1.5 bp    -24.2 bp
+2026-12-16  50000/50000     100    1254.53    1254.39    1270.00     +1.1 bp   -121.8 bp
+2026-12-17  50000/50000      91    1236.56    1236.55    1241.40     +0.1 bp    -39.0 bp
+2026-12-18  50000/50000      90    1254.27    1253.58    1243.40     +5.5 bp    +87.4 bp
+mean                                                                 +6.4 bp    -36.0 bp
+partial fills: 178 of 640 orders ran out of book liquidity; 35900 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+TWAP         100.0%      50000     +6.4 bp    -36.0 bp    0.537%      91     305       0%      5.6 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 2135  shares 350000 (350000 against synthetic depth)  rejects 0  cancels 178  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/algo_metrics.csv, results/orders_twap.csv, results/schedule_twap.csv

@@ -13,7 +13,8 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 5 | Optional multithreaded pipeline: SPSC rings, wait policies, lockstep, metrics | **done** | 2026-12-19 |
 | 6 | Multiple instruments, client accounts, simultaneous parents; sharding with central account risk | **done** | 2026-12-20 |
 | 7 | POV, iceberg, passive; VWAP profiles; look-ahead guards; strategy comparison | **done** | 2026-12-20 |
-| 8+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| 8 | Transaction cost analysis: models, scenarios, walk-forward, paired statistics, reconciliation, charts | **done** | 2026-12-20 |
+| 9+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -704,6 +705,76 @@ iceberg in the exchange; no slice randomisation; no queue-position model beyond 
 forecast; single-threaded only; a refused intent is retried every tick. Not production-ready; no exchange
 behaviour is claimed.
 
+## Phase 8: transaction cost analysis and backtesting (done)
+
+**Problem.** `tools/analyze.py` and `tools/phase7_summary.py` reported a few costs on the observed week under one
+set of fill assumptions. The assignment: a reproducible TCA pipeline for all five algos with a full metric set
+(average price, VWAP, arrival slippage, shortfall with opportunity cost, bps cost, completion, participation,
+schedule tracking, spread cost, simulated impact, fill and rejection statistics); configurable spread, liquidity,
+partial-fill, latency, fee, impact and queue models; observations kept apart from assumptions; walk-forward
+calibration; rising / falling / sideways / high-volatility / low-liquidity / volume-spike conditions; paired tests
+with CIs and no unsupported claims; reconciliation against the C++ logs; charts; and the quality-vs-profit point.
+
+**Assessment of the previous implementation.** Reusable: the shared book with synthetic depth (liquidity and
+partial fills, Phase 1), the trade-through fill rule (Phase 7), per-algo runs, `algo_metrics.csv` and fills CSVs,
+`--latency`, walk-forward VWAP profiles, `phase7_summary.py`'s recomputation idea. Missing: spread, latency, impact
+and queue-probability models; a per-order log (status, cumulative notional) and the schedule the strategy used, so a
+reconciliation could not reach below day totals; a walk-forward POV rate (it was fixed by hand); scenarios; any
+statistics beyond mean and sd; latency samples (only percentiles).
+
+**Design** ([docs/architecture.md §19](docs/architecture.md))
+- C++, all off by default: `SpreadModel` (`--half-spread`, `--spread-range-pct`), `DelayedGateway` decorator
+  (`--order-delay-ticks`), synthetic impact from net taking flow (`--impact-bps`, `--impact-decay-pct`), seeded
+  touch-fill probability under `through` (`--touch-fill-pct`), walk-forward POV rate (`--pov-rate-bps 0`), order
+  and schedule logs, extra metric columns, `--latency-samples`.
+- Python, `tools/tca.py` + `tools/tca_config.json`: seeded scenario generator (each bar checked), a run plan
+  executed in WSL (each algo alone, 4 at a time), independent recomputation of every metric, reconciliation with
+  exit 1 on mismatch, paired statistics (bootstrap CI, exact sign-flip permutation test, Holm), fees, 6 charts,
+  `results/phase8/tca_summary.md`.
+
+**Decisions.**
+- Keep money in C++ integers and statistics in Python. The simulator stays deterministic and allocation-free;
+  analysis can change without touching the hot path.
+- Fees in Python only: they are proportional to traded value and don't change any decision.
+- Paired sign-flip test instead of a t-test: 6 days, no normality assumption, exact. Holm, because 8 comparisons
+  per experiment. The summary states the smallest possible p rather than ranking.
+- Cost decomposition against the mid **at the order's decision**, not at the fill tick: at the fill tick every
+  passive fill looks aggressive (my first version did this; caught because passive showed 0% passive fills).
+- Large parent run twice: under the default limits (`limits_bind`, shows the risk engine in the TCA) and with
+  limits sized to the order (`large_parent`, compares execution).
+
+**Tests** (29 C++ suites, new `tca_models`; 15 Python tests, `tests/python/test_tca.py`): delayed orders meet a
+later tick; impact moves the book, decays, resets daily and is capped both ways; touch probability 0 / 100 / ~50%
+and reproducible; spread from the bar range; walk-forward POV rate ignores today; order and schedule logs; scenario
+transforms keep OHLC order and the grid and are seeded; shortfall with opportunity cost; decomposition; fees;
+walk-forward schedule; permutation test exact and Monte-Carlo; Holm; bootstrap. Integration: the reconciliation
+itself (141,115 checks on every run), a repeat run and a truncated-history run. Tampering with one schedule line, one
+POV rate and one fill price was caught.
+
+**Found and fixed.** In my own new code: the impact product `bps × flow × price × 10` could overflow 64 bits at the
+largest accepted settings, and a large negative shift could push a bid to zero or below. Now a 128-bit intermediate,
+capped at ±50% of the price, with a test. Also mine: the touch-fill test read engine stats through a pointer after
+the engine was replaced; the capped-impact test first tripped its own loss kill switch. **Found, not fixed (B20):**
+the Phase 5 free-running threaded comparison fails intermittently (HEAD `98d92d5` 7 of 20 runs). On the failing day
+every order went unanswered. The test now prints the differing fields; see UPGRADE_ROADMAP.md.
+
+**Test results** (2026-12-20, final): `tools/phase6_regression.sh results/phase8/regression` → RelWithDebInfo,
+Release, Debug: 0 warnings, 29/29; `--fill-model touch` 6/6 match the Phase 0 checksums, `book` 6/6 match Phase 1;
+desk single-threaded repeatable, sharded lockstep identical. `tools/tsan_tests.sh`: 33 runs, no reports. Python:
+15/15. `tools/tca.py all`: 85 runs + 5 latency runs, exit 0 each, 141,115 checks, 0 mismatches. Two earlier
+regression runs each had one `threaded` failure (B20).
+
+**Measurements** (results/analysis.md, results/phase8/): on the observed days no strategy difference survives
+correction (smallest possible p 0.031 with 6 days); passive +4.1 bp shortfall vs TWAP [+3.0, +5.3], consistent in
+every scenario but model-bound (+1.6 with a one-bar delay); iceberg 27% complete and worst shortfall on rising days
+despite "beating" VWAP by 75 bp; POV +9.5 bp vs TWAP under ×10 impact; a ₹26 crore parent stops at 39% under default
+limits. Hot path paired vs `98d92d5`: touch unchanged; book +20 ns p50 (1.5%, 7 of 8 pairs), p99 lower. Models on:
++120–140 ns per tick.
+
+**Limitations.** One stock, 7 days; bar-based VWAP; every model is an uncalibrated assumption (linear per-bar
+impact, fixed touch probability, latency in whole bars); synthetic scenarios reuse the observed noise; fees
+illustrative. This is a simulator's TCA, not a statement about real execution on NSE. Not production-ready.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
@@ -713,7 +784,9 @@ behaviour is claimed.
 - [x] Phase 4 committed (`9f17cea`).
 - [x] Phase 5 committed (`5b1159e`).
 - [x] Phase 6 committed (`80026f4`).
-- [ ] Commit Phase 7 (left to the user; uncommitted working tree).
+- [x] Phase 7 committed (`98d92d5`).
+- [ ] Commit Phase 8 (left to the user; uncommitted working tree).
+- [ ] B20: the intermittent free-running `threaded` failure (Phase 5 code or test).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
 - [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
   full-speed runs ok); B3, B13 and the risk part of P4 fixed in Phase 4.

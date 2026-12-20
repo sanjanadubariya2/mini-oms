@@ -1,0 +1,50 @@
+{
+  "_about": "Upgrade Phase 8 TCA configuration. Everything under 'models' and 'fees' and every non-historical scenario is an ASSUMPTION chosen for this simulator, not an observation. The only observations are the bars in data/RELIANCE_1m.csv (price, volume per minute).",
+  "seed": 20261220,
+  "data": "data/RELIANCE_1m.csv",
+  "binary": "build-release/mini_oms",
+  "parent": {"side": "buy", "qty": 5000, "start": "09:30", "end": "15:00", "slice_min": 5, "max_child": 500},
+  "algos": ["twap", "vwap", "pov", "iceberg", "passive"],
+  "strategy_args": ["--bar-stamp", "close", "--lookback", "0", "--pov-rate-bps", "0", "--urgency", "medium",
+                    "--display", "200", "--metrics", "1"],
+  "models": {
+    "spread":    {"half_spread_paise": 5, "range_pct": 0},
+    "liquidity": {"depth_levels": 5, "depth_bps": 100, "depth_min": 100},
+    "latency":   {"order_delay_ticks": 0},
+    "impact":    {"bps_per_pct": 5, "decay_pct": 50},
+    "passive":   {"rule": "through", "touch_fill_pct": 25}
+  },
+  "fees": {
+    "_about": "Illustrative Indian cash-equity DELIVERY charges as fractions of traded value, in basis points. Rates change: check current broker / exchange / SEBI schedules before quoting. Not authoritative.",
+    "brokerage_bps": 3.0,
+    "exchange_txn_bps": 0.297,
+    "sebi_bps": 0.01,
+    "stt_buy_bps": 10.0,
+    "stt_sell_bps": 10.0,
+    "stamp_buy_bps": 1.5,
+    "gst_pct_on_brokerage_and_charges": 18.0
+  },
+  "scenarios": {
+    "historical":     {"about": "the recorded bars, unchanged (OBSERVED prices and volumes)"},
+    "rising":         {"about": "historical intraday noise, each day's trend replaced by +1.5%", "detrend": true, "drift_pct_per_day": 1.5},
+    "falling":        {"about": "historical intraday noise, each day's trend replaced by -1.5%", "detrend": true, "drift_pct_per_day": -1.5},
+    "sideways":       {"about": "historical intraday noise, each day's trend removed", "detrend": true},
+    "high_volatility":{"about": "deviations from each day's trend x2.5 (bar ranges too)", "vol_mult": 2.5},
+    "low_liquidity":  {"about": "volume x0.15 and thinner synthetic depth", "volume_mult": 0.15,
+                       "models": {"liquidity": {"depth_bps": 30, "depth_min": 20}}},
+    "volume_spikes":  {"about": "3 random 10-minute windows per day at 8x volume", "spikes_per_day": 3, "spike_bars": 10, "spike_mult": 8},
+    "bootstrap_30d":  {"about": "30 synthetic days: volume curves and 15-minute return blocks resampled from the 7 real days (NOT independent observations)", "bootstrap_days": 30}
+  },
+  "sensitivity": {
+    "_about": "one model changed at a time, on the historical bars",
+    "latency_1bar":   {"models": {"latency": {"order_delay_ticks": 1}}},
+    "impact_x10":     {"models": {"impact": {"bps_per_pct": 50}}},
+    "touch_never":    {"models": {"passive": {"touch_fill_pct": 0}}},
+    "touch_always":   {"models": {"passive": {"rule": "at", "touch_fill_pct": 0}}},
+    "spread_range":   {"models": {"spread": {"range_pct": 50}}},
+    "large_parent":   {"_about": "50,000 shares (about Rs 6.6 crore, under the Rs 10 crore gross limit); loss kill switch scaled to Rs 1 crore",
+                       "parent": {"qty": 50000, "max_child": 2000}, "strategy_args_extra": ["--display", "2000", "--max-loss", "10000000"]},
+    "limits_bind":    {"_about": "200,000 shares (about Rs 26 crore) under the DEFAULT risk limits: shows gross-exposure rejects and the loss kill switch",
+                       "parent": {"qty": 200000, "max_child": 3000}, "strategy_args_extra": ["--display", "3000"]}
+  }
+}

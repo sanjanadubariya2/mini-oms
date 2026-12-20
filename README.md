@@ -46,7 +46,7 @@ Every day the stack buys 5,000 shares between 09:30 and 15:00 with each algorith
 
 ```bash
 cmake -S . -B build && cmake --build build -j
-ctest --test-dir build --output-on-failure       # 17 test suites, no framework
+ctest --test-dir build --output-on-failure       # 29 test suites, no framework
 
 ./build/mini_oms                    # TWAP and VWAP, in one process
 python tools/analyze.py             # costs, charts -> results/analysis.md, results/plots/
@@ -503,6 +503,49 @@ volume actually traded.
 
 ![child fills over the price](results/plots/fills_by_day.png)
 
+## Transaction cost analysis (upgrade Phase 8)
+
+```bash
+python tools/tca.py all        # scenarios -> 90 simulator runs (WSL on Windows) -> reconcile -> stats -> charts
+python -m unittest discover -s tests/python
+```
+
+`tools/tca.py` evaluates TWAP, VWAP, POV, iceberg and passive on the observed bars, on 7 synthetic market
+scenarios (rising, falling, sideways, high volatility, low liquidity, volume spikes, a 30-day bootstrap) and on
+6 one-model-at-a-time sensitivity runs. All settings are in `tools/tca_config.json`. Only the bars are
+observations. Quotes, depth, latency, impact, queue position and fees are **modelled assumptions**, named in
+every table. Every metric is recomputed from the raw fills, orders and bars and reconciled against the C++ logs
+(141,115 checks, 0 mismatches). VWAP profiles and the POV rate use earlier days only (walk-forward), checked by
+recomputation and by a run with the last day removed. Full results:
+[results/phase8/tca_summary.md](results/phase8/tca_summary.md).
+
+Observed bars, 6 days, buy 5,000 shares 09:30–15:00 (shortfall vs arrival incl. unfilled shares, + = cost):
+
+| algo | completion | shortfall bp [95% CI] | vs VWAP bp | paired − TWAP bp [95% CI] | p (Holm) |
+|---|---:|---:|---:|---:|---:|
+| TWAP | 100% | −26.0 [−77, +29] | −3.1 | – | – |
+| VWAP | 100% | −25.4 [−79, +29] | −2.5 | +0.6 [−2.3, +3.4] | 1.00 |
+| POV | 98.1% | −24.8 [−79, +32] | −1.8 | +1.2 [−3.1, +5.5] | 1.00 |
+| iceberg | 61.3% | −22.7 [−63, +25] | −21.4 | +3.3 [−10, +22] | 1.00 |
+| passive | 100% | −21.9 [−73, +32] | +1.0 | +4.1 [+3.0, +5.3] | 0.25 |
+
+- **No strategy is better than another on this evidence.** With 6 days the smallest p-value a paired sign-flip
+  test can give is 0.031, and nothing survives correction for 8 comparisons.
+- **The −26 bp is the market, not the algorithm.** RELIANCE fell during these days. The same schedules cost about
+  +50 to +90 bp on the rising synthetic days and saved about 67 to 82 bp on the falling ones. That is why
+  execution quality is judged with paired differences and kept apart from trading profitability.
+- **Benchmarks can be gamed by not trading.** On rising days iceberg "beat" VWAP by 75 bp on the 27% it filled,
+  but had the worst shortfall (+87 bp) once the unfilled shares were charged.
+- **Model assumptions move the answers.** Passive's +4 bp vs TWAP comes from the conservative trade-through fill
+  rule (adverse selection) and shrinks to +1.6 bp with a one-bar order delay. Impact ×10 costs POV +9.5 bp more
+  than TWAP. A ₹26 crore parent under the default risk limits stops at about 39% (gross-exposure rejects, then
+  the loss kill switch).
+
+![cumulative target vs execution](results/phase8/plots/cumulative_target_vs_execution.png)
+![transaction cost by scenario](results/phase8/plots/transaction_costs.png)
+
+More charts in `results/phase8/plots/`: volume curves, execution prices, paired differences, latency ECDFs.
+
 ## Limitations
 
 Data:
@@ -561,13 +604,15 @@ Not built:
 
 ```
 include/, src/   one header + source per box, plus the networking layer
-tests/           28 test executables (ctest), including real UDP/TCP over localhost and real threads
+tests/           29 test executables (ctest), including real UDP/TCP over localhost and real threads;
+                 tests/python/test_tca.py (unittest, the TCA framework)
 bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect),
                  bench_risk.cpp (risk checks, mutex contention, the atomic race),
                  bench_spsc.cpp (ring throughput, false sharing, hand-off per wait policy, seqlock)
 tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis), tsan_tests.sh, phase5_summary.py,
                  phase6_regression.sh, phase6_scaling.sh, phase6_summary.py (multi-instrument desk)
                  phase7_compare.sh, phase7_summary.py, phase7_latency.sh (execution algo comparison)
+                 tca.py, tca_config.json, phase8_latency.sh (transaction cost analysis, upgrade Phase 8)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
 ```
@@ -592,3 +637,5 @@ results/         outputs of the last run, analysis.md, plots/
       risk across instruments, sharding by instrument with central risk, scaling to 500 instruments (`./build/desk`)
 - [x] Upgrade Phase 7: POV, broker-side iceberg and passive limit execution; VWAP median / capped / blended
       profiles; conservative passive-fill rule and bar-close timestamps against look-ahead; strategy comparison
+- [x] Upgrade Phase 8: transaction cost analysis: spread / latency / impact / queue / fee models, synthetic market
+      scenarios, walk-forward calibration, paired statistics, independent reconciliation, charts (`tools/tca.py`)

@@ -43,4 +43,15 @@ BarStamp parse_bar_stamp(const std::string& s);  // "open" | "close", throws oth
 inline constexpr TimestampNs kBarNs = 60'000'000'000LL;
 std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread, BarStamp stamp = BarStamp::Open);
 
+// Phase 8: the spread is a MODEL (the data has no quotes). Constant: half_spread each side of the
+// close. range_pct > 0: half spread = range_pct % of half the bar's high-low range, rounded up to
+// the tick, never below half_spread (wider when the bar moved more). half_spread 5, range 0 = the
+// overload above.
+struct SpreadModel {
+    Price        half_spread = 5;
+    std::int64_t range_pct   = 0;
+    Price        tick_size   = 5;
+};
+std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, const SpreadModel& spread, BarStamp stamp);
+
 }  // namespace oms

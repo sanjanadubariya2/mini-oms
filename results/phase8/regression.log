@@ -1,0 +1,10 @@
+RelWithDebInfo: warnings 0; 100% tests passed, 0 tests failed out of 29
+Release: warnings 0; 100% tests passed, 0 tests failed out of 29
+Debug: warnings 0; 100% tests passed, 0 tests failed out of 29
+mini_oms --fill-model touch: 6/6 files match results/baseline/deterministic/SHA256SUMS
+mini_oms --fill-model book: 6/6 files match results/phase1/book/deterministic/SHA256SUMS
+desk st: two runs give identical per-parent results
+desk mt3 lockstep: per-parent results identical to st
+desk mt2 lockstep: per-parent results identical to st
+REGRESSION OK
+REGDONE

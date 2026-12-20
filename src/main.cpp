@@ -11,6 +11,8 @@
 #include "cli.h"
 #include "clock.h"
 #include "csv_loader.h"
+#include "delayed_gateway.h"
+#include "exchange_sim.h"
 #include "journal.h"
 #include "latency.h"
 #include "md_receiver.h"
@@ -40,7 +42,6 @@ namespace {
 
 using namespace oms;
 
-constexpr Price kHalfSpread = 5;  // synthetic spread: 0.05 each side of close
 
 // ---- command line -----------------------------------------------------------
 
@@ -72,6 +73,9 @@ struct Options {
     std::string   algo     = "both";
     AlgoConfig    algo_cfg;
     bool          latency  = false;
+    std::string   latency_samples;          // Phase 8: every latency sample to this CSV
+    std::int64_t  order_delay_ticks = 0;    // Phase 8: modelled order latency, in ticks (bars)
+    SpreadModel   spread;                   // Phase 8: half spread 5 paise, constant = the old model
     FillModel     fill_model = FillModel::Book;  // in-process exchange model (--orders sim)
     BookConfig    book;
     // Phase 5: threads and measurement
@@ -89,6 +93,9 @@ constexpr const char* kUsage = R"(usage: mini_oms [options]
 market data:
   --feed SRC         file | udp (default file)
   --data PATH        bars CSV for --feed file (default data/RELIANCE_1m.csv)
+  --half-spread N    synthetic half spread in paise around each bar's close (default 5; a MODEL)
+  --spread-range-pct N  half spread = N % of half the bar's high-low range, at least --half-spread
+                     (default 0 = constant)
   --bar-stamp S      open | close: stamp each 1-minute bar at its start (default, the CSV's
                      time) or at its end, when its close and volume are known (no look-ahead)
   --port-a N         UDP port of line A for --feed udp (default 30001)
@@ -127,7 +134,8 @@ strategy:
 execution algos (upgrade Phase 7; window, --qty and --max-child as above):
   --urgency U        low | medium | high (default medium); what it changes is per algo (README)
   --limit PX         parent limit price in rupees, e.g. 1320.50: never buy above / sell below
-  --pov-rate-bps N   POV target share of all volume in the window, basis points (default 10 = 0.1%)
+  --pov-rate-bps N   POV target share of all volume in the window, basis points (default 10 = 0.1%);
+                     0 = calibrate each day: parent / (median window volume of earlier days + parent)
   --pov-max-rate-bps N  POV rate in the final window at medium/high urgency (default 30)
   --pov-min-child N  POV: no child smaller than this, except the last (default 1)
   --catchup-min N    final window for POV and passive, minutes (default 30)
@@ -148,6 +156,9 @@ risk (each pipeline is one account; limits per pipeline):
   --trip-kill-switch WHY  with --risk-state: trip it by hand and exit
   --reset-kill-switch WHY with --risk-state: reset it (needs a reason) and exit
 measurement:
+  --latency-samples F  with --latency: also write every sample to F (stage,ns), for charts
+  --order-delay-ticks N  MODELLED order latency: every request reaches the in-process exchange
+                     N ticks (bars) later (default 0; --orders sim --threads st only)
   --latency          time every stage of the hot path; prints p50/p95/p99/max and
                      writes results/latency.csv (off by default: no clock reads)
   --perf             print throughput (ticks/s) and CPU use (cores) of the run
@@ -200,6 +211,14 @@ std::optional<Options> parse_args(int argc, char** argv) {
             o.data = val;
         } else if (key == "--bar-stamp") {
             o.bar_stamp = parse_bar_stamp(val);
+        } else if (key == "--half-spread") {
+            o.spread.half_spread = cli::integer(val, key, 0, 100'000);
+        } else if (key == "--spread-range-pct") {
+            o.spread.range_pct = cli::integer(val, key, 0, 1'000);
+        } else if (key == "--order-delay-ticks") {
+            o.order_delay_ticks = cli::integer(val, key, 0, 1'000);
+        } else if (key == "--latency-samples") {
+            o.latency_samples = val;
         } else if (key == "--port-a") {
             o.port_a = cli::port(val, key);
         } else if (key == "--port-b") {
@@ -259,7 +278,7 @@ std::optional<Options> parse_args(int argc, char** argv) {
         } else if (key == "--limit") {
             a.limit_px = parse_price(val);
         } else if (key == "--pov-rate-bps") {
-            a.pov.rate_bps = cli::integer(val, key, 1, 9'999);
+            a.pov.rate_bps = cli::integer(val, key, 0, 9'999);  // 0 = calibrate from earlier days
         } else if (key == "--pov-max-rate-bps") {
             a.pov.max_rate_bps = cli::integer(val, key, 1, 9'999);
         } else if (key == "--pov-min-child") {
@@ -329,6 +348,10 @@ std::optional<Options> parse_args(int argc, char** argv) {
         throw std::invalid_argument("--threads mt runs TWAP/VWAP only (Phase 7 algos: --threads st)");
     }
     a.tick_size = o.book.tick_size;
+    o.spread.tick_size = o.book.tick_size;
+    if (o.order_delay_ticks > 0 && (o.orders != "sim" || o.threads != "st")) {
+        throw std::invalid_argument("--order-delay-ticks models latency in-process: needs --orders sim --threads st");
+    }
     if (o.lockstep && (o.threads != "mt" || o.orders != "sim")) {
         throw std::invalid_argument("--lockstep needs --threads mt with in-process orders");
     }
@@ -367,6 +390,11 @@ GatewayFactory gateway_factory(const Options& o, MatchingEngine* engine) {
             return std::make_unique<TcpOrderGateway>("127.0.0.1", port, c);
         };
     }
+    if (o.order_delay_ticks > 0) {  // Phase 8: modelled order latency around the in-process exchange
+        const auto d = static_cast<std::uint32_t>(o.order_delay_ticks);
+        if (engine) return [engine, d] { return std::make_unique<DelayedGateway>(std::make_unique<BookGateway>(*engine), d); };
+        return [d] { return std::make_unique<DelayedGateway>(std::make_unique<ExchangeSim>(), d); };
+    }
     if (engine) return [engine] { return std::make_unique<BookGateway>(*engine); };
     return {};
 }
@@ -402,7 +430,7 @@ struct StreamInfo {
 // The file's ticks; with --repeat, N copies, each 7 days (and one sequence range) after the last,
 // so day boundaries, time-of-day windows and sequence checks behave as for real data.
 std::vector<Tick> file_ticks(const Options& o) {
-    std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), kHalfSpread, o.bar_stamp);
+    std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), o.spread, o.bar_stamp);
     if (o.repeat <= 1 || ticks.empty()) return ticks;
     const std::size_t n = ticks.size();
     const SeqNum seq_span = ticks.back().seq - ticks.front().seq + 1;
@@ -508,10 +536,16 @@ StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const Pol
 
 std::string rupees(Price p) { return "Rs " + format_price(p); }
 
+std::string g_latency_samples;  // set from Options in main (report_latency has no Options)
+
 void report_latency(const LatencyRecorder& latency) {
     latency.print(stdout);
     latency.write_csv("results/latency.csv");
     std::printf("written: results/latency.csv\n");
+    if (!g_latency_samples.empty()) {
+        latency.write_samples_csv(g_latency_samples);
+        std::printf("written: %s\n", g_latency_samples.c_str());
+    }
 }
 
 // ---- risk options (Phase 4) ---------------------------------------------------
@@ -860,6 +894,7 @@ int main(int argc, char** argv) {
     try {
         const std::optional<Options> opts = parse_args(argc, argv);
         if (!opts) return 0;
+        g_latency_samples = opts->latency_samples;
 
         if (!opts->replay_journal.empty()) {
             OMS oms;

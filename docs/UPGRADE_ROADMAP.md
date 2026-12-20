@@ -78,6 +78,7 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 | 5 (assigned) | **Optional multithreaded pipeline** (as assigned): five threads (md receive, feed + arbitration, strategy, risk + OMS, gateway) over bounded wait-free SPSC rings, SeqLock feedback, eventfd doorbells, spin / yield / block wait policies, optional pinning, in-band shutdown and error propagation, lockstep mode, queue / thread metrics, ThreadSanitizer run; single-threaded mode kept as the default and baseline | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md. Measured: higher throughput possible (yield, ~2×), higher latency in every configuration on this 4-vCPU machine |
 | 6 (assigned) | **Multiple instruments, client accounts and simultaneous parent orders** (as assigned, replaces the earlier proposal 6, now 7'): instrument master, per-instrument books and market state, protocol v2 with per-instrument sequences and symbol-specific snapshot recovery, per-instrument subscriptions, parent/child relationships with an independent strategy + OMS per parent, client accounts, per (client, instrument) positions, account-level limits across instruments (atomic, central), sharding by instrument with a central risk thread, reproducible synthetic workloads, scaling benchmark 1–500 instruments | **done** (2026-12-20), see IMPLEMENTATION_PROGRESS.md |
 | 7 (assigned) | **More execution algorithms** (covers the earlier proposal 7'): POV, broker-side iceberg, passive limit execution with urgency; strategy configuration (window, parent, urgency, max child, per-algo parameters); VWAP median / capped / blended profiles over longer lookbacks; look-ahead guards (bar-close stamps, test); conservative trade-through fill rule; comparison of all five | **done** (2026-12-20), see IMPLEMENTATION_PROGRESS.md |
+| 8 (assigned) | **Transaction cost analysis and backtesting**: reproducible pipeline for all five algos (`tools/tca.py`); configurable spread, liquidity, partial-fill, order-latency, fee, impact and queue models; synthetic rising / falling / sideways / high-volatility / low-liquidity / volume-spike / bootstrap scenarios; walk-forward calibration; paired statistics with bootstrap CIs, permutation tests and Holm; independent reconciliation against the C++ logs; charts | **done** (2026-12-20), see IMPLEMENTATION_PROGRESS.md |
 
 Later phases are proposals only. Each phase is scoped when it is assigned, and each must re-run
 `tools/run_baseline.sh` and compare against [BASELINE.md](BASELINE.md).
@@ -128,10 +129,24 @@ Later phases are proposals only. Each phase is scoped when it is assigned, and e
 |---|---|---|---|---|
 | B17 | `session.cpp` `print_algo_results` (pre-existing, latent) | `(algos[i] == Algo::Twap ? twap : vwap) = i` treated every non-TWAP algo as the VWAP: with a third algo, the TWAP-vs-VWAP line would have compared TWAP with whatever came last | reading it while adding algos | only TWAP and VWAP are assigned; the others go to the new comparison table |
 | B19 | `tests/test_desk.cpp` (Phase 6, my test) | `test_free_running_sharded_is_consistent` required every parent to complete; free-running sharded results depend on timing (a parent whose decision is in flight when its window ends underfills, as §17 says), so it failed intermittently: 2 of 20 runs of the committed Phase 6 build, 3 of 20 of this one | the Phase 7 regression run (RelWithDebInfo) | it now checks never-over-parent, the invariants and some progress; completion stays required in lockstep, where it is deterministic. Also learned: unpaced, a free-running sharded desk can complete well under half its parents' quantity when the risk thread is descheduled (the shards run through the day's packets while decisions wait): seen in 3 of 40 runs. A real feed is paced; an unpaced free-running completion figure means nothing |
+| B20 | `--threads mt` free running (Phase 5) / `tests/test_threaded.cpp` `test_free_running_touch_matches_single_threaded` | intermittently a whole day's orders get no reports: on the failing day all 33 orders were sent, 0 filled, 33 unanswered at day end (single-threaded: 33 orders, 4,000 filled). Lockstep runs are unaffected | free-running touch-model comparison, any wait policy not yet isolated; the Phase 8 regression run (RelWithDebInfo) | an intermittent failure of a regression gate; in a real run, a day with no fills reported as unsettled orders (never silently wrong: the counts show it) | **R**: committed HEAD `98d92d5` failed 7 of 20 runs, the Phase 8 tree 1 of 20 (interleaved, same machine); earlier phases' regression runs passed. Not caused by Phase 8. The test now prints which field differs | **open**: suspect a lost wake-up or a missed hand-off between the OMS and gateway threads at day end; next step is to log the wait policy and the gateway queue depth on failure |
 | B18 | `session.cpp` partial-fill line (pre-existing wording) | "N orders ran out of book liquidity ... IOC remainder ... re-sent by the schedule" was printed for any exchange cancel, including a strategy's own cancels (re-pricing, window end) | the first iceberg / passive run | a separate line for Phase 7 algos that says what the cancels can be |
 
 Not a bug but easy to misread: `late fills` counts orders filled on a later tick than they were sent. For market
 orders that is latency; for resting orders (iceberg, passive) it is expected and says nothing about latency.
+
+### Open after Phase 8
+
+- Impact is linear in a bar's net taking flow with geometric decay. Real impact is concave in size (roughly square
+  root) with a permanent part; none of it is calibrated to NSE data.
+- The touch-fill probability is a fixed number, not a queue model. No order-book data means no volume ahead of us,
+  so passive results stay model-bound.
+- Order latency is in whole bars (one minute), much coarser than real network latency. It models a slow
+  decision path, not a network.
+- Fees are an illustrative schedule in Python, not applied in the C++ P&L or risk.
+- Statistics: 6 comparable observed days give no power (smallest possible p 0.031 against 8 comparisons). The
+  bootstrap scenario's days are resampled from the same 7, so its p-values overstate independence.
+- The market VWAP benchmark is bar-based (closes × volume); no trade-level data.
 
 ### Open after Phase 7
 

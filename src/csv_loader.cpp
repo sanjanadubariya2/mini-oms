@@ -1,5 +1,6 @@
 #include "csv_loader.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <fstream>
@@ -133,7 +134,15 @@ BarStamp parse_bar_stamp(const std::string& s) {
 }
 
 std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread, BarStamp stamp) {
+    SpreadModel m;
+    m.half_spread = half_spread;
+    return bars_to_ticks(bars, m, stamp);
+}
+
+std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, const SpreadModel& spread, BarStamp stamp) {
+    const Price half_spread = spread.half_spread;
     if (half_spread < 0) throw std::invalid_argument("half_spread must be >= 0");
+    if (spread.range_pct < 0 || spread.tick_size <= 0) throw std::invalid_argument("bad spread model");
     const TimestampNs shift = stamp == BarStamp::Close ? kBarNs : 0;
 
     std::vector<Tick> ticks;
@@ -144,14 +153,20 @@ std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread,
         if (b.volume > std::numeric_limits<std::uint32_t>::max()) {
             throw std::out_of_range("bar volume does not fit Tick::volume (uint32)");
         }
-        if (b.close - half_spread <= 0) {
+        Price half = half_spread;
+        if (spread.range_pct > 0) {
+            const Price from_range = (b.high - b.low) * spread.range_pct / 200;  // % of half the range
+            const Price up = (from_range + spread.tick_size - 1) / spread.tick_size * spread.tick_size;
+            half = std::max(half, up);
+        }
+        if (b.close - half <= 0) {
             throw std::invalid_argument("half_spread too wide: bid would be <= 0");
         }
         Tick t{};
         t.seq    = seq++;
         t.ts_ns  = b.ts_ns + shift;
-        t.bid    = b.close - half_spread;
-        t.ask    = b.close + half_spread;
+        t.bid    = b.close - half;
+        t.ask    = b.close + half;
         t.last   = b.close;
         t.volume = static_cast<std::uint32_t>(b.volume);
         ticks.push_back(t);

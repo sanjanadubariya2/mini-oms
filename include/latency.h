@@ -104,6 +104,8 @@ public:
 
     void print(std::FILE* out) const;              // one row per stage that has samples
     void write_csv(const std::string& path) const;  // same, as CSV
+    // Phase 8: every sample, one row each (stage,ns), for distribution charts. Off the hot path.
+    void write_samples_csv(const std::string& path) const;
 
     // Median cost of one mono_ns() call: every stage includes about one.
     static std::int64_t clock_overhead_ns();
