@@ -659,3 +659,118 @@ thread runs it.
 - *What would you change for production?* Pin to isolated cores with the NIC's interrupts elsewhere, kernel-bypass
   receive, two or three threads not five, a bounded-lead mode instead of lockstep, and huge pages for the rings and
   recorders.
+
+## Upgrade Phase 6: many instruments, many clients (concepts to explain)
+
+**What changed, in one breath.** A new `desk` program trades many instruments for many client accounts at once:
+an instrument master with numeric ids, per-instrument books and market state, one TWAP strategy + OMS + exchange
+session per parent order, positions per (client, instrument), and risk in two layers: a Phase 4 RiskEngine per
+(client, instrument) under per-client limits that sum over all the client's instruments. Market data and
+strategies can be sharded by instrument across threads; risk stays on one thread. Everything except RELIANCE is
+synthetic: say so before anyone asks.
+
+**Draw it like this.** A channel arrow into K boxes "shard k owns instruments (i-1) % K: book, feed state,
+parents, OMSs, ledger", each with a two-way arrow to one box "risk thread: AccountRisk (accounts → pairs)".
+Then: "positions and books are partitioned by instrument; account limits are not, so the account decision is
+made in one place."
+
+### Why per-parent OMS and per-parent exchange session
+
+A schedule strategy measures progress as *filled + working* of its own children. Put two parents on one OMS and
+each sees the other's children as its own progress: one under-trades, the other over-trades. So each parent gets
+its own OMS (its children are exactly that OMS's orders) and its own exchange session (child ids cannot clash).
+Positions per (client, instrument) are kept separately by a ledger fed from the fills the OMSs accepted, and the
+risk pair engine keeps a third copy: `check_invariants` compares all three after every run. FIX analogue: the
+parent is the client's order to the broker; children are the broker's ClOrdIDs on the exchange.
+
+### Partitioning without breaking risk
+
+- **Per-instrument state is easy to shard**: the book, the market state, the strategies, the child orders, the
+  (client, instrument) position all belong to one instrument, so they live on that instrument's shard with no
+  sharing at all.
+- **Account limits are not per instrument**: Rs X gross across everything a client trades. If two shards each
+  checked a local copy of the account total, two orders on different instruments could each see room and together
+  break the limit: the classic check-then-act race, across threads.
+- **So the decision is centralised**: one risk thread owns all account state; a shard asks and waits (only that
+  parent waits; the shard keeps processing packets for its other parents). Because a single thread runs
+  check → reserve as one sequence, it is atomic by construction: no lock, no atomic RMW needed.
+- **Why atomics alone would not do it**: the check reads gross, long, short, open orders, rate and the pair's own
+  limits, and the reservation writes several of them. An `atomic<int64>` per field makes each field consistent,
+  not the combination: two threads can both read "room left", both add. You would need a CAS loop over the whole
+  account state (a lock in disguise) or a lock. Single ownership avoids both.
+- **How it could be partitioned further without losing correctness** (not implemented):
+  1. *Shard risk by account*, not by instrument: every order of client c goes to risk shard `c % R`. Each account is
+     still decided by exactly one thread, so the limits stay exact. A shard then talks to R risk threads (still SPSC:
+     one ring per shard × risk pair).
+  2. *Credit allocation*: give each instrument shard a slice of each account's limit (slices sum to the limit) and
+     let it decide locally; a slow path moves unused credit between shards. Exact never-exceed, no round trip, at
+     the cost of refusing orders when the slice is used up even though the account has room elsewhere.
+  3. Both are what large brokers' risk systems do in some form; the trade-off is utilisation of the limit versus
+     latency and coordination.
+
+### Per-instrument sequence numbers and recovery
+
+- One multicast channel carries many instruments. A channel sequence gap says *a packet was lost*, not *whose*.
+  A per-instrument sequence lets each instrument detect its own loss, so only that instrument stops (marked stale,
+  risk refuses it) and asks for a snapshot; the other 499 keep trading. Real feeds do both (e.g. a stream / channel
+  sequence plus per-instrument or per-book sequencing, and snapshot channels).
+- The snapshot is older than the live updates that arrive while it is in flight, so those are buffered and
+  replayed on top; anything the snapshot already contains is dropped. A bounded buffer can overflow, or another loss
+  can open a second hole: then a newer snapshot is requested; after N attempts the instrument stays stale until
+  someone resets it. Never trade on a book you could not reconstruct.
+- Weak spot to admit: a *sparse* instrument only notices a loss at its next update, possibly minutes later. Fixes:
+  per-instrument heartbeats, or on any channel gap mark every instrument on that channel "suspect" until its next
+  update proves it is in sequence.
+
+### Reproducible synthetic workloads
+
+- Own generator (SplitMix64), integer arithmetic only: `std::uniform_int_distribution` may differ between standard
+  libraries (it did matter for bug B7). Same seed → byte-identical workload.
+- Loss injection is a pure function of (seed, channel sequence), not a stream of random draws, so the same packets
+  are lost whether one thread or three shards read the channel. That is what makes "sharded lockstep == single
+  threaded" testable with loss turned on.
+- Zipf rates (instrument k gets rate ∝ 1/k): a few hot names and a long sparse tail, like a real market. Sparse
+  names underfill their parents: the desk reports it rather than inventing liquidity.
+
+### C++ points
+
+- Dense ids + `vector` indexed by id on the hot path; `unordered_map` only at set-up (symbol → id, (client,
+  instrument) → pair). An index is a bounds check and an add; a hash lookup is a hash, a modulo, a pointer chase.
+- `unique_ptr<Parent>` because a parent holds an OMS and a gateway that `Execution` refers to by reference: the
+  objects must never move; a `vector<Parent>` would move them when it grows.
+- `__extension__ typedef unsigned __int128 u128` for exact `a * b >> 64` and `a * b / c` without overflow and
+  without `-Wpedantic` noise.
+- The reply ring is sized from an invariant (at most one outstanding request per parent), which is what makes
+  "the risk thread never blocks" a proof rather than a hope.
+
+### Measured trade-offs and scaling bottlenecks (have these ready)
+
+Numbers from `results/analysis.md` (4-vCPU laptop VM, synthetic instruments, 90 runs):
+- **Sharding is a throughput tool.** 3 shards: 1.19–1.49M packets/s vs 0.55–0.84M single-threaded with ≥ 10
+  instruments; with 1 instrument it is 13% slower (all the work is on one shard, and every decision crosses two
+  rings). You cannot shard a single hot instrument; that limit is structural.
+- **It costs tail latency.** Paced at 20k packets/s, p50 goes from 6–10 µs to 8–15 µs, p99 from 74–410 µs to
+  0.4–28 ms. The p99 risk-queue wait (2–13 ms) is the risk thread being descheduled, not risk work (a check is
+  about a microsecond). Same lesson as Phase 5: more runnable threads than free cores.
+- **Bottlenecks, in the order they would bite:**
+  1. *One risk thread for every account*: every child order of every shard queues there. Measured: 77–80% busy
+     at 500 instruments unpaced.
+  2. *Every shard reads the whole channel* and throws away the instruments it does not own: K shards decode K×
+     the packets. Fix: a channel (multicast group) per shard, as exchanges partition feeds.
+  3. *Fan-out per update*: each update runs every parent on that instrument (2 here); single-threaded throughput
+     falls 29% from 100 to 500 instruments as per-instrument state stops fitting in cache.
+  4. *Fixed per-instrument memory* (~155 KB with two parents: preallocated book and arena, recovery buffer, OMSs,
+     risk pairs). 500 instruments ≈ 76 MB; 5,000 would need the preallocation sized per instrument's activity.
+  5. *One outstanding risk request per parent*: a round trip of two ring hops before the next child.
+- **Partitioning further without breaking risk** (the answer they want):
+  - Shard **risk by account**, not by instrument: all of an account's decisions on one risk thread, so the
+    check-and-reserve stays atomic. A shard sends each request to the risk thread that owns the client.
+  - Or give each shard a **credit allocation** of each account's limits (e.g. Rs 10 crore of 50 to shard 2); a
+    shard checks locally against its allocation and asks the central allocator for more. Correct by construction
+    (allocations sum to the limit) at the cost of headroom stranded on idle shards. This is how brokers split
+    credit across gateways.
+  - What does **not** work: shards each checking a shared atomic total. Check-then-add on an atomic races (two
+    shards both see room); `fetch_add` then undo on failure is safe for one total but not for several limits that
+    must all hold at once (gross, side, open orders, rate).
+- **A finding to volunteer:** with a binding account limit, TWAP re-asks on every update after a refusal: 393,700
+  `account_gross` refusals in one run. Cheap per refusal, but a real system backs off and alerts.

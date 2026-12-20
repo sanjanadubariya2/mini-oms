@@ -1,0 +1,19 @@
+== desk: 500 instruments (0 historical, 500 SYNTHETIC), 200000 updates (0 historical, 200000 synthetic), seed 1, skew 1
+   4 clients, 1000 parents (1000 active), threads mt, shards 3, wait yield, rate 20000
+== throughput: 20000 packets/s, 3084 orders/s, wall 10.000 s, CPU 30.441 s (3.04 cores)
+== tick-to-send (us): n 30844  p50 34.9  p95 20835.3  p99 38912.0  max 94375.4
+== packet start delay vs schedule (us): p50 0.1  p99 25156.4  max 58650.1
+== risk queue wait (us): p50 2.9 p99 27837.9 max 94363.9 | reply wait: p50 2.2 p99 6037.8 max 47150.9
+   shard 0 requests: high-water 280 / 1024, full 0, pushes 30979 | replies high-water 134 / 512
+   shard 1 requests: high-water 222 / 1024, full 0, pushes 30841 | replies high-water 48 / 512
+   shard 2 requests: high-water 264 / 1024, full 0, pushes 30715 | replies high-water 60 / 512
+   thread desk-shard0  cpu -1  busy 76%
+   thread desk-shard1  cpu -1  busy 82%
+   thread desk-shard2  cpu -1  busy 81%
+   thread desk-risk    cpu -1  busy 65%
+== memory (MB): start 4.0, workload +11.0, desk set-up +80.5, run +9.4, peak 104.9
+== fairness: per-instrument mean tick-to-send (us) min 479.1 median 2724.9 max 7736.6 over 500 instruments; completion Jain 1.000; busiest 10% 100.0%, sparsest 10% 99.4%
+== parents: filled 998084 / 1000000 shares (99.8%), 944 of 1000 complete, 30844 orders
+== risk: 30844 decisions;
+== feed: lost 0, symbol gaps 0, recoveries 0 (done 0, retries 0, overflows 0, stale 0, replayed 0, max buffered 0), unknown ids 0; now stale 0, recovering 0
+== invariants: ok (ledger == OMS == risk for every client and instrument)

@@ -1,0 +1,15 @@
+== desk: 101 instruments (1 historical, 100 SYNTHETIC), 300375 updates (375 historical, 300000 synthetic), seed 1, skew 1
+   4 clients, 202 parents (202 active), threads st, shards 1, wait yield, rate unpaced
+== throughput: 748031 packets/s, 16600 orders/s, wall 0.402 s, CPU 0.401 s (1.00 cores)
+== tick-to-send (us): n 6666  p50 4.0  p95 9.6  p99 23.1  max 95.2
+== memory (MB): start 3.9, workload +16.5, desk set-up +19.1, run +1.5, peak 41.0
+== fairness: per-instrument mean tick-to-send (us) min 3.9 median 4.7 max 10.8 over 101 instruments; completion Jain 1.000; busiest 10% 100.0%, sparsest 10% 100.0%
+== parents: filled 202000 / 202000 shares (100.0%), 202 of 202 complete, 6666 orders
+== risk: 6666 decisions;
+== feed: lost 602, symbol gaps 602, recoveries 598 (done 598, retries 3, overflows 0, stale 0, replayed 2232, max buffered 22), unknown ids 0; now stale 0, recovering 0
+== accounts (gross at approval never above its limit):
+   client1  gross now Rs 82122650.00  peak Rs 82122650.00 / limit Rs 500000000.00  open 0 (peak 1)  P&L Rs -24789.00
+   client2  gross now Rs 82122650.00  peak Rs 82122646.90 / limit Rs 500000000.00  open 0 (peak 1)  P&L Rs 20896.55
+   client3  gross now Rs 81323900.00  peak Rs 81323900.00 / limit Rs 500000000.00  open 0 (peak 1)  P&L Rs 13976.60
+   client4  gross now Rs 81323900.00  peak Rs 81323898.45 / limit Rs 500000000.00  open 0 (peak 1)  P&L Rs -17724.85
+== invariants: ok (ledger == OMS == risk for every client and instrument)

@@ -1,0 +1,23 @@
+== desk: 101 instruments (1 historical, 100 SYNTHETIC), 300375 updates (375 historical, 300000 synthetic), seed 1, skew 1
+   4 clients, 202 parents (202 active), threads mt, shards 3, wait yield, rate unpaced
+== throughput: 1096818 packets/s, 5886 orders/s, wall 0.274 s, CPU 0.661 s (2.42 cores)
+== tick-to-send (us): n 1612  p50 6.6  p95 1581.9  p99 4376.7  max 4545.9
+== risk queue wait (us): p50 0.7 p99 2128.5 max 6960.6 | reply wait: p50 0.9 p99 56.9 max 40723.3
+   shard 0 requests: high-water 94 / 1024, full 0, pushes 40588 | replies high-water 68 / 128
+   shard 1 requests: high-water 68 / 1024, full 0, pushes 94147 | replies high-water 68 / 128
+   shard 2 requests: high-water 89 / 1024, full 0, pushes 50840 | replies high-water 64 / 128
+   thread desk-shard0  cpu -1  busy 61%
+   thread desk-shard1  cpu -1  busy 75%
+   thread desk-shard2  cpu -1  busy 81%
+   thread desk-risk    cpu -1  busy 61%
+== memory (MB): start 3.9, workload +16.4, desk set-up +19.5, run +6.7, peak 46.6
+== fairness: per-instrument mean tick-to-send (us) min 5.1 median 170.9 max 806.4 over 101 instruments; completion Jain 0.937; busiest 10% 24.6%, sparsest 10% 24.5%
+== parents: filled 49568 / 202000 shares (24.5%), 0 of 202 complete, 1612 orders
+== risk: 182348 decisions; account_gross 180275 account_open_orders 461
+== feed: lost 0, symbol gaps 0, recoveries 0 (done 0, retries 0, overflows 0, stale 0, replayed 0, max buffered 0), unknown ids 0; now stale 0, recovering 0
+== accounts (gross at approval never above its limit):
+   client1  gross now Rs 19991655.10  peak Rs 19999933.20 / limit Rs 20000000.00  open 0 (peak 8)  P&L Rs -10179.10
+   client2  gross now Rs 19989604.60  peak Rs 19997645.60 / limit Rs 20000000.00  open 0 (peak 8)  P&L Rs 9067.15
+   client3  gross now Rs 20002053.95  peak Rs 19997499.50 / limit Rs 20000000.00  open 0 (peak 8)  P&L Rs 5365.00
+   client4  gross now Rs 20003572.35  peak Rs 19998959.35 / limit Rs 20000000.00  open 0 (peak 8)  P&L Rs -6403.70
+== invariants: ok (ledger == OMS == risk for every client and instrument)

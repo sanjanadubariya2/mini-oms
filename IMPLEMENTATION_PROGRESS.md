@@ -11,7 +11,8 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 3 | Market-data and order-session recovery, journal, protocol v4 | **done** | 2026-12-19 |
 | 4 | Pre-trade risk engine: limits, reservations, kill switch, decision log | **done** | 2026-12-19 |
 | 5 | Optional multithreaded pipeline: SPSC rings, wait policies, lockstep, metrics | **done** | 2026-12-19 |
-| 6+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| 6 | Multiple instruments, client accounts, simultaneous parents; sharding with central account risk | **done** | 2026-12-20 |
+| 7+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -543,17 +544,111 @@ Docker running. Five threads (six with the exchange) on four vCPUs: spinning con
 - One OMS thread for both algos: the design does not scale the OMS stage itself.
 - Lockstep is in-process orders only (a remote exchange's timing cannot be stepped).
 
+## Phase 6: multiple instruments, client accounts and simultaneous parent orders (done)
+
+**Problem.** Everything was single-instrument and single-account: one `Tick` stream, one book, one OMS whose
+position the strategy reads, one risk account per algo. The assignment: an instrument master, per-instrument
+market state and books, per-instrument sequence tracking and recovery, independent strategies per parent order,
+parent/child relationships, client accounts with per-client and per-instrument positions, account-level limits
+that orders on different instruments cannot jointly break, per-instrument subscriptions, sharding by instrument
+with correct account risk, reproducible multi-instrument workloads clearly separated from real data, and a scaling
+benchmark from 1 to 500 instruments.
+
+**Assessment of the previous implementation.** Reusable unchanged: `MatchingEngine` (one per instrument; its
+`BookConfig` sizes are configurable, so 500 fit in ~155 KB each), `OMS`, `Execution`, `BookGateway`,
+`ScheduleStrategy` + `build_schedule`, `RiskEngine` (one per (client, instrument): every Phase 4 check and
+reservation is kept), `SpscRing`, `StageThread`, `cpu_relax`, `checked.h`. Not reusable as is: `Pipeline` bundles
+one feed, one strategy, one OMS and one gateway with link-recovery logic and has no hook between risk and
+execution, so the desk composes the pieces itself instead of running N pipelines; `FeedHandler` and the Phase 3
+recovery work on one sequence stream; `Tick` carries no instrument. The one edit to existing code:
+`RiskEngine::reservation_px` became public so the account layer values an order exactly as the pair engine will.
+
+**Design** ([docs/architecture.md §17](docs/architecture.md))
+- `InstrumentMaster`: dense ids 1..N, `vector` by id on the hot path, symbol map at set-up only, data origin
+  (historical / synthetic) per instrument, CSV loader.
+- Protocol v2 (`MdPacketV2`, 60 B): v1 header with version 2, instrument id, channel sequence, and the Tick whose
+  `seq` is the instrument's own. `MultiFeedHandler`: per-instrument subscription and state machine (Waiting, Live,
+  Recovering, Stale), gap → snapshot requested + bounded buffer of later updates → replay; overflow or a second
+  loss → newer snapshot; N attempts → Stale until reset. Simulated `SymbolPublisher` + `SnapshotService`.
+- Per parent: `ScheduleStrategy` (TWAP), its own `OMS` and exchange session (children = that OMS's orders, so two
+  parents on one instrument never see each other's progress); `ParentId` in the pair engine.
+- `AccountRisk`: per client gross / long / short notional over all instruments, open orders, rate, loss kill switch;
+  per (client, instrument) a `RiskEngine`. One atomic check-and-reserve on a single owner thread; totals kept
+  incrementally (check is O(1), not O(instruments)).
+- `PositionLedger` per (client, instrument) from the fills the OMSs accepted: a third independent record,
+  compared with the OMSs and the pair engines by `Desk::check_invariants`.
+- Sharding: instrument i on shard (i − 1) % K with its book, feed state, parents, OMSs and ledger rows; one central
+  risk thread; per shard an SPSC request ring (blocking push, nothing dropped) and an SPSC reply ring sized from
+  the one-outstanding-request-per-parent invariant (so the risk thread never blocks and no cycle can deadlock);
+  round-robin risk service in batches of 64; `--lockstep`; cooperative abort and first-error rethrow.
+- Workloads: `make_workload` (SplitMix64, integer arithmetic, Zipf or uniform rates), optionally one real RELIANCE
+  day as instrument 1; loss injection as a pure function of (seed, channel seq), so every sharding loses the same
+  packets.
+
+**Decisions.**
+- Central risk rather than partitioned credit: exact account limits with no rebalancing protocol; the cost is a
+  round trip per decision in sharded mode (measured). Account-sharded risk and credit allocation are described in
+  INTERVIEW.md as the next steps.
+- One OMS per parent rather than one per (client, instrument): the strategies' progress must be per parent; the
+  per (client, instrument) position comes from the ledger.
+- Every shard reads the whole channel (one multicast group), and filters: simple and realistic for one channel;
+  measured as the reason sharding does not help one hot instrument.
+- In-process exchange and recovery service: the network programs stay single-instrument (out of scope; noted).
+
+**Tests** (27 suites; 4 new): `instrument`, `multi_md`, `account_risk`, `desk`; see architecture.md §12. Covered from
+the assignment: multiple parents on one symbol (`desk`), concurrent orders from different clients (`desk`
+single-threaded and sharded, `account_risk`), independent position accounting (ledger == OMS == risk), shared
+account limits across symbols (`account_risk`, `desk` single-threaded and across 3 shards), invalid instrument ids
+(master, feed, desk set-up, packets), sparse and uneven rates (`multi_md`, `desk`), symbol-specific recovery
+(`multi_md`: one instrument recovers while others trade; out of order; loss during recovery; overflow → stale →
+reset; late join; `desk`: untouched instruments trade exactly as in a clean run). Also: sharded lockstep ==
+single-threaded (2 and 3 shards, spin and yield), 1-slot request ring, 10 start / stop cycles.
+
+**Found and fixed during Phase 6.**
+- B16 (new code): a second loss on an instrument while it recovered left a hole in the replay buffer; the replay
+  stopped at the hole and the rest of the buffer was silently dropped. Found because a 100-instrument run showed
+  428 symbol gaps for 412 lost packets. Fixed (a hole marks the snapshot unable to join; the replay throws if the
+  buffer is ever not contiguous); afterwards 602 lost → 602 gaps. Test: `multi_md` loss during recovery.
+- Two test expectations of my own were wrong (a "sparse" instrument that had enough updates; a loss rate that hit
+  every instrument, leaving nothing to compare), and the random risk test rejected acknowledged orders (OMS
+  anomalies): all corrected.
+
+**Measurements** (results/analysis.md, results/phase6/): 90 scaling runs, 0 disturbed by outside load,
+invariants ok in all.
+
+| | 1 instr. | 10 | 100 | 500 |
+|---|---:|---:|---:|---:|
+| packets/s, single thread | 868k | 839k | 771k | 548k |
+| packets/s, 3 shards + risk | 752k | 1.35M | 1.28M | 1.19M |
+| tick-to-send p50 / p99 µs, single thread, 20k pkt/s | 10.3 / 74 | 6.5 / 123 | 6.5 / 351 | 7.6 / 410 |
+| tick-to-send p50 / p99 µs, 2 shards, 20k pkt/s | 15.0 / 392 | 7.9 / 6,296 | 9.7 / 6,223 | 10.6 / 9,504 |
+| RSS after set-up, MB | 35.3 | 36.7 | 50.3 | 110.9 |
+
+Memory ≈ 155 KB per additional instrument with 2 parents. Single-instrument regression: Phase 0 / Phase 1
+checksums 6/6 each; TSAN: no reports.
+
+**Limitations.** Synthetic data for every instrument but RELIANCE; in-process exchange, publisher and snapshot
+service (no networked multi-instrument feed or order entry); a sparse instrument detects a loss only at its next
+update; account exposure valued at each pair's last risk-event mark; every shard filters the whole channel; one
+risk thread for all accounts; a strategy re-asks on every update after a risk refusal (refusal storm when an
+account limit binds); self-trade prevention per parent session; one trading day; measured on 4 vCPUs with no
+isolated cores. Not production-ready; no exchange behaviour is claimed.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
 - [x] Phase 1 committed (`7b796ab`).
 - [x] Phase 2 committed (`d4cadde`).
 - [x] Phase 3 committed (`f3406ac`).
-- [ ] Commit Phase 4 (left to the user; staged in the index).
-- [ ] Commit Phase 5 (left to the user; unstaged on top of the staged Phase 4).
+- [x] Phase 4 committed (`9f17cea`).
+- [x] Phase 5 committed (`5b1159e`).
+- [ ] Commit Phase 6 (left to the user; uncommitted working tree).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
 - [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
   full-speed runs ok); B3, B13 and the risk part of P4 fixed in Phase 4.
 - [ ] Phase 4 follow-ups: cancel working orders on a kill-switch trip; one account across both algos in `mini_oms`.
 - [ ] Phase 5 follow-ups: a bounded-lead mode between lockstep and free running; an allocation test for the threaded
   path; bound the OMS inbox; measure on isolated cores (not possible on this machine).
+- [ ] Phase 6 follow-ups: back-off after a risk refusal (refusal storm); networked multi-instrument feed and order
+  entry; per-instrument heartbeats or "suspect on channel gap"; a channel per shard; account-sharded risk or credit
+  allocation; periodic re-mark of account exposure; self-trade prevention per client; multi-day desk runs.

@@ -1,0 +1,7 @@
+date: 2026-12-20T05:20:22+00:00
+kernel: 6.18.33.2-microsoft-standard-WSL2
+cpu: AMD Ryzen 7 6800H with Radeon Graphics, 4 vCPUs
+compiler: c++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+build: Release (-O3 -DNDEBUG)
+load before: 2.48 1.81 1.54
+load after: 2.77 2.89 2.47

@@ -60,6 +60,11 @@ Phase 3 options (all off or backward compatible by default, except the order ses
 | CSV loader | `csv_loader.h` | `csv_loader.cpp` | Exact decimal → paise parsing, `load_bars_csv`, `bars_to_ticks` (synthetic ±5 paise spread) |
 | Time helpers | `time_util.h` | – | IST date / seconds-of-day by integer arithmetic (no TZ database) |
 | Clock | `clock.h` | – | `mono_ns()` = `steady_clock` (CLOCK_MONOTONIC via vDSO) |
+| Instrument master | `instrument.h` | `instrument.cpp` | Phase 6: dense numeric instrument ids, symbol, tick, lot, reference price, data origin (historical / synthetic); CSV loader |
+| Multi-instrument market data | `multi_md.h` | `multi_md.cpp` | Phase 6: wire protocol v2 (`MdPacketV2`: instrument id, channel seq, per-instrument seq), deterministic loss injection, `SymbolPublisher` + `SnapshotService` (simulated), `MultiFeedHandler` (subscriptions, per-instrument gap detection, buffered snapshot recovery, stale marking) |
+| Synthetic workloads | `synthetic_md.h`, `rng.h` | `synthetic_md.cpp` | Phase 6: seeded multi-instrument random walks with Zipf or uniform rates, optionally merged with one real RELIANCE day; SplitMix64 |
+| Account risk | `account_risk.h` | `account_risk.cpp` | Phase 6: per-client limits summed over instruments on top of one Phase 4 `RiskEngine` per (client, instrument); atomic check-and-reserve; decision log |
+| Desk | `desk.h` | `desk.cpp`, `desk_main.cpp` | Phase 6: per-instrument engines and feed state, one strategy + OMS + session per parent, position ledger, single-threaded or sharded by instrument with a central risk thread; the `desk` program |
 | MD wire format | `md_protocol.h` | – | 48 B packet = 4 B header (magic, version, type) + `Tick`; `EndOfSession` control message |
 | UDP sockets | `udp.h` | `udp.cpp` | RAII non-blocking UDP socket; multicast sender/receiver (join on an interface, loopback, TTL 1) |
 | MD publisher | `md_publisher.h` | `md_publisher.cpp` | Sends each tick on lines A/B, seeded random drop per line, `end_session` ×3 |
@@ -388,7 +393,7 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs, 23 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+programs (`desk`, Phase 6, is a third), 27 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). `-DOMS_TSAN=ON` builds
 everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `tools/tsan_tests.sh`, Phase 5); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
@@ -419,6 +424,10 @@ everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `to
 | `session_recovery` | Phase 3 over real TCP: logon new / zero key refused; disconnect after a fill but before its report (replay, fill counted once, duplicate reports ignored); replay starts after the last seen exec id; disconnect before ACK (order reached the exchange: ACK + cancel-on-disconnect replayed); order sent while down never resent (STATUS → NOT_RECEIVED → REJECTED); STATUS of a resting order; duplicate ClOrdID refused, also across a reconnect; anonymous sessions unchanged; heartbeats detect a silent exchange and a silent client; bounded reconnect gives up; exchange restart → UNKNOWN_SESSION → pipeline halts, nothing resubmitted; a TWAP pipeline survives two drops with exchange and OMS fills equal; partial writes / EINTR / EAGAIN / slow consumer and partial reads / EOF through a scripted `IoOps` |
 | `journal` | CRC-32 check value; replaying a whole day's journal twice gives the same OMS twice; torn tail cut and appending resumes cleanly; mid-file corruption stops replay; wrong session / not a journal refused; fsync policy; trading-process restart over TCP twice (unread fill replayed once; an order journalled but never sent becomes REJECTED via NOT_RECEIVED), final journal replays to the same OMS |
 | `spsc_ring` | Phase 5: empty / full / capacity rounding, peek and pop, wraparound of slots and of 64-bit counters started near 2^64, 2 M messages between two threads in order (spin, 1,024 slots) and 500k (yield, 8 slots), saturation with 2 slots, SeqLock never tears under a flat-out writer, doorbell loses no wake-up (20,000 sleeps), stop wakes a sleeping consumer, ping-pong under every policy, CPU list parsing |
+| `instrument` | Phase 6: dense ids, lookup, invalid ids (0, beyond the master), duplicate / bad definitions refused with nothing half-added, CSV load and malformed rows |
+| `multi_md` | Phase 6: protocol v2 round trip and rejection of wrong length / magic / version 1 / type, v1 decoder refuses v2; loss injection rate and order independence; subscriptions and unknown ids; duplicates and bad prices; one instrument recovers while the others keep trading (state == publisher after replay); out-of-order arrival; a second loss during recovery (retry); buffer overflow → retries → STALE → reset; late join; unsolicited snapshot; generator reproducible, well formed, Zipf vs uniform rates, historical day kept as is |
+| `account_risk` | Phase 6: unknown pairs / clients / instruments; orders on three instruments exhaust one account gross limit (the fourth is refused though its pair would pass; a cancel frees room); clients independent; partial fills and UNCERTAIN keep reservations; open orders and rate across instruments; loss limit kills every instrument, reset needs a reason; pair refusals pass through untouched; overflow refused; 4,000-step random sequence over 2 clients × 5 instruments with invariants and gross at approval <= limit |
+| `desk` | Phase 6: two parents of one client on one instrument plus another client's opposite parent (independent OMSs, per (client, instrument) positions); determinism; account limit binding across instruments; invalid instrument / client / quantity, unknown-id packets, a parent refused at registration; Zipf rates with sparse instruments (no child without an update, sparse parents underfill); per-instrument recovery leaves untouched instruments identical to a clean run; sharded lockstep == single-threaded (2 and 3 shards, spin and yield); free-running sharded consistent; account limits hold across 3 shards (gross and open orders); 1-slot request ring loses nothing; 10 start / stop cycles; run configuration checked |
 | `threaded` | Phase 5: `ThreadedSession` vs `AlgoSession` field by field (every fill): lockstep in touch and book under every policy; free-running touch; 2-slot rings everywhere (lockstep exact, free-running loses nothing, rings really fill); fills in order; paced replay; an exception on the gateway thread and on the OMS thread reaches the caller and every thread exits; 20 start / stop cycles; latency stages land in their thread's recorder with nothing dropped; stage masks |
 | `md_recovery` | arbiter hard wait bound and seq sanity window (B8); Hold policy; retransmit fills holes out of order; out-of-window → snapshot; stale until a snapshot works; timeouts and late answers; recovery buffer overflow; unfillable hole does not loop (regression); missing tail; stale data stops the strategy; over real UDP + TCP: one line dead, both lines lossy (all recovered), lost tail after end-of-session, out-of-window snapshot, unrecoverable gap → stale → trusted again; multicast A/B on loopback |
 
@@ -861,3 +870,132 @@ After a `--threads mt` run: per thread CPU ms, wall ms, busy %, pinned CPU; per 
 events, high-water mark, consumer sleeps and doorbell rings; late events (reports for a pipeline already closed),
 stashed events, seqlock retries; `--perf` adds ticks/s and process CPU (cores). Queue waits are latency stages
 (`queue X -> Y`), so a queue's delay is measured in the same percentiles as the work.
+
+## 17. Multi-instrument, multi-client desk (upgrade Phase 6, `./build/desk`)
+
+A second program, `desk`, trades many instruments for many client accounts at once. The single-instrument
+programs (`mini_oms`, `exchange`) are unchanged and still reproduce the Phase 0 / Phase 1 outputs byte for byte.
+Everything runs in one process: the exchange side (matching engines, publisher, snapshot service) is simulated
+in-process, as in `--fill-model book`.
+
+**Genuine vs synthetic data.** The only real market data is `data/RELIANCE_1m.csv`. A desk run includes one real
+RELIANCE day as instrument 1 (`origin = historical`) unless `--no-historical`; every other instrument is
+**synthetic** (`synthetic_md.h`: a seeded random walk on the tick grid, made-up spreads and volumes, Zipf-skewed
+rates). Every report line says how many of each. The scaling benchmark uses synthetic instruments only.
+
+```
+ workload: one channel of MdPacketV2 updates, time-ordered (channel_seq), each with its instrument's own seq
+     │  (every shard reads the whole channel and keeps its own instruments)
+     ▼
+ DeskShard k (owns instrument i  <=>  (i - 1) % K == k)                                 one thread each when sharded
+   exchange side:  MatchingEngine per owned instrument (synthetic depth), SymbolPublisher, SnapshotService
+   loss injection: channel_drops(seed, channel_seq)  (a pure function: same packets lost for any K)
+   client side:    MultiFeedHandler  -> per-instrument MarketState, subscriptions, symbol-seq recovery
+                   parents on instrument i: ScheduleStrategy (TWAP) + OMS + exchange session each
+                   PositionLedger per (client, instrument) from the fills the OMSs accepted
+     │ RiskRequest {Check | Sync | Done}            ▲ RiskReply {decision}
+     │ SPSC ring per shard (blocking push)          │ SPSC ring per shard (sized never to fill)
+     ▼                                              │
+ AccountRisk   one owner: inline (single-threaded), or the risk thread (sharded)
+   per client:            gross / long / short notional over all its instruments, open orders, rate, loss -> kill
+   per (client, instr.):  a full Phase 4 RiskEngine (child size, notional, collar, stale data, parent orders,
+                          long/short shares, open orders, reservations through the order lifecycle)
+```
+
+### Identifiers
+
+| id | type | scope | assigned by |
+|---|---|---|---|
+| `InstrumentId` | `uint32` 1..N | the instrument master | `InstrumentMaster::add` (dense, in order) |
+| `ClientId` | `uint32` 1..C | account | `AccountRisk::add_account` |
+| `PairId` | `uint32` | one (client, instrument) | `AccountRisk::pair`, at set-up |
+| parent index | `uint32` | the desk (shard + slot) | `Desk::add_parent` |
+| `ParentId` | `uint32` | within its pair's RiskEngine | `RiskEngine::register_parent` |
+| child `OrderId` | `uint64` | the parent's OMS = its exchange session | `OMS::on_new_order` |
+
+Parent → child: a parent's children are exactly the orders in its own OMS, sent on its own exchange session, and
+reserved against its `ParentId` in the pair engine (so the Phase 4 parent check still stops over-execution).
+
+### Data structures (hot path in bold)
+
+| structure | container | per-operation cost |
+|---|---|---|
+| instrument master | `vector<Instrument>` by id; `unordered_map<string, id>` | **valid / find O(1)**; symbol lookup at set-up only |
+| per-instrument feed state | `vector<Sym>` by id; recovery buffer `vector<Tick>` reserved at subscribe | **O(1) per packet**; bounded buffer |
+| matching engines | `vector<unique_ptr<MatchingEngine>>` by (id - 1) / K | Phase 1 costs per order |
+| parents of an instrument | `vector<vector<slot>>` by id | **O(parents on that instrument) per update** |
+| account totals | incremental per account, each pair's contribution cached | **check O(1)**: no loop over the account's instruments |
+| ledger | `vector<PositionLedger>` by `PairId` | **O(1) per fill** |
+| (client, instrument) → pair | `unordered_map<uint64, PairId>` | set-up only; parents carry their `PairId` |
+
+### Market data: protocol v2 and per-instrument recovery (`multi_md.h`)
+
+`MdPacketV2` (60 bytes) = version-1 header (magic, **version 2**, type) + instrument id + channel seq + the
+44-byte Tick, whose `seq` is now the instrument's own sequence. A v1 decoder rejects v2 packets (length and
+version) and `decode_md_v2` rejects v1, so the versions cannot be confused. The channel seq shows *that* packets
+were lost; the instrument seq shows *whose*.
+
+```
+ Unsubscribed --subscribe--> Waiting --seq 1--> Live <---------------- snapshot joins the buffer
+                                │                 │ seq gap (or first seq > 1)        ▲
+                                └─────────────────┴──> Recovering: valid = false, ────┘
+                                                       snapshot requested, later updates buffered
+                                                       buffer overflow / another loss  -> request again
+                                                       max_attempts reached            -> Stale
+ Stale: data not used (valid = false), updates counted only; reset() -> Recovering
+```
+
+The snapshot is taken when requested and delivered `snapshot_delay` packets later, so the updates that arrive
+meanwhile are newer and are replayed on top; updates the snapshot already contains are dropped. Only the
+instrument that lost data stops trading; risk refuses its orders (`stale_market_data` / `no_market`) while it
+recovers. A **sparse** instrument notices a loss only at its next update (nothing tells it sooner): a known
+limitation, see the roadmap.
+
+### Account risk: the atomic check (`account_risk.h`)
+
+`AccountRisk::check_and_reserve` on the single owner thread: (1) account kill switch; re-mark this pair at the
+current trade price; loss limit → trip; (2) value the order exactly as the pair engine will
+(`RiskEngine::reservation_px`, made public for this); (3) projected account gross / long / short notional, open
+orders, rate; (4) the pair RiskEngine checks **and reserves**; (5) the account totals take the reservation.
+No other code touches `AccountRisk` between (1) and (5), so orders on different instruments are decided one after
+another against one running total: they cannot each pass and together exceed the limit. `peak_gross` is recorded
+right after each approval, and every test checks it never exceeds the limit.
+
+Marks: each pair is valued at its own last risk-event mark. A price move on an instrument with no risk event does
+not re-value the account until that instrument's next check or sync (documented limitation).
+
+### Sharding (`--threads mt --shards K`)
+
+- **Partition**: instrument `i` belongs to shard `(i - 1) % K`, with its engine, feed state, parents, OMSs and
+  ledger rows. Nothing a shard owns is touched by another thread.
+- **Risk stays central**: one risk thread owns `AccountRisk`. A shard sends `Check` (intent + its MarketState) and
+  `Sync` (the OMS's view of an order after each report) over its own SPSC ring; the risk thread answers `Check` on
+  the shard's reply ring. Every ring has one producer and one consumer for its whole life.
+- **One request in flight per parent**: a parent whose decision is outstanding skips its strategy, so it can never
+  send more than its schedule allows while waiting.
+- **Backpressure, nothing dropped**: the request push spins when the ring is full. The reply ring holds
+  `parents + 16` replies and a shard has at most one outstanding check per parent, so the risk thread never
+  blocks, always drains the request ring again, and no cycle can deadlock.
+- **Fairness**: the risk thread serves shards round robin, at most 64 requests per shard per pass.
+- **Shutdown**: each shard, after its last packet, waits for its outstanding decisions, then sends `Done`; the risk
+  thread stops after `Done` from every shard. An error on any thread sets an abort flag that every wait loop checks;
+  the first real error is rethrown after all threads are joined.
+- **Determinism**: single-threaded runs repeat exactly. `--lockstep` (a shard waits for its decisions before the
+  next packet) reproduces the single-threaded results exactly **when no account-level limit binds**: per-pair state
+  lives on one shard, and only binding account limits make the order of decisions across shards matter. Free-running
+  results depend on timing (a decision arrives a few packets later); the invariants hold in every mode.
+
+### Checks after every run (`Desk::check_invariants`)
+
+For every (client, instrument): ledger position == sum of its parents' OMS positions == the pair RiskEngine's
+position, and ledger fill count == OMS fill count; no parent over-filled; every OMS internally consistent; every
+account total == the sum of its pairs; gross and open orders at approval within the limits.
+
+### Measured (results/analysis.md, 4-vCPU VM, synthetic instruments)
+
+Single thread 548k–868k packets/s (falls with instrument count as per-instrument state leaves cache); 3 shards
+1.19–1.49M with ≥ 10 instruments, 13% slower than single-threaded with 1. Paced p99 tick-to-send 74–410 µs single
+threaded vs milliseconds sharded (descheduled threads on shared vCPUs). About 155 KB per instrument with two parents.
+Request rings ≤ 733 / 1,024, never full. Bottlenecks: the single risk thread, every shard decoding the whole channel,
+per-update fan-out to parents, fixed per-instrument memory, one risk round trip per child. Further partitioning
+that keeps risk exact (risk sharded by account, or credit allocation): docs/INTERVIEW.md, Phase 6.

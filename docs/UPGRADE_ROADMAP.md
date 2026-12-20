@@ -76,7 +76,8 @@ This applies equally to both algos and to the benchmarks, so comparisons are una
 | 4 (assigned) | **Pre-trade risk** (as assigned, replaces proposal 3'): child / notional / parent / long / short / gross / open-order / rate limits, price collar, stale data, loss and drawdown kill switch persisted with manual reset, atomic check-and-reserve, reservations through the lifecycle, reason codes and decision log, `ConcurrentRiskEngine`; fixes B3, the risk part of P4, and B13 | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md. Not done from 3': cancel-all on kill switch |
 | 4' | *Proposed (renumber when assigned):* feed robustness: per-line RNG (B7) and an allocation-free pending buffer. The sequence window, hold bound and snapshot recovery moved into Phase 3 | proposed |
 | 5 (assigned) | **Optional multithreaded pipeline** (as assigned): five threads (md receive, feed + arbitration, strategy, risk + OMS, gateway) over bounded wait-free SPSC rings, SeqLock feedback, eventfd doorbells, spin / yield / block wait policies, optional pinning, in-band shutdown and error propagation, lockstep mode, queue / thread metrics, ThreadSanitizer run; single-threaded mode kept as the default and baseline | **done** (2026-12-19), see IMPLEMENTATION_PROGRESS.md. Measured: higher throughput possible (yield, ~2×), higher latency in every configuration on this 4-vCPU machine |
-| 6 | *Proposed:* passive and participation algos: limit orders resting in the book, POV, end-of-window urgency (P5). Needs a better passive-fill model than Phase 1's (no queue position, no trade-through volume) | proposed |
+| 6 (assigned) | **Multiple instruments, client accounts and simultaneous parent orders** (as assigned, replaces the earlier proposal 6, now 7'): instrument master, per-instrument books and market state, protocol v2 with per-instrument sequences and symbol-specific snapshot recovery, per-instrument subscriptions, parent/child relationships with an independent strategy + OMS per parent, client accounts, per (client, instrument) positions, account-level limits across instruments (atomic, central), sharding by instrument with a central risk thread, reproducible synthetic workloads, scaling benchmark 1–500 instruments | **done** (2026-12-20), see IMPLEMENTATION_PROGRESS.md |
+| 7' | *Proposed (renumber when assigned):* passive and participation algos: limit orders resting in the book, POV, end-of-window urgency (P5). Needs a better passive-fill model than Phase 1's (no queue position, no trade-through volume) | proposed |
 
 Later phases are proposals only. Each phase is scoped when it is assigned, and each must re-run
 `tools/run_baseline.sh` and compare against [BASELINE.md](BASELINE.md).
@@ -114,6 +115,26 @@ Later phases are proposals only. Each phase is scoped when it is assigned, and e
 | B15 | `main.cpp` / `threaded_session.cpp` (new code) | multithreaded two-process runs lost the first ~666 ticks: with `--latency` the constructor zeroed ~120 MB of recorders before the UDP sockets were bound, longer than the 0.5 s the script waits before starting the exchange (cause inferred: kernel receive-buffer drops were 0) | Phase 5 network runs | `open_network` binds before "waiting" is printed; recorders allocated at thread start, per stage mask; 0 lost in 48 runs |
 | – | `main.cpp` (new code) | the recorder held 2 samples per tick, but ring 4 carries ~2.3 messages per tick: 438 samples dropped in a paced run | the dropped-sample line in a measurement run | 3 per tick; markers (lockstep bookkeeping) are not recorded as queue samples |
 | – | `latency.h` (Phase 0 code) | every recorder pre-faulted every stage: +16 ms start-up for the single-threaded `--latency` run once Phase 5 added 8 stages | paired wall-time check against Phase 4 | `StageMask`: each recorder touches only the stages it records |
+
+### Found and fixed during Phase 6
+
+| id | where | what | found by | fix |
+|---|---|---|---|---|
+| B16 | `multi_md.cpp` (new code) | a second loss on an instrument while it was recovering left a hole in the replay buffer; the replay stopped at the hole and the instrument went LIVE with the rest of the buffer silently dropped (then recovered again on its next update, counting the dropped updates as a second gap) | a 100-instrument desk run with loss: 428 symbol gaps for 412 lost packets | a hole during recovery marks the snapshot as unable to join (like an overflow): a newer snapshot is requested; the replay throws if the buffer is ever not contiguous; test `multi_md`: loss during recovery |
+
+### Open after Phase 6
+
+- The desk's network path: market data v2 and per-instrument recovery are in-process (simulated); the exchange
+  program and the TCP order path still serve one instrument.
+- A sparse instrument detects a loss only at its next update; no per-instrument heartbeat, no "suspect on channel
+  gap".
+- Every shard reads the whole channel (one shared multicast group); a channel per partition is not modelled.
+- Account exposure uses each pair's last risk-event mark; no periodic re-mark of all positions.
+- One risk thread for all accounts; sharding risk by account, or credit allocation, is described (INTERVIEW.md)
+  but not implemented.
+- Self-trade prevention is per exchange session, i.e. per parent: two parents of one client on opposite sides of
+  one instrument could trade with each other if both rested limit orders (TWAP here sends market orders only).
+- The desk runs one trading day; multi-day handling stays in `mini_oms`.
 
 ### Open after Phase 5
 

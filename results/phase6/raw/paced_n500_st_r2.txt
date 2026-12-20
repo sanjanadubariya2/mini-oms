@@ -1,0 +1,11 @@
+== desk: 500 instruments (0 historical, 500 SYNTHETIC), 200000 updates (0 historical, 200000 synthetic), seed 1, skew 1
+   4 clients, 1000 parents (1000 active), threads st, shards 1, wait yield, rate 20000
+== throughput: 20000 packets/s, 3085 orders/s, wall 10.000 s, CPU 9.883 s (0.99 cores)
+== tick-to-send (us): n 30846  p50 7.3  p95 34.6  p99 409.9  max 2806.4
+== packet start delay vs schedule (us): p50 0.1  p99 266.1  max 4450.7
+== memory (MB): start 3.9, workload +11.0, desk set-up +79.9, run +7.4, peak 102.2
+== fairness: per-instrument mean tick-to-send (us) min 5.2 median 13.7 max 175.5 over 500 instruments; completion Jain 1.000; busiest 10% 100.0%, sparsest 10% 99.4%
+== parents: filled 998084 / 1000000 shares (99.8%), 944 of 1000 complete, 30846 orders
+== risk: 30846 decisions;
+== feed: lost 0, symbol gaps 0, recoveries 0 (done 0, retries 0, overflows 0, stale 0, replayed 0, max buffered 0), unknown ids 0; now stale 0, recovering 0
+== invariants: ok (ledger == OMS == risk for every client and instrument)

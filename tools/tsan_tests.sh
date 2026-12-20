@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ThreadSanitizer run (upgrade Phase 5). Builds a separate copy of the project with
+# ThreadSanitizer run (upgrade Phases 5 and 6). Builds a separate copy of the project with
 # -DOMS_TSAN=ON on a native Linux file system (not /mnt/c: too slow), runs the tests that
 # start threads, then stress-runs the multithreaded pipeline on the real data under every
 # wait policy, with 2-slot rings so every queue is full most of the time.
@@ -23,7 +23,7 @@ run() {  # name, command...
     if [ "$rc" != 0 ] || [ "$races" != 0 ]; then fail=1; sed -n '1,60p' "$LOG/$name.txt"; fi
 }
 cd "$B/build"
-for t in spsc_ring threaded risk matching_engine udp tcp session_recovery md_recovery journal; do
+for t in spsc_ring threaded risk matching_engine udp tcp session_recovery md_recovery journal desk account_risk multi_md; do
     run "test_$t" "./test_$t"
 done
 cd "$B/src"
@@ -34,6 +34,13 @@ for w in spin yield block; do
         run "mini_oms mt $w $model free cap2" "$B/build/mini_oms" --threads mt --wait "$w" --fill-model "$model" --queue-cap 2
     done
     run "mini_oms mt $w book free repeat4 latency" "$B/build/mini_oms" --threads mt --wait "$w" --fill-model book --repeat 4 --latency
+done
+# Phase 6: the sharded desk, 1-slot request rings, both wait policies, lockstep and free-running,
+# with packet loss (recovery) and binding account limits (refusals) on 3 shards.
+for w in spin yield; do
+    run "desk mt3 $w free ring1 loss tight" "$B/build/desk" --symbols 30 --messages 60000 --threads mt --shards 3 --wait "$w" --request-ring 1 --loss-ppm 1000 --account-gross-cr 1 --account-open 4 --quiet
+    run "desk mt2 $w lockstep ring1" "$B/build/desk" --symbols 30 --messages 60000 --threads mt --shards 2 --wait "$w" --request-ring 1 --lockstep --quiet
+    run "desk mt3 $w paced" "$B/build/desk" --symbols 50 --messages 20000 --threads mt --shards 3 --wait "$w" --rate 20000 --quiet
 done
 rm -rf "$LOG"
 [ $fail = 0 ] && echo "TSAN: no reports" || { echo "TSAN: FAILED"; exit 1; }

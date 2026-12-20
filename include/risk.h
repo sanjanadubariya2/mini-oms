@@ -216,6 +216,12 @@ public:
     // Recomputes every aggregate from the reservations (tests; O(n)).
     bool check_invariants(std::string* why = nullptr) const;
 
+    // The per-share price a reservation is valued at: the touch for a market order, the limit
+    // (or the larger terms of a pending replace) for a limit order, and for a sell limit never
+    // less than the touch (B3). Public so an account-level layer can value an order exactly as
+    // this engine will before asking it (upgrade Phase 6).
+    static Price reservation_px(Side side, OrderType type, Price limit_px, Price pending_px, Price touch);
+
 private:
     struct Reservation {
         Qty       reserved     = 0;   // shares that may still fill
@@ -246,7 +252,6 @@ private:
     Verdict check_price(Price px, const MarketState& m) const;
     Verdict check_exposure(Side side, ParentId parent, Qty add_qty, Price add_notional, bool new_order,
                            TimestampNs now) const;
-    static Price reservation_px(Side side, OrderType type, Price limit_px, Price pending_px, Price touch);
     void set_reservation(Reservation& r, Qty qty, Price px);
     void apply_fills(Reservation& r, Qty cum_qty, Price cum_notional);
     void note_peaks();

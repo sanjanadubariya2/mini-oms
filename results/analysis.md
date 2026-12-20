@@ -486,4 +486,92 @@ new stages pre-faulted that the single loop never uses); with the mask the media
 SeqLock: 0.003–0.020 retries per load against a writer storing flat out; 0 torn reads in every run. The maxima
 (not shown; in the raw file) reach milliseconds in every configuration: the hypervisor descheduling a vCPU.
 
+### Upgrade Phase 6: multi-instrument, multi-client desk, 2026-12-20 (working tree on top of 5b1159e)
+
+Machine: AMD Ryzen 7 6800H, WSL2 with 4 vCPUs, kernel 6.18.33.2, g++ 15.2, Release (`-O3 -DNDEBUG`), no pinning.
+Every number below was measured by `tools/phase6_scaling.sh` (90 runs: 5 sizes × 3 modes × unpaced/paced × 3
+repetitions) and summarised by `tools/phase6_summary.py`; raw outputs in `results/phase6/raw/`, every run in
+`results/phase6/scaling.csv`, the summary tables in `results/phase6/summary.md`.
+
+**All instruments in the scaling runs are SYNTHETIC** (seeded random walks, Zipf rates: instrument k receives
+updates at a rate ∝ 1/k). They measure how the code scales, not anything about real markets. Workload: 2 parents
+per instrument (one buy, one sell, 1,000 shares each, TWAP 09:30–15:00 in 10-minute buckets, 100-share children),
+4 clients assigned round robin, loose account limits (nothing binds), no packet loss.
+
+**Outside load.** A first attempt (2026-12-19) ran while a `systemd-udevd` worker storm in WSL held the load
+average at 144–380 and CPU pressure near 90%; those runs were discarded unread. The script now measures CPU
+pressure over one idle second before every run and waits for it to drop below 10%: 0 of the 90 runs counted here
+started above that (`results/phase6/pressure.csv`).
+
+Checks: `Desk::check_invariants` (ledger == sum of parent OMS positions == pair risk position for every client and
+instrument; account totals == sum of pairs; gross and open orders at approval within limits) passed in all 90 runs.
+
+**Throughput, unpaced** (500,000 updates as fast as possible; medians, min–max in brackets):
+
+| instruments | single thread | 2 shards + risk thread | 3 shards + risk thread |
+|---:|---:|---:|---:|
+| 1 | 867,825 pkt/s [797k–871k], 1.00 cores | 782,778 [778k–846k], 2.03 cores | 751,973 [699k–784k], 2.05 cores |
+| 10 | 838,807 [781k–842k] | 1,136,269 [1.03M–1.20M], 2.46 cores | 1,354,065 [703k–1.50M], 2.85 cores |
+| 50 | 827,758 [726k–862k] | 945,724 [911k–1.23M], 2.25 cores | 1,493,642 [1.29M–1.55M], 3.14 cores |
+| 100 | 771,071 [751k–796k] | 1,159,585 [1.10M–1.18M], 2.64 cores | 1,275,603 [1.13M–1.47M], 3.02 cores |
+| 500 | 547,658 [442k–550k] | 848,123 [710k–951k], 2.58 cores | 1,190,200 [1.14M–1.32M], 3.29 cores |
+
+- One instrument cannot be split: with 1 instrument all work is on one shard and sharding is 10–13% *slower*
+  (the other shards only filter packets, and every decision crosses two rings).
+- Single-threaded throughput falls 29% from 100 to 500 instruments (771k → 548k packets/s) while orders/s rise
+  (10k → 36k): more parents act per packet, and the per-instrument state (book, feed state, two parents with their
+  OMSs, two risk pairs) no longer stays in cache.
+- With ≥ 10 instruments, 3 shards reach 1.2–1.5M packets/s (1.6–2.2× single-threaded) at 2.9–3.3 cores.
+
+**Memory** (RSS, MB): the workload itself is 64 B per update (500,000 updates ≈ 31 MB). After desk set-up:
+35.3 (1 instrument), 36.7 (10), 42.8 (50), 50.3 (100), 110.9 (500). Marginal cost from 100 to 500 instruments:
+(110.9 − 50.3) / 400 ≈ **155 KB per instrument** with its 2 parents (matching engine with preallocated book and
+32 KB arena, recovery buffer, two OMSs with reserved orders, two risk pairs). About 4 MB is fixed (the account
+decision log: 65,536 records × 64 B). Peak RSS 57–120 MB; running adds < 10 MB.
+
+**Latency, paced at 20,000 packets/s** (200,000 updates; tick-to-send = from the packet's scheduled arrival to the
+child order handed to the exchange; µs, medians of 3 runs):
+
+| instruments | mode | p50 | p95 | p99 | start delay p99 | risk queue wait p99 |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | single thread | 10.3 | 31.2 | 73.8 | 202.5 | – |
+| 1 | 3 shards | 14.8 | 652.9 | 2,195 | 703.6 | 2,127 |
+| 10 | single thread | 6.5 | 31.3 | 122.8 | 118.5 | – |
+| 10 | 2 shards | 7.9 | 1,831 | 6,296 | 3,604 | 1,906 |
+| 100 | single thread | 6.5 | 27.7 | 350.5 | 134.2 | – |
+| 100 | 2 shards | 9.7 | 522.9 | 6,223 | 3,749 | 2,135 |
+| 500 | single thread | 7.6 | 30.8 | 409.9 | 214.2 | – |
+| 500 | 2 shards | 10.6 | 2,005 | 9,504 | 9,077 | 3,161 |
+| 500 | 3 shards | 12.3 | 4,181 | 17,056 | 17,208 | 8,024 |
+
+(full table with every size and mode, and min–max: `results/phase6/summary.md`)
+
+- At p50 the sharded desk is 1.3–2× slower (two ring hops per decision). Its tails are milliseconds: three paced
+  shard threads plus the risk thread, all polling, on 4 vCPUs shared with the OS. The "risk queue wait" p99 of
+  2–13 ms is the risk thread being descheduled, not risk work (a check costs about a microsecond). Same lesson as
+  Phase 5: on this machine threads buy throughput, not latency.
+- Fairness: per-instrument mean tick-to-send (instruments with ≥ 5 orders), single thread at 500 instruments:
+  min 5.9 / median 13.0 / max 186.4 µs; 3 shards: 24.9 / 668.7 / 3,611 µs. Completion is even (Jain index 1.000
+  in every cell); at 500 instruments the sparsest 10% filled 99.4% of their parents (too few updates late in the
+  day), the busiest 10% 100%.
+- Ring occupancy: request-ring high-water ≤ 733 of 1,024 slots (2 shards, 500 instruments, unpaced), 0 full
+  events in all 90 runs; reply rings never full (sized from the one-request-per-parent invariant).
+
+**Scenario runs** (`results/phase6/examples/`, 1 real RELIANCE day + N synthetic instruments, single runs):
+- 50 synthetic + RELIANCE: every parent complete; 852k packets/s single-threaded, 1.40M with 3 shards.
+- 2,000 ppm channel loss, 100 instruments: 602 lost, 602 symbol gaps, 598 recoveries all completed (3 retries),
+  2,232 buffered updates replayed, every parent complete. With a 4-update buffer, a 200-packet snapshot delay and
+  2 attempts: 51 overflows, 12 instruments STALE, 180 of 202 parents complete; nothing traded on the stale ones.
+- Account limits binding (Rs 2 crore gross, 8 open orders per client): 24.5% of the parents' shares filled;
+  393,700 `account_gross` refusals single-threaded. That count is a finding: a TWAP strategy re-asks on every
+  update after a refusal, so a binding account limit becomes a refusal storm (each refusal is cheap, but it fills
+  the decision log; see Open items).
+
+**Single-instrument path unchanged:** `tools/phase6_regression.sh`: 27/27 test suites in RelWithDebInfo, Release
+and Debug with 0 warnings; `mini_oms --fill-model touch` 6/6 files match the Phase 0 checksums, `book` 6/6 match
+Phase 1; desk single-threaded twice identical; sharded lockstep (3 shards yield, 2 shards spin) identical to
+single-threaded, with 500 ppm loss on. The only edit to existing code is `RiskEngine::reservation_px` made public.
+ThreadSanitizer (`tools/tsan_tests.sh`): no reports in 33 runs, including `test_desk`, `test_account_risk`,
+`test_multi_md` and six sharded desk runs (1-slot rings, loss, binding limits, paced).
+
 <!-- measurements:end -->

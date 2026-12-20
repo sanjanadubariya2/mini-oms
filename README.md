@@ -367,6 +367,43 @@ p50 2–17 µs vs 136–240 µs with `--wait block`; over UDP + TCP 52 vs 159 µ
 output files exactly; free-running results can differ under load (orders in flight hit the open-order limit).
 `tools/tsan_tests.sh` runs the threaded tests and pipeline under ThreadSanitizer; `bench_spsc` measures the ring.
 
+## Desk: many instruments, many clients (upgrade Phase 6, `./build/desk`)
+
+`desk` is a separate program: an instrument master, a per-instrument feed with its own sequence numbers and
+recovery, one order book per instrument, and many parent orders (each its own TWAP, OMS and exchange session) from
+several client accounts, with risk checked per (client, instrument) **and** per account across all instruments.
+Everything runs in one process (in-process exchange, publisher and snapshot service).
+
+**Data.** Instrument 1 is one real RELIANCE day from `data/` (unless `--no-historical`); every other instrument is
+**synthetic** (seeded random walk, `SYN0001`…, update rates ∝ 1/k with `--skew 1`). The output always says how many
+of each, and the synthetic ones say nothing about real markets.
+
+```bash
+./build/desk --symbols 50 --messages 200000                       # RELIANCE + 50 synthetic, single thread
+./build/desk --symbols 50 --messages 200000 --threads mt --shards 3   # instruments split over 3 shard threads
+./build/desk --symbols 100 --loss-ppm 2000                         # drop 0.2% of packets: per-instrument recovery
+./build/desk --symbols 100 --account-gross-cr 2 --account-open 8   # account limits that bind across instruments
+./build/desk --symbols 500 --no-historical --rate 20000 --threads mt --shards 2   # paced, latency per stage
+```
+
+After a run it prints throughput, tick-to-send percentiles, risk queue and ring statistics, memory, fairness
+between instruments, parent completion, risk refusals by reason, feed recovery counts, and an invariant check
+(the fill ledger == every parent's OMS == the risk engines, for every client and instrument; account limits held at
+every approval). It exits 1 if that check fails.
+
+Measured on this 4-vCPU laptop VM (`results/analysis.md`, `results/phase6/`; 90 runs, all synthetic instruments):
+
+| instruments | single thread | 3 shards + risk thread | tick-to-send p50 / p99 at 20k pkt/s, single / 2 shards |
+|---:|---:|---:|---:|
+| 1 | 868k pkt/s | 752k | 10.3 / 74 µs · 15.0 / 392 µs |
+| 100 | 771k | 1.28M | 6.5 / 351 µs · 9.7 / 6,223 µs |
+| 500 | 548k | 1.19M | 7.6 / 410 µs · 10.6 / 9,504 µs |
+
+Sharding buys throughput once there is more than one instrument to split (1.6–2.2×), and costs tail latency
+(milliseconds, from threads being descheduled on 4 shared vCPUs). Memory is about 155 KB per extra instrument with
+two parents. With 2,000 ppm loss every lost packet is noticed on its own instrument and recovered by snapshot
+while the others keep trading.
+
 ## Post-trade analysis
 
 `tools/analyze.py` reads `results/` and the raw bars and writes [results/analysis.md](results/analysis.md)
@@ -449,8 +486,16 @@ Threads (upgrade Phase 5):
 - Free-running multithreaded results depend on scheduling under load; only `--lockstep` is exact.
 - The threaded path has no allocation-counting test (the single-threaded one does).
 
+Multiple instruments (upgrade Phase 6, `desk`):
+- Every instrument except RELIANCE is **synthetic** (random walks, made-up volumes): the scaling numbers say how the
+  code scales, nothing about real markets. Multi-instrument market data, recovery and the exchanges are in-process
+  (simulated); the networked programs still serve one instrument.
+- Account exposure is valued at each instrument's last risk-event mark; a sparse instrument notices a loss only at
+  its next update; every shard reads the whole channel; one risk thread serves every account; one trading day.
+
 Not built:
-- More than one symbol. The exchange is one thread; the trading side is one thread unless `--threads mt`.
+- Networked multi-instrument market data and order entry. The exchange is one thread; the trading side is one
+  thread unless `--threads mt`.
 - Latency was measured in a WSL2 VM over loopback. It shows the shape of the costs (code vs kernel),
   not the absolute numbers a production server would achieve.
 
@@ -458,11 +503,12 @@ Not built:
 
 ```
 include/, src/   one header + source per box, plus the networking layer
-tests/           23 test executables (ctest), including real UDP/TCP over localhost and real threads
+tests/           27 test executables (ctest), including real UDP/TCP over localhost and real threads
 bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect),
                  bench_risk.cpp (risk checks, mutex contention, the atomic race),
                  bench_spsc.cpp (ring throughput, false sharing, hand-off per wait policy, seqlock)
-tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis), tsan_tests.sh, phase5_summary.py
+tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis), tsan_tests.sh, phase5_summary.py,
+                 phase6_regression.sh, phase6_scaling.sh, phase6_summary.py (multi-instrument desk)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
 ```
@@ -483,3 +529,5 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Upgrade Phase 3: session layer v4, reconnect and reconciliation, journal, market-data recovery, multicast
 - [x] Upgrade Phase 4: pre-trade risk engine with reservations, limits, decision log, persistent kill switch
 - [x] Upgrade Phase 5: optional five-thread pipeline over SPSC rings, wait policies, lockstep, measured trade-offs
+- [x] Upgrade Phase 6: multi-instrument, multi-client desk: instrument master, per-instrument recovery, account-level
+      risk across instruments, sharding by instrument with central risk, scaling to 500 instruments (`./build/desk`)
