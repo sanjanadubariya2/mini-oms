@@ -939,3 +939,68 @@ risk engine doing its job, and the reason a TCA report shows rejections next to 
 - **Integer money, 128-bit intermediate** for the impact product, plus a cap; models never touch the risk numbers.
 - **Independent reconciliation**: Python recomputes from raw logs and fails loudly. Tampering with one schedule
   line, one rate or one fill price is caught (I checked by doing it).
+
+## Upgrade Phase 9: performance engineering (concepts to explain)
+
+Full write-up with every number: [PERFORMANCE.md](PERFORMANCE.md).
+
+### The method (say this first)
+
+1. **Define the boundary** before measuring: tick-to-trade here is "pipeline entry or packet read → order
+   send returned", only ticks that send an order. Different boundaries give different numbers for the same code.
+2. **Profile, don't guess**: perf stat (cycles, IPC, branch/cache misses, context switches), perf record (where the
+   cycles are), strace -c (which system calls, how many fail), `time -v` (RSS, faults, switches).
+3. **One hypothesis per change**, measured end to end, *paired* against the previous build (alternate the two
+   binaries so machine noise cancels). Keep the change only if the system number moves.
+4. **Check the benchmark's input**: my level-reuse change was 39% faster in the micro-benchmark and slower on the
+   recorded data, because the benchmark's prices moved 0/±1 tick and the real ones a median 8 ticks. A
+   micro-benchmark is only as good as its input distribution.
+5. Report p50 *and* p99 (a change can win the median and lose the tail: that one did, +290 ns p99), and say
+   how many samples a percentile rests on (p99.9 of 4,875 samples is ~5 samples).
+
+### What the numbers taught
+
+- **System calls are the microseconds; code is the nanoseconds.** Codec ~25 ns, feed handler ~5 ns, strategy ~8
+  ns, OMS update ~70 ns, synthetic book refresh ~600 ns; one `write()` ~1 µs, one loopback TCP `send()` 8–30 µs.
+- **Journal**: same durability (page cache, survives a process crash) without the system call: a `MAP_SHARED`
+  file mapping, preallocated with `posix_fallocate` (so a full disk is an error, not a `SIGBUS`), pages touched
+  in advance (no page fault on the path). 1.0 µs → 0.2 µs per record; tick-to-trade with the journal 2.3 → 1.0 µs.
+  This is the idea behind mmap-based journals in trading systems. Durability beyond that needs `msync`/`fdatasync`
+  (milliseconds on this disk): group commit or replication, not per-record flushes.
+- **Sleeping costs more than the sleep**: after a `nanosleep` or a blocking `poll`, every stage is 2–5× slower
+  (cold caches and branch predictors, idle core, VM exits on WSL2). Spinning halves tick-to-trade but burns a
+  core. Real systems dedicate isolated cores (`isolcpus`, `nohz_full`) to spinning threads.
+- **More threads ≠ lower latency**: on 4 vCPUs, five spinning threads produce thousands of involuntary context
+  switches and millisecond tails; one thread is best here (Phase 5 measurement, now with switch counts).
+- **Compiler**: `-O0` is 4–10× slower; inlining is worth 3–4× on the book code (small functions: map, slots,
+  accessors); beyond `-O1` the end-to-end differences were inside the noise. LTO halved the codec (cross-TU
+  inlining) without an end-to-end gain. All seven builds produced identical fills (correctness first).
+- **Nagle / TCP_NODELAY**: Nagle holds a small segment only while an earlier one is unacknowledged. Orders are
+  far apart and loopback ACKs come back in microseconds, so no effect here; on a real network the exchange's
+  back-to-back ACK and FILL could meet the peer's delayed ACK (up to 40 ms on Linux). Set NODELAY anyway.
+- **poll vs epoll**: `poll` is O(watched descriptors) per call; at 2–4 descriptors that is nothing. `epoll` wins
+  with hundreds (an exchange gateway with many sessions).
+- **Affinity**: pinning a single busy thread on an idle machine changed nothing (0 migrations either way); it
+  matters with several threads and dedicated cores.
+
+### C++ points
+
+- `asm volatile("" : : "r,m"(v) : "memory")`: an empty instruction the compiler must assume reads `v` and
+  memory, so benchmarked work cannot be deleted or hoisted. Same idea as Google Benchmark's `DoNotOptimize`.
+- **Packed structs and references**: `Tick` is `#pragma pack(1)` (wire format). `std::max(a, t.seq)` binds a
+  `const uint64_t&` to a misaligned field: undefined behaviour that x86 hides. UBSan found two; the fix is to copy
+  the field into a local first.
+- **Sanitizers are separate builds**: ASan/UBSan and TSan cannot be combined, are 2–10× slower and change the
+  memory layout, so they prove correctness and never produce timings.
+- **RAII for OS resources**: the journal owns the descriptor and the mapping; the destructor unmaps, cuts the
+  file to its records and closes. A crash skips the destructor, which the format is designed for (zero tail is
+  not torn, CRC written last).
+- Branch prediction: the rejected change doubled branch misses. Replacing an always-taken path (erase, insert)
+  with a data-dependent one (reuse or insert) can cost more than the work it saves.
+
+### Kernel bypass (if asked)
+
+DPDK, Onload/ef_vi and AF_XDP move packet I/O to user space: the application polls the NIC's ring directly, so
+there is no system call, no interrupt or wake-up, and no copy through the socket layer. It removes exactly the
+microseconds measured here (send 8–30 µs, receive and wake-up). It needs a supported NIC, hugepages and
+dedicated cores on bare metal; WSL2 has none of these, so it is listed as future work, not attempted.

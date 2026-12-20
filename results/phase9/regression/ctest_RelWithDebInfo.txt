@@ -1,0 +1,63 @@
+Test project /mnt/c/Desktop/mini_oms/build
+      Start  1: csv_loader
+ 1/29 Test  #1: csv_loader .......................   Passed    0.01 sec
+      Start  2: feed_handler
+ 2/29 Test  #2: feed_handler .....................   Passed    0.01 sec
+      Start  3: risk
+ 3/29 Test  #3: risk .............................   Passed    0.11 sec
+      Start  4: oms
+ 4/29 Test  #4: oms ..............................   Passed    0.01 sec
+      Start  5: exchange_sim
+ 5/29 Test  #5: exchange_sim .....................   Passed    0.01 sec
+      Start  6: strategy
+ 6/29 Test  #6: strategy .........................   Passed    0.01 sec
+      Start  7: analytics
+ 7/29 Test  #7: analytics ........................   Passed    0.01 sec
+      Start  8: pipeline
+ 8/29 Test  #8: pipeline .........................   Passed    0.01 sec
+      Start  9: session
+ 9/29 Test  #9: session ..........................   Passed    0.05 sec
+      Start 10: md_feed
+10/29 Test #10: md_feed ..........................   Passed    0.01 sec
+      Start 11: udp
+11/29 Test #11: udp ..............................   Passed    0.18 sec
+      Start 12: order_protocol
+12/29 Test #12: order_protocol ...................   Passed    0.01 sec
+      Start 13: tcp
+13/29 Test #13: tcp ..............................   Passed    0.17 sec
+      Start 14: latency
+14/29 Test #14: latency ..........................   Passed    0.04 sec
+      Start 15: hot_path
+15/29 Test #15: hot_path .........................   Passed    0.11 sec
+      Start 16: order_book
+16/29 Test #16: order_book .......................   Passed    0.01 sec
+      Start 17: matching_engine
+17/29 Test #17: matching_engine ..................   Passed    0.07 sec
+      Start 18: order_lifecycle
+18/29 Test #18: order_lifecycle ..................   Passed    0.16 sec
+      Start 19: session_recovery
+19/29 Test #19: session_recovery .................   Passed    1.54 sec
+      Start 20: journal
+20/29 Test #20: journal ..........................   Passed    5.04 sec
+      Start 21: md_recovery
+21/29 Test #21: md_recovery ......................   Passed    0.30 sec
+      Start 22: spsc_ring
+22/29 Test #22: spsc_ring ........................   Passed    1.71 sec
+      Start 23: threaded
+23/29 Test #23: threaded .........................   Passed   10.01 sec
+      Start 24: instrument
+24/29 Test #24: instrument .......................   Passed    0.01 sec
+      Start 25: multi_md
+25/29 Test #25: multi_md .........................   Passed    0.04 sec
+      Start 26: account_risk
+26/29 Test #26: account_risk .....................   Passed    0.01 sec
+      Start 27: desk
+27/29 Test #27: desk .............................   Passed    0.50 sec
+      Start 28: exec_algos
+28/29 Test #28: exec_algos .......................   Passed    0.05 sec
+      Start 29: tca_models
+29/29 Test #29: tca_models .......................   Passed    0.02 sec
+
+100% tests passed, 0 tests failed out of 29
+
+Total Test time (real) =  20.91 sec

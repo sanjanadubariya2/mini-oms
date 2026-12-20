@@ -1,6 +1,7 @@
 #include "tcp.h"
 
 #include <arpa/inet.h>
+#include <cstdlib>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -34,6 +35,13 @@ void set_nonblocking(int fd) {
 }
 
 void set_nodelay(int fd) {
+    // Experiment knob (upgrade Phase 9, tools/phase9_experiments.sh): MINI_OMS_TCP_NAGLE=1 leaves
+    // Nagle's algorithm on, to measure what TCP_NODELAY buys. Read once; never set in normal use.
+    static const bool nagle = [] {
+        const char* v = std::getenv("MINI_OMS_TCP_NAGLE");
+        return v && v[0] == '1';
+    }();
+    if (nagle) return;
     const int one = 1;
     if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) < 0) throw_errno("setsockopt TCP_NODELAY");
 }

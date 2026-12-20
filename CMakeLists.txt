@@ -59,6 +59,16 @@ if(OMS_TSAN)
   target_compile_options(oms_core PUBLIC -fsanitize=thread -Wno-tsan)
   target_link_options(oms_core PUBLIC -fsanitize=thread)
 endif()
+# -DOMS_ASAN=ON (upgrade Phase 9): AddressSanitizer + UndefinedBehaviorSanitizer correctness build,
+# run by tools/asan_tests.sh. Never used for performance numbers.
+option(OMS_ASAN "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(OMS_ASAN)
+  if(OMS_TSAN)
+    message(FATAL_ERROR "OMS_ASAN and OMS_TSAN cannot be combined")
+  endif()
+  target_compile_options(oms_core PUBLIC -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  target_link_options(oms_core PUBLIC -fsanitize=address,undefined)
+endif()
 
 # Trading side: feed handler, strategy, risk, execution, OMS.
 add_executable(mini_oms src/main.cpp)
@@ -89,3 +99,5 @@ add_executable(bench_risk bench/bench_risk.cpp)
 target_link_libraries(bench_risk PRIVATE oms_core)
 add_executable(bench_spsc bench/bench_spsc.cpp)
 target_link_libraries(bench_spsc PRIVATE oms_core)
+add_executable(bench_hotpath bench/bench_hotpath.cpp)  # Phase 9: refresh, codecs, feed, strategy, OMS
+target_link_libraries(bench_hotpath PRIVATE oms_core)

@@ -85,6 +85,8 @@ struct Options {
     std::size_t      queue_cap = 1'024;
     bool             lockstep = false;
     std::int64_t     pace_tps = 0;           // file feed: ticks per second, 0 = as fast as possible
+    bool             pace_spin = false;      // --pace-wait spin: busy-wait between paced ticks
+    bool             rx_spin = false;        // --rx-wait spin: busy-poll the UDP sockets (single-threaded)
     int              repeat = 1;             // file feed: replay the file this many times (7 days apart)
     bool             perf = false;           // print throughput and CPU use
 };
@@ -101,6 +103,8 @@ market data:
   --port-a N         UDP port of line A for --feed udp (default 30001)
   --port-b N         UDP port of line B, 0 = no line B (default 0)
   --wait-sec N       give up if no UDP data arrives in N seconds (default 60)
+  --rx-wait W        poll (default: sleep in poll() until a packet or timer) or spin (once
+                     data flows, poll() with a zero timeout: one core at 100%; --threads st)
   --mcast-a GROUP    receive line A from this multicast group (with --port-a)
   --mcast-b GROUP    receive line B from this multicast group (with --port-b)
   --mcast-iface IP   interface to join on (default 127.0.0.1)
@@ -164,6 +168,8 @@ measurement:
   --perf             print throughput (ticks/s) and CPU use (cores) of the run
   --pace-tps N       file feed: release N ticks per second; latency starts at each
                      tick's scheduled time (default 0 = as fast as possible)
+  --pace-wait W      between paced ticks: sleep (default: nanosleep, then spin the last
+                     ~100 us) or spin (busy-wait the whole gap, one core at 100%)
   --repeat N         file feed: replay the file N times, each copy 7 days later
                      (synthetic, for benchmarks; default 1)
 threads (upgrade Phase 5; TWAP/VWAP only):
@@ -327,6 +333,12 @@ std::optional<Options> parse_args(int argc, char** argv) {
             o.queue_cap = static_cast<std::size_t>(cli::integer(val, key, 2, 1 << 20));
         } else if (key == "--pace-tps") {
             o.pace_tps = cli::integer(val, key, 0, 100'000'000);
+        } else if (key == "--rx-wait") {
+            if (val != "poll" && val != "spin") throw std::invalid_argument("--rx-wait must be poll or spin");
+            o.rx_spin = val == "spin";
+        } else if (key == "--pace-wait") {
+            if (val != "sleep" && val != "spin") throw std::invalid_argument("--pace-wait must be sleep or spin");
+            o.pace_spin = val == "spin";
         } else if (key == "--repeat") {
             o.repeat = static_cast<int>(cli::integer(val, key, 1, 10'000));
         } else if (key == "--lookback") {
@@ -352,6 +364,10 @@ std::optional<Options> parse_args(int argc, char** argv) {
     if (o.order_delay_ticks > 0 && (o.orders != "sim" || o.threads != "st")) {
         throw std::invalid_argument("--order-delay-ticks models latency in-process: needs --orders sim --threads st");
     }
+    if (o.rx_spin && (o.feed != "udp" || o.threads != "st")) {
+        throw std::invalid_argument("--rx-wait spin applies to --feed udp --threads st (mt: --wait spin)");
+    }
+    if (o.pace_spin && o.pace_tps <= 0) throw std::invalid_argument("--pace-wait needs --pace-tps");
     if (o.lockstep && (o.threads != "mt" || o.orders != "sim")) {
         throw std::invalid_argument("--lockstep needs --threads mt with in-process orders");
     }
@@ -512,13 +528,14 @@ StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const Pol
         for (std::size_t i = 0; i < ticks.size(); ++i) {
             const std::int64_t at =
                 start + static_cast<std::int64_t>(static_cast<double>(i) * 1e9 / static_cast<double>(o.pace_tps));
-            wait_until_ns(at);
+            wait_until_ns(at, o.pace_spin);
             count(ticks[i], at);
         }
         return info;
     }
 
     MdReceiver rx(md_lines(o), 10'000'000);
+    rx.set_busy_poll(o.rx_spin);
     if (o.recovery_port != 0) {
         rx.enable_recovery("127.0.0.1", o.recovery_port);
         rx.set_stale_callback(on_stale);
@@ -861,7 +878,7 @@ void run_algos_mt(const Options& o) {
     const ProcessCpu cpu0 = process_cpu();
     if (o.feed == "file") {
         info.label = file_label(o);
-        session.run_file(ticks, o.pace_tps);
+        session.run_file(ticks, o.pace_tps, o.pace_spin);
     } else {
         info.label = udp_label(o);
         NetworkFeedConfig fc;

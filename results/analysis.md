@@ -745,4 +745,46 @@ and are not independent evidence; nothing here describes real exchange behaviour
 Reproduce: `python tools/tca.py all` (about 1 minute of simulator runs plus 15 s of analysis), `python -m unittest
 discover -s tests/python`, `bash tools/paired_latency.sh 8 results/phase8/paired`, `bash tools/phase8_latency.sh`.
 
+### Upgrade Phase 9: performance engineering (2026-12-20)
+
+Full method, every table and the raw files: [docs/PERFORMANCE.md](../docs/PERFORMANCE.md), `results/phase9/`.
+Machine as before (WSL2, 4 vCPUs of a Ryzen 7 6800H, g++ 15.2); perf 7.0 with user-space hardware counters,
+strace 6.19, `/usr/bin/time`.
+
+**Profile of the Phase 8 code** (RelWithDebInfo, 5 runs): tick-to-trade p50 211–230 ns (touch), 812–901 ns
+(book). Book, `--repeat 40`: 1.25 G instructions, IPC 2.4, 0.23% branch misses, 1.4% L1 load misses, 0
+context switches, 54 MB RSS. About 600 ns of the book figure is the synthetic-depth refresh (`bench_hotpath`
+on the recorded ticks: 601–611 ns p50); codec, feed handler, strategy and OMS update are 4–70 ns each.
+
+| investigation | result |
+|---|---|
+| `-O0` / `-O1` / `-O2` / `-O3` / native / LTO / `-fno-inline` | `-O0` 4–10× slower; `-fno-inline` 3× slower (book); `-O1` and up within noise end to end; identical fills in all seven |
+| CPU pinning (`taskset`) | p50 641 vs 601 ns, 0 migrations either way: no effect |
+| threaded wait policies, 2,000 ticks/s | single thread 10.6 µs p50; spin / yield 14 µs p50 with 9.8–14.5 ms p99 and thousands of involuntary switches; block 128 µs |
+| sleep vs spin between ticks | stages 2–5× slower after a sleep; spinning: paced 11.1 → 5.9 µs, UDP+TCP 52.5 → 26.1 µs, CPU 9 → 98% / 5 → 67% |
+| TCP_NODELAY vs Nagle (two processes) | 57.0 vs 52.1 µs p50, round trip 89.5 vs 83.3 µs: no effect on loopback at this load |
+| poll vs epoll | 2–4 descriptors: not justified, not changed |
+| journal on | book tick-to-trade p50 982 → 2,344 ns (the `write()` per record) |
+| throughput | one process: up to 1.54 M ticks/s (touch), 445 k (book); two processes: no loss up to 200 k ticks/s, latency rises above ~50 k |
+
+**Kept**: the journal writes into a preallocated shared file mapping (fsync off: per record p50 1,002–1,072 →
+191–221 ns, p99 3,607–3,948 → 210–241 ns; with `--journal` book tick-to-trade p50 2,344 → 972 ns, p99 11,212 →
+4,058 ns); `--pace-wait spin` and `--rx-wait spin` options. **Rejected**: level reuse in the refresh (39% faster
+on a synthetic 0/±1-tick stream, slower on the recorded one; paired p99 +290 ns, throughput −5%, 2× branch
+misses), a `match` overload, `recvmmsg`. **Fixed**: five misaligned references to packed `Tick` fields, found
+by the new ASan+UBSan build.
+
+Final tree vs `3859b9c` (paired, 8 pairs, file feed, no journal; none of the kept changes is on this path):
+touch p50 381 → 380 ns, book 1,368 → 1,332 ns with identical instruction counts (layout; not claimed). Both
+builds ran ~30% slower than in the morning (CPU throttled to ~1.3 GHz); the pairing cancels it.
+
+Tests: regression 29/29 in three configurations, touch and book checksums match, desk identical; ASan+UBSan
+29/29 suites + 8 program runs, no reports; TSan 33 runs, no reports.
+
+Limitations: WSL2 (no isolated cores, host work on the same cores, no kernel samples), loopback only; kernel
+bypass not attempted (future work).
+
+Reproduce: `bash tools/phase9_profile.sh results/phase9/before`, `bash tools/phase9_experiments.sh`,
+`bash tools/phase9_verify.sh`, `./build-release/bench_hotpath`, `./build-release/bench_recovery`.
+
 <!-- measurements:end -->

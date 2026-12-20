@@ -98,6 +98,10 @@ public:
     // Called when the feed becomes stale (true) or trusted again (false), before the ticks of
     // that moment are delivered.
     void set_stale_callback(StaleCallback cb) { seq_.set_stale_callback(std::move(cb)); }
+    // Upgrade Phase 9 (--rx-wait spin): once data flows, poll() with a zero timeout in a loop
+    // instead of sleeping in it. Still one system call per pass: kernel sockets cannot be read
+    // without one (that is what kernel bypass removes).
+    void set_busy_poll(bool on) { busy_poll_ = on; }
     const FeedRecovery* recovery() const { return seq_.recovery(); }
     const MdRecoveryClient* recovery_client() const { return seq_.recovery_client(); }
 
@@ -142,6 +146,7 @@ private:
     std::vector<std::uint64_t> packets_;  // valid packets per line, including control messages
     std::uint64_t              bad_packets_ = 0;
     MdSequencer                seq_;
+    bool                       busy_poll_ = false;
 };
 
 }  // namespace oms

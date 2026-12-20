@@ -1,0 +1,5 @@
+regression exit 0
+asan_ubsan exit 1
+tsan exit 0
+profile_after exit 0
+paired exit 0

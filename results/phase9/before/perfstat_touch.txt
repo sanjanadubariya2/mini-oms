@@ -1,0 +1,18 @@
+
+ Performance counter stats for '/mnt/c/Desktop/mini_oms/build/mini_oms --fill-model touch --repeat 40' (3 runs):
+
+             73.36 msec task-clock:u                                                            ( +-  0.65% )
+                 0      context-switches:u                                                    
+                 0      cpu-migrations:u                                                      
+             10726      page-faults:u                                                           ( +-  0.01% )
+         145553364      cycles:u                                                                ( +-  2.37% )  (69.40%)
+         390530879      instructions:u                                                          ( +-  2.45% )  (72.67%)
+          66093461      branches:u                                                              ( +-  3.59% )  (79.26%)
+            158353      branch-misses:u                                                         ( +-  4.98% )  (78.07%)
+           5076566      cache-references:u                                                      ( +-  5.98% )  (78.06%)
+            856086      cache-misses:u                                                          ( +-  0.21% )  (78.07%)
+         110621270      L1-dcache-loads:u                                                       ( +-  0.28% )  (73.28%)
+           3396658      L1-dcache-load-misses:u                                                 ( +-  3.05% )  (71.19%)
+
+       0.090216942 +- 0.000395919 seconds time elapsed  ( +-  0.44% )
+

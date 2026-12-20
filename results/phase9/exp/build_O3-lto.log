@@ -1,0 +1,40 @@
+[  6%] Building CXX object CMakeFiles/oms_core.dir/src/feed_handler.cpp.o
+[  9%] Building CXX object CMakeFiles/oms_core.dir/src/strategy.cpp.o
+[ 12%] Building CXX object CMakeFiles/oms_core.dir/src/exec_algos.cpp.o
+[ 15%] Building CXX object CMakeFiles/oms_core.dir/src/risk.cpp.o
+[ 18%] Building CXX object CMakeFiles/oms_core.dir/src/threading.cpp.o
+[ 21%] Building CXX object CMakeFiles/oms_core.dir/src/thread_gateway.cpp.o
+[ 25%] Building CXX object CMakeFiles/oms_core.dir/src/threaded_session.cpp.o
+[ 28%] Building CXX object CMakeFiles/oms_core.dir/src/execution.cpp.o
+[ 31%] Building CXX object CMakeFiles/oms_core.dir/src/oms.cpp.o
+[ 34%] Building CXX object CMakeFiles/oms_core.dir/src/exchange_sim.cpp.o
+[ 37%] Building CXX object CMakeFiles/oms_core.dir/src/pipeline.cpp.o
+[ 40%] Building CXX object CMakeFiles/oms_core.dir/src/analytics.cpp.o
+[ 43%] Building CXX object CMakeFiles/oms_core.dir/src/session.cpp.o
+[ 43%] Building CXX object CMakeFiles/oms_core.dir/src/udp.cpp.o
+[ 46%] Building CXX object CMakeFiles/oms_core.dir/src/feed_arbiter.cpp.o
+[ 50%] Building CXX object CMakeFiles/oms_core.dir/src/md_publisher.cpp.o
+[ 53%] Building CXX object CMakeFiles/oms_core.dir/src/md_receiver.cpp.o
+[ 56%] Building CXX object CMakeFiles/oms_core.dir/src/order_protocol.cpp.o
+[ 59%] Building CXX object CMakeFiles/oms_core.dir/src/tcp.cpp.o
+[ 62%] Building CXX object CMakeFiles/oms_core.dir/src/tcp_gateway.cpp.o
+[ 65%] Building CXX object CMakeFiles/oms_core.dir/src/order_server.cpp.o
+[ 68%] Building CXX object CMakeFiles/oms_core.dir/src/latency.cpp.o
+[ 71%] Building CXX object CMakeFiles/oms_core.dir/src/order_book.cpp.o
+[ 75%] Building CXX object CMakeFiles/oms_core.dir/src/matching_engine.cpp.o
+[ 78%] Building CXX object CMakeFiles/oms_core.dir/src/journal.cpp.o
+[ 81%] Building CXX object CMakeFiles/oms_core.dir/src/md_recovery.cpp.o
+[ 84%] Building CXX object CMakeFiles/oms_core.dir/src/instrument.cpp.o
+[ 87%] Building CXX object CMakeFiles/oms_core.dir/src/multi_md.cpp.o
+[ 87%] Building CXX object CMakeFiles/oms_core.dir/src/synthetic_md.cpp.o
+[ 90%] Building CXX object CMakeFiles/oms_core.dir/src/account_risk.cpp.o
+[ 93%] Building CXX object CMakeFiles/oms_core.dir/src/desk.cpp.o
+[ 96%] Linking CXX static library liboms_core.a
+[ 96%] Built target oms_core
+[100%] Building CXX object CMakeFiles/mini_oms.dir/src/main.cpp.o
+[100%] Linking CXX executable mini_oms
+[100%] Built target mini_oms
+[ 93%] Built target oms_core
+[ 96%] Building CXX object CMakeFiles/bench_hotpath.dir/bench/bench_hotpath.cpp.o
+[100%] Linking CXX executable bench_hotpath
+[100%] Built target bench_hotpath

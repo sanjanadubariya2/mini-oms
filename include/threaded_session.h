@@ -93,7 +93,7 @@ public:
 
     // Replays ticks: pace_tps ticks per second (0 = as fast as the threads go). Each tick's
     // arrival time (where latency starts) is its scheduled time. Rethrows a stage's error.
-    void run_file(const std::vector<Tick>& ticks, std::int64_t pace_tps);
+    void run_file(const std::vector<Tick>& ticks, std::int64_t pace_tps, bool pace_spin = false);
     // Binds the UDP sockets (and sets up recovery) now, so nothing the exchange sends from here
     // on is lost to an unbound port. Call before telling anyone to start sending.
     void open_network(const NetworkFeedConfig& feed);
@@ -130,6 +130,9 @@ private:
 };
 
 // Waits until mono_ns() >= t: sleeps while more than ~100 us remain, then spins (pacing).
-void wait_until_ns(std::int64_t t);
+// Returns at monotonic time t. Default: nanosleep until ~100 us before, then spin. spin = true
+// spins the whole way (upgrade Phase 9, --pace-wait spin: keeps the core and its caches warm,
+// at the cost of a full core).
+void wait_until_ns(std::int64_t t, bool spin = false);
 
 }  // namespace oms

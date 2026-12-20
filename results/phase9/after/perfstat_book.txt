@@ -1,0 +1,18 @@
+
+ Performance counter stats for '/mnt/c/Desktop/mini_oms/build/mini_oms --fill-model book --repeat 40' (3 runs):
+
+            355.58 msec task-clock:u                                                            ( +-  1.09% )
+                 0      context-switches:u                                                    
+                 0      cpu-migrations:u                                                      
+             41172      page-faults:u                                                           ( +-  0.00% )
+         452512957      cycles:u                                                                ( +-  1.46% )  (74.25%)
+        1361649687      instructions:u                                                          ( +-  0.66% )  (73.91%)
+         256765696      branches:u                                                              ( +-  0.82% )  (75.59%)
+            539647      branch-misses:u                                                         ( +-  1.92% )  (77.11%)
+          14839854      cache-references:u                                                      ( +-  4.50% )  (75.93%)
+           2231418      cache-misses:u                                                          ( +-  1.21% )  (75.41%)
+         431111372      L1-dcache-loads:u                                                       ( +-  2.89% )  (74.23%)
+           6564806      L1-dcache-load-misses:u                                                 ( +-  9.97% )  (73.56%)
+
+       0.403604141 +- 0.020653481 seconds time elapsed  ( +-  5.12% )
+

@@ -205,7 +205,7 @@ FeedOutcome MultiFeedHandler::on_tick(const SymTick& m) {
         }
 
         case SymPhase::Stale:
-            s.state.last_seq = std::max(s.state.last_seq, t.seq);
+            s.state.last_seq = std::max(s.state.last_seq, SeqNum{t.seq});  // a copy: Tick is packed
             ++s.stats.dropped;
             return FeedOutcome::Dropped;
     }

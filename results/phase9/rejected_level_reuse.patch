@@ -1,0 +1,179 @@
+diff --git a/include/order_book.h b/include/order_book.h
+index 102ae20..59b22c6 100644
+--- a/include/order_book.h
++++ b/include/order_book.h
+@@ -113,7 +113,17 @@ public:
+     std::optional<Price> best_bid() const;
+     std::optional<Price> best_ask() const;
+     Qty depth_at(Side side, Price px) const;     // total resting at one price
++    // Includes levels emptied inside a batch (below) until end_batch().
+     std::size_t levels(Side side) const { return side == Side::Buy ? bids_.size() : asks_.size(); }
++
++    // Batch (upgrade Phase 9): between begin_batch() and end_batch(), a price level emptied by
++    // cancel() is not erased from the price map; an add() at that price reuses it. end_batch()
++    // erases every such level still empty. For a bulk replace of the same prices (the exchange's
++    // per-tick synthetic depth) this saves a tree erase + node free + tree insert + node
++    // allocation per level. Orders, queues, ids and sequence numbers are exactly as without a
++    // batch; best_bid / best_ask / fillable skip the empty levels, match() erases any it meets.
++    void begin_batch() { batch_ = true; }
++    void end_batch();
+     std::size_t orders() const { return live_; }
+ 
+     // Calls f(const BookOrder&) for every resting order, in no particular order.
+@@ -171,6 +181,8 @@ private:
+     AskLevels                  asks_;
+     std::vector<Slot>          slots_;
+     std::vector<std::uint32_t> free_;
++    std::vector<std::pair<Side, Price>> held_;  // levels emptied during a batch, to erase at its end
++    bool                       batch_ = false;
+     std::size_t                live_ = 0;
+     std::uint64_t              next_seq_ = 1;
+ };
+diff --git a/src/matching_engine.cpp b/src/matching_engine.cpp
+index 2e4dfe1..0936739 100644
+--- a/src/matching_engine.cpp
++++ b/src/matching_engine.cpp
+@@ -235,6 +235,15 @@ Qty MatchingEngine::level_qty(std::uint32_t bar_volume) const {
+ }
+ 
+ void MatchingEngine::refresh_synthetic(const Tick& t) {
++    // Phase 9: one book batch around the replace, so a level re-added at the same price keeps
++    // its map node (profiled: the erase / insert / allocate per level was most of this function).
++    struct BatchGuard {
++        OrderBook& b;
++        explicit BatchGuard(OrderBook& book) : b(book) { b.begin_batch(); }
++        ~BatchGuard() { b.end_batch(); }
++        BatchGuard(const BatchGuard&) = delete;
++        BatchGuard& operator=(const BatchGuard&) = delete;
++    } batch(book_);
+     for (const BookId id : synthetic_ids_) book_.cancel(id);  // false if it traded away: fine
+     synthetic_ids_.clear();
+     if (config_.depth_levels <= 0) return;
+diff --git a/src/order_book.cpp b/src/order_book.cpp
+index af9f714..e2ea9ce 100644
+--- a/src/order_book.cpp
++++ b/src/order_book.cpp
+@@ -10,6 +10,7 @@ OrderBook::OrderBook(std::size_t capacity, std::pmr::memory_resource* mr) : bids
+     // not take a page fault on the hot path.
+     prefault(slots_, capacity);
+     prefault(free_, capacity);
++    held_.reserve(64);
+ }
+ 
+ // ---------------------------------------------------------------- ids and slots
+@@ -52,6 +53,10 @@ void OrderBook::unlink(std::uint32_t si) {
+ }
+ 
+ void OrderBook::erase_level_if_empty(Side side, Price px) {
++    if (batch_) {  // keep the node for a re-add at this price; end_batch() decides
++        held_.emplace_back(side, px);
++        return;
++    }
+     if (side == Side::Buy) {
+         const auto it = bids_.find(px);
+         if (it != bids_.end() && it->second.head == kNil) bids_.erase(it);
+@@ -105,13 +110,20 @@ bool OrderBook::cancel(BookId id, BookOrder* removed) {
+     const std::uint32_t si = slot_of(id);
+     if (si == kNil) return false;
+     const BookOrder o = slots_[si].o;
++    const Level* L = slots_[si].level;
+     unlink(si);
+     free_slot(si);
+-    erase_level_if_empty(o.side, o.px);
++    if (L->head == kNil) erase_level_if_empty(o.side, o.px);  // no map lookup unless it emptied
+     if (removed) *removed = o;
+     return true;
+ }
+ 
++void OrderBook::end_batch() {
++    batch_ = false;
++    for (const auto& [side, px] : held_) erase_level_if_empty(side, px);  // still empty -> erased
++    held_.clear();
++}
++
+ const BookOrder* OrderBook::find(BookId id) const {
+     const std::uint32_t si = slot_of(id);
+     return si == kNil ? nullptr : &slots_[si].o;
+@@ -169,6 +181,7 @@ Qty OrderBook::fillable_levels(const Levels& levels, std::optional<Price> limit,
+     Qty avail = 0;
+     for (const auto& [px, L] : levels) {
+         if (avail >= up_to) break;
++        if (L.head == kNil) continue;  // emptied inside a batch
+         const Side maker_side = L.head != kNil ? slots_[L.head].o.side : Side::Buy;
+         if (!crosses(maker_side, px, limit)) break;
+         if (taker == kSyntheticSession) {
+@@ -189,14 +202,19 @@ Qty OrderBook::fillable(Side taker_side, std::optional<Price> limit, Qty up_to,
+ 
+ // ---------------------------------------------------------------- queries
+ 
++// Outside a batch every level is non-empty, so the first one is returned at once.
+ std::optional<Price> OrderBook::best_bid() const {
+-    if (bids_.empty()) return std::nullopt;
+-    return bids_.begin()->first;
++    for (const auto& [px, L] : bids_) {
++        if (L.head != kNil) return px;
++    }
++    return std::nullopt;
+ }
+ 
+ std::optional<Price> OrderBook::best_ask() const {
+-    if (asks_.empty()) return std::nullopt;
+-    return asks_.begin()->first;
++    for (const auto& [px, L] : asks_) {
++        if (L.head != kNil) return px;
++    }
++    return std::nullopt;
+ }
+ 
+ Qty OrderBook::depth_at(Side side, Price px) const {
+diff --git a/tests/test_order_book.cpp b/tests/test_order_book.cpp
+index 9182c2f..43fec99 100644
+--- a/tests/test_order_book.cpp
++++ b/tests/test_order_book.cpp
+@@ -238,8 +238,46 @@ void test_matches_reference_model() {
+ 
+ }  // namespace
+ 
++// Phase 9 batch: levels emptied inside a batch are kept for re-use, invisible to every query,
++// and erased at end_batch() if still empty. The book's contents match a batch-free twin exactly.
++void test_batch_keeps_and_reuses_levels() {
++    OrderBook b, twin;
++    const BookId a1 = b.add(kA, 1, Side::Buy, 9'995, 10), t1 = twin.add(kA, 1, Side::Buy, 9'995, 10);
++    const BookId a2 = b.add(kA, 2, Side::Buy, 9'990, 10), t2 = twin.add(kA, 2, Side::Buy, 9'990, 10);
++    const BookId s1 = b.add(kA, 3, Side::Sell, 10'005, 10), u1 = twin.add(kA, 3, Side::Sell, 10'005, 10);
++    b.add(kB, 4, Side::Sell, 10'010, 7);
++    twin.add(kB, 4, Side::Sell, 10'010, 7);
++
++    b.begin_batch();
++    CHECK(b.cancel(a1) && b.cancel(a2) && b.cancel(s1));
++    CHECK(twin.cancel(t1) && twin.cancel(t2) && twin.cancel(u1));
++    CHECK(b.levels(Side::Buy) == 2);                       // held, not erased
++    CHECK(!b.best_bid() && *b.best_ask() == 10'010);       // empty levels are invisible
++    CHECK(b.depth_at(Side::Buy, 9'995) == 0);
++    CHECK(b.fillable(Side::Buy, std::nullopt, 100, kA) == 7);
++    CHECK(b.fillable(Side::Sell, std::nullopt, 100, kA) == 0);
++    b.add(kA, 5, Side::Buy, 9'995, 20);                    // re-uses the held level
++    twin.add(kA, 5, Side::Buy, 9'995, 20);
++    CHECK(*b.best_bid() == 9'995);
++    std::vector<BookEvent> ev, tev;
++    CHECK(b.match(Side::Buy, std::nullopt, 3, kA, ev) == 3);  // walks past the held 10,005 level
++    CHECK(twin.match(Side::Buy, std::nullopt, 3, kA, tev) == 3);
++    CHECK(ev.size() == 1 && ev[0].px == 10'010 && ev[0].maker.cl_id == 4);
++    b.end_batch();
++    CHECK(b.levels(Side::Buy) == 1 && b.levels(Side::Sell) == 1);  // 9,990 and 10,005 erased
++    CHECK(b.levels(Side::Buy) == twin.levels(Side::Buy) && b.levels(Side::Sell) == twin.levels(Side::Sell));
++    CHECK(b.orders() == twin.orders() && b.depth_at(Side::Buy, 9'995) == twin.depth_at(Side::Buy, 9'995));
++    const auto qa = b.queue_at(Side::Buy, 9'995), qb = twin.queue_at(Side::Buy, 9'995);
++    CHECK(qa.size() == 1 && qb.size() == 1 && qa[0].id == qb[0].id && qa[0].seq == qb[0].seq);  // same ids
++    // An empty batch is a no-op; a batch survives a second round.
++    b.begin_batch();
++    b.end_batch();
++    CHECK(b.orders() == 2);
++}
++
+ int main() {
+     test_empty_book();
++    test_batch_keeps_and_reuses_levels();
+     test_best_prices_and_depth();
+     test_price_then_time_priority();
+     test_partial_fill_keeps_queue_position();

@@ -1,0 +1,10 @@
+ctest (all suites)                           exit 0   28s  reports 0
+mini_oms st touch latency                    exit 0    0s  reports 0
+mini_oms mt touch lockstep                   exit 0    0s  reports 0
+mini_oms st book latency                     exit 0    1s  reports 0
+mini_oms mt book lockstep                    exit 0    0s  reports 0
+mini_oms book journal + risk log             exit 0    0s  reports 0
+desk mt3 loss tight                          exit 0    1s  reports 0
+exchange (two-process, drops on A)           exit 0    1s  reports 0
+mini_oms (two-process, udp + tcp)            exit 0        reports 0
+ASAN/UBSAN: no reports

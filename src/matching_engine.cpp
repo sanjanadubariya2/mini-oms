@@ -248,7 +248,7 @@ void MatchingEngine::refresh_synthetic(const Tick& t) {
         // 128-bit intermediate: bps (<= 10,000) x flow x price can pass 2^63 with deep synthetic
         // books. The shift is capped at +-50% of the price, so the bid stays above zero.
         __extension__ using Wide = __int128;
-        const Wide cap = static_cast<Wide>(std::max<Price>(t.last, 0)) * 500;
+        const Wide cap = static_cast<Wide>(std::max<Price>(Price{t.last}, 0)) * 500;
         Wide next = static_cast<Wide>(impact_mp_) * config_.impact_decay_pct / 100 +
                     static_cast<Wide>(config_.impact_bps_per_pct) * flow_ * t.last * 10 / vol;
         if (next > cap) next = cap;

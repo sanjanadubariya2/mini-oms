@@ -11,6 +11,7 @@
 #include "tcp_gateway.h"
 #include "time_util.h"
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -126,7 +127,9 @@ void test_torn_tail_is_cut() {
     {
         OMS o;
         const ReplayResult r = replay_journal(path, o);
-        CHECK(r.ok && r.new_orders == 2 && r.torn_bytes > 0 && r.good_bytes + r.torn_bytes == full - 7);
+        // torn_bytes counts up to the last non-zero byte (Phase 9: zeros past the records are the
+        // preallocated file, not data), so a tear that ends in zero bytes reports a little less.
+        CHECK(r.ok && r.new_orders == 2 && r.torn_bytes > 0 && r.good_bytes + r.torn_bytes <= full - 7);
     }
     {
         OrderJournal j(path, 5);
@@ -294,6 +297,75 @@ void test_trading_process_restart() {
 
 }  // namespace
 
+// Upgrade Phase 9: records are copied into a shared file mapping, not written. The guarantee
+// is unchanged: a process that dies without running a destructor (here: a forked child that
+// calls _exit) leaves every appended record in the file. The file is then longer than its
+// records (the preallocated zeros); replay must not report those as torn, and reopening must
+// append right after the last record.
+void test_records_survive_a_process_crash() {
+    const std::string path = temp_path("crash");
+    std::remove(path.c_str());
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        auto* j = new OrderJournal(path, 7);  // never deleted: no munmap, no truncate
+        OMS live;
+        for (int i = 0; i < 5; ++i) {
+            OrderIntent in;
+            in.qty = 10 + i;
+            const Order& o = live.on_new_order(in, i);
+            j->new_order(o, in, i);
+        }
+        ::_exit(0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    CHECK(slurp(path).size() >= (1u << 20));  // still the preallocated length
+    {
+        OMS o;
+        const ReplayResult r = replay_journal(path, o);
+        CHECK(r.ok && r.new_orders == 5 && r.torn_bytes == 0 && o.find(5)->qty == 14);
+    }
+    {
+        OrderJournal j(path, 7);
+        CHECK(j.truncated_bytes() == 0);
+        OMS o;
+        replay_journal(path, o);
+        OrderIntent in;
+        in.qty = 99;
+        const Order& n = o.on_new_order(in, 9);
+        j.new_order(n, in, 9);
+    }
+    OMS o;
+    const ReplayResult r = replay_journal(path, o);
+    CHECK(r.ok && r.new_orders == 6 && r.torn_bytes == 0 && o.find(6)->qty == 99);
+    CHECK(slurp(path).size() == r.good_bytes);  // closed cleanly: cut to its records
+    std::remove(path.c_str());
+}
+
+// More records than the first 1 MiB chunk holds: the file and the mapping grow, and every
+// record is still there, in order.
+void test_journal_grows_past_its_first_chunk() {
+    const std::string path = temp_path("grow");
+    std::remove(path.c_str());
+    OMS live;
+    constexpr int kN = 40'000;  // NewOrder records are 45 bytes: ~1.8 MB
+    {
+        OrderJournal j(path, 3);
+        for (int i = 0; i < kN; ++i) {
+            OrderIntent in;
+            in.qty = 1 + i % 1000;
+            const Order& o = live.on_new_order(in, i);
+            j.new_order(o, in, i);
+        }
+        CHECK(j.stats().bytes > (1u << 20));
+    }
+    OMS o;
+    const ReplayResult r = replay_journal(path, o);
+    CHECK(r.ok && r.new_orders == static_cast<std::uint64_t>(kN) && r.torn_bytes == 0);
+    CHECK(o.find(kN)->qty == 1 + (kN - 1) % 1000);
+    std::remove(path.c_str());
+}
+
 int main() {
     test_crc32_reference_value();
     test_replay_rebuilds_the_oms_exactly();
@@ -301,5 +373,7 @@ int main() {
     test_wrong_file_is_refused();
     test_fsync_always_counts_syncs();
     test_trading_process_restart();
+    test_records_survive_a_process_crash();
+    test_journal_grows_past_its_first_chunk();
     return check_summary("journal");
 }

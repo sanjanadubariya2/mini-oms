@@ -3,9 +3,11 @@
 #include "order_protocol.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -22,6 +24,7 @@ constexpr char          kMagic[4] = {'M', 'O', 'J', '1'};
 constexpr std::uint32_t kVersion = 1;
 constexpr std::size_t   kHeader = 16;
 constexpr std::size_t   kMaxPayload = 1 << 12;
+constexpr std::size_t   kChunk = 1 << 20;  // first file size; doubles when full
 
 const std::array<std::uint32_t, 256>& crc_table() {
     static const std::array<std::uint32_t, 256> t = [] {
@@ -34,12 +37,6 @@ const std::array<std::uint32_t, 256>& crc_table() {
         return x;
     }();
     return t;
-}
-
-template <typename T>
-void put(std::vector<unsigned char>& b, const T& v) {
-    const auto* p = reinterpret_cast<const unsigned char*>(&v);
-    b.insert(b.end(), p, p + sizeof v);
 }
 
 template <typename T>
@@ -64,16 +61,14 @@ struct ReplaceRec {
 };
 #pragma pack(pop)
 
-void write_all(int fd, const unsigned char* p, std::size_t n) {
-    while (n > 0) {
-        const ssize_t w = ::write(fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            throw std::system_error(errno, std::generic_category(), "journal write");
-        }
-        p += w;
-        n -= static_cast<std::size_t>(w);
-    }
+[[noreturn]] void fail(const char* what) { throw std::system_error(errno, std::generic_category(), what); }
+
+// Past the last good record, a file that was open when its writer died holds the zeros of its
+// preallocated chunk. They are not torn data: count a tail only up to its last non-zero byte.
+std::size_t torn_tail(const std::vector<unsigned char>& d, std::size_t good) {
+    std::size_t end = d.size();
+    while (end > good && d[end - 1] == 0) --end;
+    return end - good;
 }
 
 std::vector<unsigned char> read_file(const std::string& path, bool& exists) {
@@ -119,45 +114,77 @@ OrderJournal::OrderJournal(const std::string& path, std::uint64_t session_key, F
         if (d.size() < kHeader || std::memcmp(d.data(), kMagic, 4) != 0) throw std::runtime_error(path + ": not a journal");
         if (get<std::uint64_t>(&d[8]) != session_key) throw std::runtime_error(path + ": journal of another session");
         keep = scan(d, [](JournalRec, const unsigned char*, std::size_t) { return true; });
-        truncated_ = d.size() - keep;
+        truncated_ = torn_tail(d, keep);
     }
-    fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "open " + path);
+    // Cut to the good records (dropping a torn tail and any old zero padding); the growth below
+    // then extends the file with zeros.
+    if (::ftruncate(fd_, static_cast<off_t>(keep)) != 0) fail("ftruncate");
+    map_at_least(std::max(keep, kHeader));
     if (keep == 0) {
-        if (::ftruncate(fd_, 0) != 0) throw std::system_error(errno, std::generic_category(), "ftruncate");
-        std::vector<unsigned char> h(kMagic, kMagic + 4);
-        put(h, kVersion);
-        put(h, session_key);
-        write_all(fd_, h.data(), h.size());
-    } else {
-        if (truncated_ > 0 && ::ftruncate(fd_, static_cast<off_t>(keep)) != 0) {
-            throw std::system_error(errno, std::generic_category(), "ftruncate");
-        }
-        if (::lseek(fd_, static_cast<off_t>(keep), SEEK_SET) < 0) throw std::system_error(errno, std::generic_category(), "lseek");
+        std::memcpy(base_, kMagic, 4);
+        std::memcpy(base_ + 4, &kVersion, 4);
+        std::memcpy(base_ + 8, &session_key, 8);
+        keep = kHeader;
     }
-    if (policy_ == FsyncPolicy::Always) ::fdatasync(fd_);
-    buf_.reserve(256);
+    end_ = keep;
+    if (policy_ == FsyncPolicy::Always && ::msync(base_, kHeader, MS_SYNC) != 0) fail("msync");
     wire_.reserve(128);
 }
 
 OrderJournal::~OrderJournal() {
-    if (fd_ >= 0) ::close(fd_);
+    if (base_) ::munmap(base_, mapped_);
+    if (fd_ >= 0) {
+        // Drop the zero padding; failure only leaves zeros that replay ignores.
+        if (::ftruncate(fd_, static_cast<off_t>(end_)) == 0 && policy_ == FsyncPolicy::Always) ::fdatasync(fd_);
+        ::close(fd_);
+    }
+}
+
+// Grows the file with its blocks really allocated (posix_fallocate: a full disk is an error
+// here, not a SIGBUS on a later copy), maps it, and rewrites one byte of every newly mapped
+// page with its own value, so the steady-state copies do not take first-write page faults.
+// (Rewriting, not zeroing: on a reopened file those pages hold the records being kept.)
+void OrderJournal::map_at_least(std::size_t bytes) {
+    std::size_t size = mapped_ ? mapped_ : kChunk;
+    while (size < bytes) size *= 2;
+    if (size == mapped_) return;
+    if (const int e = ::posix_fallocate(fd_, 0, static_cast<off_t>(size)); e != 0) {
+        errno = e;
+        fail("posix_fallocate");
+    }
+    void* p = base_ ? ::mremap(base_, mapped_, size, MREMAP_MAYMOVE)
+                    : ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (p == MAP_FAILED) fail(base_ ? "mremap" : "mmap");
+    base_ = static_cast<unsigned char*>(p);
+    const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    for (std::size_t off = (mapped_ + page - 1) / page * page; off < size; off += page) {
+        volatile unsigned char* byte = base_ + off;
+        *byte = *byte;  // the write fault happens now
+    }
+    mapped_ = size;
 }
 
 void OrderJournal::append(JournalRec type, const void* payload, std::size_t n) {
-    buf_.clear();
-    put(buf_, static_cast<std::uint32_t>(n));
-    buf_.push_back(static_cast<unsigned char>(type));
-    const auto* p = static_cast<const unsigned char*>(payload);
-    buf_.insert(buf_.end(), p, p + n);
-    put(buf_, crc32(buf_.data() + 4, 1 + n));
-    write_all(fd_, buf_.data(), buf_.size());  // one record, one write
+    const std::size_t rec = 4 + 1 + n + 4;
+    if (end_ + rec > mapped_) map_at_least(end_ + rec);  // once per chunk (1 MiB, then doubling)
+    unsigned char* d = base_ + end_;
+    const auto len = static_cast<std::uint32_t>(n);
+    std::memcpy(d, &len, 4);
+    d[4] = static_cast<unsigned char>(type);
+    if (n) std::memcpy(d + 5, payload, n);
+    const std::uint32_t crc = crc32(d + 4, 1 + n);
+    std::memcpy(d + 5 + n, &crc, 4);  // the CRC last: a record torn before here fails its check
     if (policy_ == FsyncPolicy::Always) {
-        if (::fdatasync(fd_) != 0) throw std::system_error(errno, std::generic_category(), "fdatasync");
+        const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+        const std::size_t from = end_ / page * page;
+        if (::msync(base_ + from, end_ + rec - from, MS_SYNC) != 0) fail("msync");
         ++stats_.syncs;
     }
+    end_ += rec;
     ++stats_.records;
-    stats_.bytes += buf_.size();
+    stats_.bytes += rec;
 }
 
 void OrderJournal::new_order(const Order& o, const OrderIntent& intent, TimestampNs ts) {
@@ -251,7 +278,7 @@ ReplayResult replay_journal(const std::string& path, OMS& oms) {
         ++res.records;
         return true;
     });
-    res.torn_bytes = d.size() - res.good_bytes;
+    res.torn_bytes = torn_tail(d, res.good_bytes);
     res.ok = clean;
     return res;
 }

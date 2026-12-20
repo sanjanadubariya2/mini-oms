@@ -31,7 +31,8 @@ void MdSequencer::enable_recovery(const std::string& host, std::uint16_t port, c
 void MdSequencer::on_packet(const MdPacket& p, std::int64_t now_ns, std::vector<Tick>& ready) {
     if (p.type == MdType::EndOfSession) {
         got_end_ = true;
-        end_seq_ = std::max(end_seq_, p.tick.seq);
+        const SeqNum seq = p.tick.seq;  // a copy: std::max takes references, and the field is packed
+        end_seq_ = std::max(end_seq_, seq);
     } else {
         arbiter_.on_packet(p.tick, now_ns, ready);
     }
@@ -121,6 +122,7 @@ bool MdReceiver::run(const TickCallback& on_tick, int first_packet_timeout_ms, i
         // to run the timers. Otherwise: wake every 100 ms for the idle check.
         int timeout_ms = 100;
         if (!started) timeout_ms = first_packet_timeout_ms > 0 ? first_packet_timeout_ms : -1;
+        else if (busy_poll_) timeout_ms = 0;
         else if (seq_.wants_fast_timer()) timeout_ms = 1;
 
         const int n = ::poll(fds.data(), fds.size(), timeout_ms);

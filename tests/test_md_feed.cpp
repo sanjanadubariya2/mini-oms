@@ -15,7 +15,7 @@ Tick tick(SeqNum seq) { return Tick{seq, static_cast<TimestampNs>(seq) * 1000, 9
 
 std::vector<SeqNum> seqs(const std::vector<Tick>& ticks) {
     std::vector<SeqNum> out;
-    for (const Tick& t : ticks) out.push_back(t.seq);
+    for (const Tick& t : ticks) out.push_back(SeqNum{t.seq});  // a copy: Tick is packed
     return out;
 }
 

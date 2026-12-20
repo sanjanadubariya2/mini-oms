@@ -14,11 +14,11 @@
 
 namespace oms {
 
-void wait_until_ns(std::int64_t t) {
+void wait_until_ns(std::int64_t t, bool spin) {
     for (;;) {
         const std::int64_t left = t - mono_ns();
         if (left <= 0) return;
-        if (left > 150'000) {
+        if (!spin && left > 150'000) {
             timespec ts{0, static_cast<long>(left - 100'000)};
             ::nanosleep(&ts, nullptr);
         } else {
@@ -343,7 +343,7 @@ struct ThreadedSession::Impl {
     }
 
     // ================= md thread =================
-    void run_md_file(const std::vector<Tick>& ticks, std::int64_t pace_tps) {
+    void run_md_file(const std::vector<Tick>& ticks, std::int64_t pace_tps, bool pace_spin) {
         LatencyRecorder* r = recorder(kFeed);  // stamps only (the md thread records nothing itself)
         const std::int64_t start = mono_ns() + 1'000'000;
         for (std::size_t i = 0; i < ticks.size(); ++i) {
@@ -353,7 +353,7 @@ struct ThreadedSession::Impl {
             if (pace_tps > 0) {
                 const std::int64_t at =
                     start + static_cast<std::int64_t>(static_cast<double>(i) * 1e9 / static_cast<double>(pace_tps));
-                wait_until_ns(at);
+                wait_until_ns(at, pace_spin);
                 m.rx_ns = at;
             } else {
                 m.rx_ns = mono_ns();
@@ -628,9 +628,9 @@ void ThreadedSession::set_pipeline_hook(PipelineHook hook) { impl_->hook = std::
 void ThreadedSession::set_limits_hook(std::function<void(RiskLimits&)> hook) { impl_->limits_hook = std::move(hook); }
 void ThreadedSession::set_risk_log(std::string path) { impl_->book.risk_log = std::move(path); }
 
-void ThreadedSession::run_file(const std::vector<Tick>& ticks, std::int64_t pace_tps) {
+void ThreadedSession::run_file(const std::vector<Tick>& ticks, std::int64_t pace_tps, bool pace_spin) {
     Impl& s = *impl_;
-    s.start_and_join([&s, &ticks, pace_tps] { s.run_md_file(ticks, pace_tps); }, [&s] { s.run_feed_file(); });
+    s.start_and_join([&s, &ticks, pace_tps, pace_spin] { s.run_md_file(ticks, pace_tps, pace_spin); }, [&s] { s.run_feed_file(); });
 }
 
 void ThreadedSession::open_network(const NetworkFeedConfig& feed) {

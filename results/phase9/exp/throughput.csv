@@ -1,0 +1,7 @@
+mode,model,repeat,ticks,elapsed_s,user_s,max_rss_kb,ticks_per_s
+in-process,touch,1,2625,0.02,0.00,7904,131250
+in-process,touch,10,26250,0.04,0.00,11896,656250
+in-process,touch,100,262500,0.17,0.07,53712,1544118
+in-process,book,1,2625,0.04,0.00,22464,65625
+in-process,book,10,26250,0.08,0.03,29440,328125
+in-process,book,100,262500,0.59,0.32,105780,444915

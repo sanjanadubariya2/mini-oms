@@ -1125,3 +1125,27 @@ never survive Holm over 8 comparisons; the summary says so instead of ranking.
 Tests: `test_tca_models` (C++: delay, impact incl. the cap, touch probability, spread model, POV calibration and
 logs) and `tests/python/test_tca.py` (scenario transforms keep OHLC and the grid and are seeded, shortfall with
 opportunity cost, cost decomposition, fees, walk-forward schedule and rate, permutation test, Holm, bootstrap).
+
+## 20. Performance engineering (upgrade Phase 9)
+
+Profiling, investigations and every measurement: [PERFORMANCE.md](PERFORMANCE.md). What changed in the code:
+
+- **Order journal** (`journal.h/.cpp`): records are copied into a `MAP_SHARED` mapping of the file instead of one
+  `write()` each. The file grows by `posix_fallocate` (1 MiB, then doubling), every new page is touched at growth,
+  and the destructor cuts the file to its records. The format and the durability policy are unchanged (page cache:
+  survives a process crash; `FsyncPolicy::Always` now `msync`s the record's pages). A crashed writer leaves a zero
+  tail, which `replay_journal` and the constructor do not count as torn.
+- **Wait options**: `wait_until_ns(t, spin)` (`--pace-wait spin`: busy-wait between paced ticks, both thread modes)
+  and `MdReceiver::set_busy_poll` (`--rx-wait spin`: zero-timeout `poll()` once data flows, single-threaded UDP).
+  Defaults unchanged.
+- **Experiment knob**: `MINI_OMS_TCP_NAGLE=1` (environment, read once) leaves Nagle on in `set_nodelay`. Only for
+  `tools/phase9_experiments.sh`.
+- **Correctness**: `MdSequencer::on_packet` copies `p.tick.seq` before `std::max` (a reference to a packed field is
+  misaligned: UB found by UBSan). `-DOMS_ASAN=ON` builds everything with ASan + UBSan (`tools/asan_tests.sh`).
+- **Tools**: `bench_hotpath` (per-component costs on a synthetic and the recorded tick stream),
+  `tools/phase9_profile.sh` (perf stat / record, strace, time), `tools/phase9_experiments.sh` (one section per
+  investigation), `tools/phase9_verify.sh` (regression, sanitizers, profile, paired, in sequence).
+
+Not changed, with the measurement that decided it: the order book's level handling (level reuse was slower on the
+recorded ticks), the UDP read loop (`recvmmsg` did not move the stage), `OrderBook::match`'s signature, compiler
+flags, CPU affinity, `poll()` (2–4 descriptors).

@@ -374,6 +374,18 @@ Measured on this machine (WSL2, RelWithDebInfo = `-O2 -g`), in nanoseconds, medi
   synthetic depth, which in-process runs on the same path. Order send itself is p50 100 ns.
 - Two processes at 10k/s: tick-to-trade p50 ~32 µs, TCP send ~13–16 µs in both models.
 
+**Upgrade Phase 9 update** (profiling and optimization, [docs/PERFORMANCE.md](docs/PERFORMANCE.md)):
+- Profiled with perf (hardware counters), strace and `time`. The code stages are tens of nanoseconds. The
+  microseconds are system calls (journal `write()`, loopback TCP `send()`) and waking up from sleep.
+- The order journal now copies each record into a shared file mapping, with the same crash guarantee: about
+  1.0 → 0.2 µs per record, and with `--journal` book tick-to-trade p50 goes from 2.3 to 1.0 µs.
+- New options `--pace-wait spin` and `--rx-wait spin` spin instead of sleeping between ticks: tick-to-trade p50
+  halves (paced 11.1 → 5.9 µs; UDP+TCP 52 → 26 µs), at the cost of a core.
+- Three ideas made no end-to-end difference, or made it worse, so they were reverted: reusing book levels,
+  `recvmmsg`, and a `match` overload.
+- Also covered: seven compiler settings, CPU affinity, Nagle, poll vs epoll, and new ASan+UBSan builds. The
+  sanitizers found and fixed two misaligned references to packed fields.
+
 What the numbers say:
 
 - **The trading logic is not the bottleneck.** Feed handler, strategy and risk together
@@ -608,11 +620,13 @@ tests/           29 test executables (ctest), including real UDP/TCP over localh
                  tests/python/test_tca.py (unittest, the TCA framework)
 bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect),
                  bench_risk.cpp (risk checks, mutex contention, the atomic race),
-                 bench_spsc.cpp (ring throughput, false sharing, hand-off per wait policy, seqlock)
+                 bench_spsc.cpp (ring throughput, false sharing, hand-off per wait policy, seqlock),
+                 bench_hotpath.cpp (book refresh, codecs, feed handler, strategy, OMS; upgrade Phase 9)
 tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis), tsan_tests.sh, phase5_summary.py,
                  phase6_regression.sh, phase6_scaling.sh, phase6_summary.py (multi-instrument desk)
                  phase7_compare.sh, phase7_summary.py, phase7_latency.sh (execution algo comparison)
                  tca.py, tca_config.json, phase8_latency.sh (transaction cost analysis, upgrade Phase 8)
+                 phase9_profile.sh, phase9_experiments.sh, phase9_verify.sh, asan_tests.sh (performance, Phase 9)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
 ```
@@ -639,3 +653,6 @@ results/         outputs of the last run, analysis.md, plots/
       profiles; conservative passive-fill rule and bar-close timestamps against look-ahead; strategy comparison
 - [x] Upgrade Phase 8: transaction cost analysis: spread / latency / impact / queue / fee models, synthetic market
       scenarios, walk-forward calibration, paired statistics, independent reconciliation, charts (`tools/tca.py`)
+- [x] Upgrade Phase 9: performance engineering: perf / strace / time profiles, investigations (compiler, inlining,
+      affinity, wait policies, Nagle, poll, logging, throughput), mapped journal, spin options, ASan+UBSan build
+      (`docs/PERFORMANCE.md`)

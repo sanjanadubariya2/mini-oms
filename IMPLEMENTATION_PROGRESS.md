@@ -14,6 +14,7 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 6 | Multiple instruments, client accounts, simultaneous parents; sharding with central account risk | **done** | 2026-12-20 |
 | 7 | POV, iceberg, passive; VWAP profiles; look-ahead guards; strategy comparison | **done** | 2026-12-20 |
 | 8 | Transaction cost analysis: models, scenarios, walk-forward, paired statistics, reconciliation, charts | **done** | 2026-12-20 |
+| 9 | Performance engineering: profiles, investigations, mapped journal, spin options, ASan+UBSan build | **done** | 2026-12-20 |
 | 9+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
@@ -775,6 +776,68 @@ limits. Hot path paired vs `98d92d5`: touch unchanged; book +20 ns p50 (1.5%, 7 
 impact, fixed touch probability, latency in whole bars); synthetic scenarios reuse the observed noise; fees
 illustrative. This is a simulator's TCA, not a statement about real execution on NSE. Not production-ready.
 
+## Phase 9: performance engineering (done)
+
+**Problem.** Profile mini_oms before optimizing; measure every stage, throughput under load, CPU and memory with
+perf, strace and time; investigate compiler levels, inlining, allocations, cache and branch behaviour, alignment,
+reuse, affinity, context switches, Nagle, poll vs epoll, blocking vs nonblocking, busy polling vs sleeping, and
+logging; keep only changes that fix a demonstrated bottleneck, each with bottleneck, hypothesis, change,
+before/after and trade-offs; separate sanitizer builds; DPDK only if the environment allows a real experiment.
+
+**Assessment of the previous implementation.** Already there: per-stage `--latency` (p50 to max), `--perf`,
+`--repeat`, `--pace-tps`, wait policies and pinning for the threaded mode, allocation-free hot path (tested), TSan.
+Missing: hardware counters and flat profiles, system-call profiles, a per-component micro-benchmark, a
+reproducible experiment set, ASan/UBSan. Profilers were not installed and there was no sudo: unpacked into
+`~/proftools` from the Ubuntu packages.
+
+**What the profile showed** ([docs/PERFORMANCE.md](docs/PERFORMANCE.md) §2): code stages are tens of
+nanoseconds; in book mode ~600 ns of the ~870 ns tick-to-trade is the exchange's synthetic-depth refresh inside
+the window; the microseconds are system calls (journal `write()` ~1 µs per record, loopback TCP `send()` 8–30
+µs) and waking up after sleeping (every stage 2–5× slower).
+
+**Kept.**
+- Order journal: copy into a preallocated `MAP_SHARED` file mapping instead of `write()` per record; same
+  durability and file format. 1.0 → 0.2 µs per record; with `--journal`, book tick-to-trade p50 2,344 → 972 ns.
+- `--pace-wait spin` and `--rx-wait spin`: spin instead of sleeping; tick-to-trade p50 paced 11.1 → 5.9 µs,
+  two-process 52.5 → 26.1 µs, for a core. Defaults unchanged.
+- `MINI_OMS_TCP_NAGLE=1` experiment knob; `-DOMS_ASAN=ON` and `tools/asan_tests.sh`; `bench_hotpath`;
+  `tools/phase9_profile.sh`, `phase9_experiments.sh`, `phase9_verify.sh`.
+
+**Rejected after measurement** (reverted): reusing emptied book levels during the refresh (−39% in the
+micro-benchmark on a 0/±1-tick price walk, slower on the recorded ticks, p99 +290 ns paired, throughput −5%,
+2× branch misses; patch kept in `results/phase9/rejected_level_reuse.patch`); a `match` overload without
+`std::optional` (no change); `recvmmsg` for the UDP lines (no change in the receive stage).
+
+**Not changed, with the measurement**: compiler flags (beyond `-O1` all within noise end to end; all seven
+builds give identical fills); CPU pinning (0 migrations either way); Nagle (no effect on loopback at this load);
+epoll (2–4 descriptors); the threaded pipeline (spin/yield oversubscribe 4 vCPUs: thousands of involuntary
+switches, millisecond tails).
+
+**Found and fixed.** UBSan: five references bound to fields of the packed `Tick` (`std::max`, `push_back`) in
+`md_receiver.cpp`, `multi_md.cpp`, `matching_engine.cpp`, `test_md_feed.cpp`, `test_udp.cpp`: misaligned,
+undefined behaviour that x86 hides; `types.h` already forbade it. Mine, during the phase: the first mapped
+journal zeroed one byte of every page on reopen, including pages holding the kept records (caught by the
+existing torn-tail and restart tests).
+
+**Tests.** New in `test_journal`: records survive a writer that dies without destructors (forked child,
+`_exit`), and a journal that grows past its first chunk replays in order. `test_md_feed` and `test_udp` fixed.
+`bench_hotpath` runs the refresh on both the synthetic and the recorded stream.
+
+**Test results** (2026-12-20, final tree): `tools/phase6_regression.sh results/phase9/regression` →
+RelWithDebInfo, Release, Debug: 0 warnings, 29/29; touch 6/6 match the Phase 0 checksums, book 6/6 match
+Phase 1; desk repeatable and lockstep identical. `tools/asan_tests.sh`: 29/29 suites and 8 program runs, no
+reports (after two rounds of fixes). `tools/tsan_tests.sh`: 33 runs, no reports. `test_threaded` failed once
+in 11 runs during the phase (B20; the failing check was not captured), 10/10 afterwards.
+
+**Measurements** (results/analysis.md, docs/PERFORMANCE.md, results/phase9/): paired against `3859b9c`, file feed
+without journal (no kept change on this path): touch p50 381 → 380 ns, book 1,368 → 1,332 ns (8 of 8 lower, but
+identical instruction counts: layout, not claimed); p99 touch 927 → 802, book 2,881 → 2,971.
+
+**Limitations.** WSL2 on a laptop: no isolated cores, host work on the same cores, VM exits that flush caches, no
+kernel perf samples, frequency throttling during the final run (pairing cancels it); loopback only, so Nagle,
+NIC and kernel-bypass effects cannot be measured. DPDK / Onload / AF_XDP: future work, not attempted. Not
+production-ready.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
@@ -785,7 +848,8 @@ illustrative. This is a simulator's TCA, not a statement about real execution on
 - [x] Phase 5 committed (`5b1159e`).
 - [x] Phase 6 committed (`80026f4`).
 - [x] Phase 7 committed (`98d92d5`).
-- [ ] Commit Phase 8 (left to the user; uncommitted working tree).
+- [x] Phase 8 committed (`3859b9c`).
+- [ ] Commit Phase 9 (left to the user; uncommitted working tree).
 - [ ] B20: the intermittent free-running `threaded` failure (Phase 5 code or test).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
 - [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
@@ -796,3 +860,6 @@ illustrative. This is a simulator's TCA, not a statement about real execution on
 - [ ] Phase 6 follow-ups: back-off after a risk refusal (refusal storm); networked multi-instrument feed and order
   entry; per-instrument heartbeats or "suspect on channel gap"; a channel per shard; account-sharded risk or credit
   allocation; periodic re-mark of account exposure; self-trade prevention per client; multi-day desk runs.
+- [ ] Phase 9 follow-ups: a flat array of levels for the synthetic refresh (~600 ns of book tick-to-trade);
+  journal growth off the trading thread; a faster CRC (table-free or slicing-by-8); kernel bypass on hardware
+  that supports it; measure the spin options on isolated cores.

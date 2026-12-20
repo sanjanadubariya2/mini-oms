@@ -26,7 +26,7 @@ Result receive(MdReceiver& rx, int idle_ms = 2'000) {
         [&](const Tick& t, std::int64_t rx_ns) {
             if (!r.seqs.empty() && t.seq <= r.seqs.back()) r.in_order = false;
             if (rx_ns <= 0) r.in_order = false;  // every tick carries a receive time
-            r.seqs.push_back(t.seq);
+            r.seqs.push_back(SeqNum{t.seq});  // a copy: Tick is packed
         },
         2'000, idle_ms);
     CHECK(got);

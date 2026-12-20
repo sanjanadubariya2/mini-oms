@@ -11,19 +11,28 @@
 //   Uncertain {}                 the link dropped: every live order became UNCERTAIN
 //
 // File layout: a 16-byte header {"MOJ1", u32 version, u64 session_key}, then records
-// {u32 payload_len, u8 type, payload, u32 crc32(type + payload)}. One write() per record,
-// so a crash leaves at most one torn record, at the end. replay() stops at the first record
-// that is short or fails its CRC and reports where; open_for_append() cuts the file there
-// before writing more, so new records never follow garbage.
+// {u32 payload_len, u8 type, payload, u32 crc32(type + payload)}. A crash leaves at most one
+// torn record, at the end. replay() stops at the first record that is short or fails its CRC
+// and reports where; the constructor cuts the file there before writing more, so new records
+// never follow garbage.
+//
+// How records reach the file (upgrade Phase 9): the file is preallocated in chunks
+// (posix_fallocate, 1 MiB then doubling) and mapped MAP_SHARED; append() copies the record
+// into the mapping, with no system call. Until Phase 9 it was one write() per record, which
+// profiling showed to be ~1 us of every journaled order (docs/PERFORMANCE.md). A shared file
+// mapping *is* the page cache, so a record is there the moment the copy finishes, exactly as
+// after write(). While the file is open it is longer than its records: the rest is zeros, which
+// replay() and the constructor do not count as torn. The destructor cuts the file to its records.
 //
 // Durability policy (FsyncPolicy):
-//   None   (default) write() only. The record is in the kernel page cache when append returns:
-//          it survives the *process* crashing or being killed, which is the failure tested
-//          here, but not a power loss or kernel crash. Measured (bench_recovery, WSL2 ext4):
-//          p50 ~1.0 us, p99 ~4-5 us per record. On /mnt/c (the Windows drive through 9p) the
-//          same write costs ~0.5 ms: keep journals on a Linux filesystem.
-//   Always fdatasync() after every record: survives power loss too, at the cost of a disk
-//          flush on the trading path: p50 ~2.5 ms, p99 ~4.5-5.3 ms on this machine's virtual disk.
+//   None   (default) the record is in the kernel page cache when append returns: it survives
+//          the *process* crashing or being killed (tested: a forked child that dies without
+//          destructors), but not a power loss or kernel crash. Measured (bench_recovery, WSL2
+//          ext4): see docs/PERFORMANCE.md. On /mnt/c (the Windows drive through 9p) the old
+//          write() cost ~0.5 ms: keep journals on a Linux filesystem.
+//   Always msync(MS_SYNC) of the record's pages after every record: survives power loss too, at
+//          the cost of a disk flush on the trading path: p50 ~2.5 ms, p99 ~4.5-5.3 ms on this
+//          machine's virtual disk.
 // A real system would batch (group commit) or replicate; neither is done here.
 //
 // Write-ahead means the journal may record an order that never reached the exchange (the
@@ -73,10 +82,13 @@ public:
 
 private:
     void append(JournalRec type, const void* payload, std::size_t n);
+    void map_at_least(std::size_t bytes);  // grow the file and the mapping (off the steady state)
 
     int                        fd_ = -1;
     FsyncPolicy                policy_;
-    std::vector<unsigned char> buf_;
+    unsigned char*             base_ = nullptr;  // the mapping
+    std::size_t                mapped_ = 0;      // its size = the file's size while open
+    std::size_t                end_ = 0;         // offset just past the last record
     std::vector<unsigned char> wire_;
     JournalStats               stats_;
     std::size_t                truncated_ = 0;
