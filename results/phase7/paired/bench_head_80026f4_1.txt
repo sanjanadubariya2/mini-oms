@@ -1,0 +1,21 @@
+bench_book: n = 100000, 100 price levels per side, seed 1
+
+| operation                                    |       ops |    ns/op |    M ops/s |    p50 |     p99 |   p99.9 |       max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OrderBook::add (resting, into empty book)    |    100000 |     44.2 |      22.65 |     70 |     111 |     371 |    264773 |
+| OrderBook::cancel (random order, full book)  |    100000 |    235.3 |       4.25 |    370 |     992 |    3156 |    655630 |
+| OrderBook::match (market, 1-3 makers, full book) |    100000 |    156.8 |       6.38 |    181 |     911 |    1403 |    246927 |
+| MatchingEngine::add_order (market, full path) |    100000 |   1056.3 |       0.95 |    652 |    2746 |    9098 |  11501821 |
+| OrderBook::reduce (in place, random order)   |    100000 |     57.3 |      17.44 |    201 |     551 |     952 |    489034 |
+| MatchingEngine::cancel_order (full path)     |    100000 |    610.5 |       1.64 |    701 |    1373 |   11913 |    197044 |
+| MatchingEngine::replace_order (qty down, keeps priority) |    100000 |    522.0 |       1.92 |    602 |    1292 |   16782 |    183271 |
+| MatchingEngine::replace_order (new price, re-queued) |    100000 |    666.9 |       1.50 |    651 |    1202 |    1854 |     40559 |
+
+Per-tick cost (on_tick) with R resting participant limit orders that do not cross:
+
+| R        | touch: ExchangeSim ns  | book: MatchingEngine ns |
+|---:|---:|---:|
+|       10 |                   27.9 |                  570.4 |
+|     1000 |                 2093.7 |                  699.7 |
+|    10000 |                26043.6 |                  612.0 |
+|   100000 |              1230225.2 |                  696.1 |

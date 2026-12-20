@@ -11,12 +11,31 @@
 
 namespace oms {
 
+// Phase 7: what a strategy that manages its own working orders may do to them. Implemented by
+// Pipeline (single-threaded only). cancel/replace go through the OMS (one request per order at a
+// time) and, for replace, through risk; false = refused, nothing was sent.
+class OrderControl {
+public:
+    virtual ~OrderControl() = default;
+    virtual bool cancel(OrderId id) = 0;
+    virtual bool replace(OrderId id, Qty new_qty, Price new_px) = 0;  // new_qty = total order qty
+    virtual const Order* order(OrderId id) const = 0;                 // the OMS's record, null if unknown
+};
+
 class Strategy {
 public:
     virtual ~Strategy() = default;
 
     // Called once per applied tick. Return an intent to trade, or nullopt.
     virtual std::optional<OrderIntent> on_market(const MarketState& m, const PositionView& p) = 0;
+
+    // ---- Phase 7, optional: strategies that keep orders working (iceberg, passive) ----
+    // A pipeline calls manage() on every applied tick before on_market(), and on_sent() after
+    // risk passed an intent and Execution sent it. Only single-threaded pipelines do this, so a
+    // strategy that needs it must say so (the threaded mode refuses such strategies).
+    virtual bool manages_orders() const { return false; }
+    virtual void manage(const MarketState& /*m*/, OrderControl& /*ctl*/) {}
+    virtual void on_sent(OrderId /*id*/, const OrderIntent& /*intent*/) {}
 };
 
 // Phase 2 placeholder: one market order of `qty` shares every `every_n` ticks.

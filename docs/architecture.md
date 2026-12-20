@@ -73,7 +73,8 @@ Phase 3 options (all off or backward compatible by default, except the order ses
 | MD recovery | `md_recovery.h` | `md_recovery.cpp` | Phase 3: `FeedRecovery` state machine (Live / Retransmitting / Snapshotting / Stale), `MdRecoveryServer` (ring window, retransmit + snapshot over TCP), `MdRecoveryClient` |
 | Order journal | `journal.h` | `journal.cpp` | Phase 3: append-only, CRC-32 framed write-ahead log of OMS inputs; `replay_journal` rebuilds an OMS; torn-tail truncation; fsync policy |
 | [1] Feed handler | `feed_handler.h` | `feed_handler.cpp` | Seq gaps / stale, price sanity, maintains `MarketState` (incl. running VWAP) |
-| [2] Strategy | `strategy.h` | `strategy.cpp` | `Strategy` interface; `PeriodicStrategy` (Phase 2); `ScheduleStrategy` (TWAP/VWAP via cumulative schedule + catch-up) |
+| [2] Strategy | `strategy.h` | `strategy.cpp` | `Strategy` interface (+ Phase 7 optional order-control hooks, `OrderControl`); `PeriodicStrategy` (Phase 2); `ScheduleStrategy` (TWAP/VWAP via cumulative schedule + catch-up) |
+| Execution algos | `exec_algos.h` | `exec_algos.cpp` | Phase 7: `PovStrategy`, `IcebergStrategy` (broker-side), `PassiveStrategy`; `vwap_weights` (sum / median / capped / TWAP blend); `volume_tracking_gap_pct` |
 | Analytics | `analytics.h` | `analytics.cpp` | Day split, bucket volumes for VWAP profile, window benchmarks, `cost_bps` |
 | [3] Risk | `risk.h` | `risk.cpp` | Phase 4 `RiskEngine` (one account): child / notional / parent / long / short / gross / open-order / rate limits, price collar, stale data, loss and drawdown kill switch (persistent, manual reset), atomic check-and-reserve, reservations synced from the OMS, decision log; `ConcurrentRiskEngine` for threads (§15) |
 | [4] Execution | `execution.h` | `execution.cpp` | Registers the order in the OMS, then `gateway.send_order` |
@@ -393,7 +394,7 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs (`desk`, Phase 6, is a third), 27 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+programs (`desk`, Phase 6, is a third), 28 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). `-DOMS_TSAN=ON` builds
 everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `tools/tsan_tests.sh`, Phase 5); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
@@ -428,6 +429,7 @@ everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `to
 | `multi_md` | Phase 6: protocol v2 round trip and rejection of wrong length / magic / version 1 / type, v1 decoder refuses v2; loss injection rate and order independence; subscriptions and unknown ids; duplicates and bad prices; one instrument recovers while the others keep trading (state == publisher after replay); out-of-order arrival; a second loss during recovery (retry); buffer overflow → retries → STALE → reset; late join; unsolicited snapshot; generator reproducible, well formed, Zipf vs uniform rates, historical day kept as is |
 | `account_risk` | Phase 6: unknown pairs / clients / instruments; orders on three instruments exhaust one account gross limit (the fourth is refused though its pair would pass; a cancel frees room); clients independent; partial fills and UNCERTAIN keep reservations; open orders and rate across instruments; loss limit kills every instrument, reset needs a reason; pair refusals pass through untouched; overflow refused; 4,000-step random sequence over 2 clients × 5 instruments with invariants and gross at approval <= limit |
 | `desk` | Phase 6: two parents of one client on one instrument plus another client's opposite parent (independent OMSs, per (client, instrument) positions); determinism; account limit binding across instruments; invalid instrument / client / quantity, unknown-id packets, a parent refused at registration; Zipf rates with sparse instruments (no child without an update, sparse parents underfill); per-instrument recovery leaves untouched instruments identical to a clean run; sharded lockstep == single-threaded (2 and 3 shards, spin and yield); free-running sharded consistent; account limits hold across 3 shards (gross and open orders); 1-slot request ring loses nothing; 10 start / stop cycles; run configuration checked |
+| `exec_algos` | Phase 7: POV arithmetic, volume before the window ignored, open orders counted, own fills off the tape, parent limit (IOC, nothing beyond it), deadline by urgency (low underfills < medium < high completes); iceberg: one child at a time, replenish after full fill only (not on a partial), amend down / below filled, cancel_all, window end cancels; touching the price fills under `at` but not under `through`, trading through does; passive re-prices, crosses when behind, completes at medium, low ends within tolerance, nothing left resting; VWAP sum / median / capped / blend / lookback; no look-ahead for all five algos; bar stamp; threaded mode refuses Phase 7 algos |
 | `threaded` | Phase 5: `ThreadedSession` vs `AlgoSession` field by field (every fill): lockstep in touch and book under every policy; free-running touch; 2-slot rings everywhere (lockstep exact, free-running loses nothing, rings really fill); fills in order; paced replay; an exception on the gateway thread and on the OMS thread reaches the caller and every thread exits; 20 start / stop cycles; latency stages land in their thread's recorder with nothing dropped; stage masks |
 | `md_recovery` | arbiter hard wait bound and seq sanity window (B8); Hold policy; retransmit fills holes out of order; out-of-window → snapshot; stale until a snapshot works; timeouts and late answers; recovery buffer overflow; unfillable hole does not loop (regression); missing tail; stale data stops the strategy; over real UDP + TCP: one line dead, both lines lossy (all recovered), lost tail after end-of-session, out-of-window snapshot, unrecoverable gap → stale → trusted again; multicast A/B on loopback |
 
@@ -999,3 +1001,65 @@ threaded vs milliseconds sharded (descheduled threads on shared vCPUs). About 15
 Request rings ≤ 733 / 1,024, never full. Bottlenecks: the single risk thread, every shard decoding the whole channel,
 per-update fan-out to parents, fixed per-instrument memory, one risk round trip per child. Further partitioning
 that keeps risk exact (risk sharded by account, or credit allocation): docs/INTERVIEW.md, Phase 6.
+
+## 18. Execution algorithms: POV, iceberg, passive (upgrade Phase 7)
+
+**Simulated.** Every fill comes from the simulator's model: one historical 1-minute bar per tick and synthetic
+depth (§13). The algorithms are real logic; their results describe that model, not NSE.
+
+### Strategy framework
+
+```
+              MarketState (this tick, totals so far)   PositionView (filled, reserved)
+                          |                                    |
+Pipeline::on_tick --> manage(m, OrderControl&) ---------> cancel / replace / order(id)   (Phase 7 strategies only)
+                  --> on_market(m, p) -> optional<OrderIntent> --> risk check_and_reserve --> Execution::send
+                  --> on_sent(id, intent)                          (only after risk passed and it was sent)
+```
+
+- `Strategy` stays one virtual interface; the Phase 7 hooks (`manages_orders`, `manage`, `on_sent`) have no-op
+  defaults, so TWAP / VWAP / periodic are untouched, and the hot path gains one virtual call returning `false`.
+- `OrderControl` is a narrow capability interface (cancel, replace, look up an order) that `Pipeline`
+  implements. A strategy never sees the OMS, the gateway or risk; replace goes through risk like any order.
+- Only a single-threaded pipeline calls the hooks. In `--threads mt` the strategy runs on a different thread from
+  the OMS, so `ThreadedSession` refuses Phase 7 algos instead of racing.
+- `plan_run` is the factory: one `unique_ptr<Strategy>` per algo per day, built from `AlgoConfig` via
+  `ParentOrder` (window, qty, max child, limit, urgency, tick) plus each algo's own parameter struct.
+
+| algo | state it keeps | per tick | sends |
+|---|---|---|---|
+| POV | volume at window start, external volume before / in the final window | target from printed volume, minus filled + open | market, or IOC at the parent limit |
+| Iceberg | current child id, quantity filled by finished children, pending amend | replenish when the child is done; apply amend; optional re-peg | one DAY limit child at a time |
+| Passive | passive child id and leaves, counters | re-price the child; cross the shortfall beyond the tolerance; final window: cancel and take | DAY limit child, market when behind |
+
+All arithmetic is integer: paise, shares, basis points (POV `ext * r / (10,000 - r)`, rounded down so it never
+over-participates), ppm for profile shares.
+
+### Fill rule for resting orders (`BookConfig::passive_fill`, `--passive-fill`)
+
+`at` (the Phase 1 rule, default): a resting buy at X fills when the next tick's synthetic ask is ≤ X.
+`through`: only when it is < X. In that mode a synthetic sell may trade only with bids strictly above its price,
+and it does not rest at a price where a participant's bid still rests; the book would be locked. The unknown real
+queue ahead is assumed to absorb that level (`synthetic_withheld` counts these). Orders that take liquidity are
+not affected.
+
+### Look-ahead (what a decision may know)
+
+- The replay hands over one tick at a time: `on_market` and `manage` see only the current `MarketState`
+  (cumulative totals so far) and the strategy's own orders. No strategy holds the day's tick vector.
+- VWAP profiles are built from **whole earlier days** (`history`); the day being traded is not passed in.
+- `--bar-stamp close` stamps each bar at its end (open + 60 s): a decision "at 09:30" uses only bars that ended by
+  09:30. The default (open) keeps earlier results byte-identical. It only relabels times: the order of events
+  is the same, so no decision ever used a later bar. The effect is on window membership and bucket edges.
+- Benchmarks (market VWAP, arrival, the volume-tracking gap) use the whole day and are computed after the day closes.
+- `test_exec_algos` replays a day twice, once with every tick after 12:00 changed (prices +Rs 5, volumes ×3),
+  and requires every fill before 12:00 to be identical, for all five algos.
+
+### Metrics (`algo_metrics.csv`, written when a Phase 7 algo runs or with `--metrics 1`)
+
+Completion, cost vs market VWAP and vs arrival (filled shares), participation = filled / (window volume +
+filled), orders, fills, quantity filled by resting (DAY limit) orders, cancel and replace requests, and the
+volume-tracking gap: the mean over bucket ends of |our filled share of the parent − the market's share of its
+window volume|. `tools/phase7_summary.py` recomputes each of these from the fills and the bars CSV, adds the
+shortfall vs arrival with unfilled shares charged at the window's last price, and fails on any mismatch.
+

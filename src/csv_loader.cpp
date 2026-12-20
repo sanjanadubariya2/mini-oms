@@ -126,8 +126,15 @@ std::vector<Bar> load_bars_csv(const std::string& path) {
     return bars;
 }
 
-std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread) {
+BarStamp parse_bar_stamp(const std::string& s) {
+    if (s == "open") return BarStamp::Open;
+    if (s == "close") return BarStamp::Close;
+    throw std::invalid_argument("bar stamp must be open or close, got '" + s + "'");
+}
+
+std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread, BarStamp stamp) {
     if (half_spread < 0) throw std::invalid_argument("half_spread must be >= 0");
+    const TimestampNs shift = stamp == BarStamp::Close ? kBarNs : 0;
 
     std::vector<Tick> ticks;
     ticks.reserve(bars.size());
@@ -142,7 +149,7 @@ std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread)
         }
         Tick t{};
         t.seq    = seq++;
-        t.ts_ns  = b.ts_ns;
+        t.ts_ns  = b.ts_ns + shift;
         t.bid    = b.close - half_spread;
         t.ask    = b.close + half_spread;
         t.last   = b.close;

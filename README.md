@@ -146,6 +146,64 @@ Each day runs on a fresh pipeline and is judged against that day's window:
 
 Costs are in basis points; positive means worse (paid more on a buy, received less on a sell).
 
+### More algorithms (upgrade Phase 7): POV, iceberg, passive
+
+```bash
+./build/mini_oms --algo pov --pov-rate-bps 5 --urgency high       # 0.05% of the volume; finish by 15:00
+./build/mini_oms --algo iceberg --display 200 --urgency medium     # 200 shares visible at a time, at the bid
+./build/mini_oms --algo passive --passive-fill through             # rest at the bid; cross only when behind
+./build/mini_oms --algo all --bar-stamp close --passive-fill through   # all five in one run (shared book)
+bash tools/phase7_compare.sh && python tools/phase7_summary.py     # each algo alone, plus variants
+```
+
+- **POV** trades a share of the market's volume: target = external volume × r / (1 − r), where r is our share of
+  *all* volume, ours included. It only counts volume already printed in the window, never more than the parent,
+  and `--tape-includes-own 1` takes our own fills off the tape so they can't raise our own target. Urgency decides
+  the deadline: low keeps the rate and may end unfilled; medium raises it to `--pov-max-rate-bps` for the last
+  30 minutes; high also draws a straight line to the full parent.
+- **Iceberg** shows `--display` shares at a time. It sends the next slice only when the current one is used up (a
+  partial fill keeps its place), pegged one tick behind / at / across the touch by urgency, within `--limit`.
+  It can be amended (smaller, new limit) or cancelled. This is **broker-side** replenishment: every slice is a new
+  order with a new id, a fresh risk check and a round trip. A native exchange iceberg (NSE disclosed quantity)
+  refreshes inside the exchange under one order id; this simulator's exchange has none.
+- **Passive** follows a TWAP schedule mostly with resting limit orders: one child at a time, sized to the next
+  schedule step, re-priced when the touch moves away, and a market order only when it is behind by more than a
+  tolerance (10 / 5 / 2% of the parent by urgency). At medium and high urgency it takes whatever is left in the
+  final 30 minutes.
+- **VWAP profile:** `--profile sum|median|capped`, `--lookback 0` (all earlier days), `--blend-pct N` (mix in TWAP).
+
+Two options decide how honest the simulation is. Both default to the earlier behaviour, so earlier results stay
+byte-identical:
+- `--bar-stamp close` stamps each 1-minute bar when it *ends*, which is when its close and volume are known. The
+  CSV's opening time labels every decision a minute early.
+- `--passive-fill through` lets a resting order fill only when the market trades *through* its price. A touch
+  never fills: the real queue ahead of it, which we can't see, is assumed to take that liquidity.
+
+Each algo run alone, 6 days, buy 5,000 shares 09:30–15:00, `--bar-stamp close --passive-fill through`, medium
+urgency (`results/phase7/summary.md`, recomputed independently from the fills):
+
+| | TWAP | VWAP | POV 0.05% | iceberg 200 | passive |
+|---|---:|---:|---:|---:|---:|
+| completion | 100% | 100% | 93.8% | 61.3% | 100% |
+| vs market VWAP, filled shares (bp) | −3.2 | −2.7 | −1.7 | −21.4 | +1.3 |
+| shortfall vs arrival, unfilled charged (bp) | −26.1 | −25.6 | −26.0 | −22.7 | −21.7 |
+| orders / fills per day | 66 / 66 | 66 / 70 | 310 / 310 | 16 / 19 | 60 / 63 |
+| filled by resting orders | 0% | 0% | 0% | 100% | 92% |
+| gap from the market's volume curve (pp) | 5.1 | 7.4 | 9.5 | 24.1 | 5.4 |
+
+What the table shows:
+- **Resting orders suffer adverse selection.** Passive fills 92% of its quantity with resting orders and still costs
+  more than TWAP: under the through rule a resting buy fills only when the price falls through it, so it pays its
+  own price just as the market goes lower.
+- **Iceberg looks cheap because it is incomplete.** The −21 bp is on the 61% it bought (only on down-moves); with the
+  unfilled part charged, it is no better than the others.
+- **VWAP's profile tracks the real volume curve worse than a flat schedule** with this little history (5-minute
+  buckets, at most 5 earlier days). Median, capped and blended profiles move it by at most 1.4 pp; 6 days cannot
+  tell them apart.
+- **POV follows the shape of the volume curve but not its scale.** Its tracking gap is large because 0.05% of
+  this week's volume is not exactly 5,000 shares a day.
+
+
 ## Market data feed (UDP, A/B lines)
 
 ```
@@ -503,12 +561,13 @@ Not built:
 
 ```
 include/, src/   one header + source per box, plus the networking layer
-tests/           27 test executables (ctest), including real UDP/TCP over localhost and real threads
+tests/           28 test executables (ctest), including real UDP/TCP over localhost and real threads
 bench/           bench_book.cpp (order book), bench_recovery.cpp (arbiter, recovery, journal, reconnect),
                  bench_risk.cpp (risk checks, mutex contention, the atomic race),
                  bench_spsc.cpp (ring throughput, false sharing, hand-off per wait policy, seqlock)
 tools/           fetch_data.py (yfinance), analyze.py (post-trade analysis), tsan_tests.sh, phase5_summary.py,
                  phase6_regression.sh, phase6_scaling.sh, phase6_summary.py (multi-instrument desk)
+                 phase7_compare.sh, phase7_summary.py, phase7_latency.sh (execution algo comparison)
 data/            committed 1-minute bars
 results/         outputs of the last run, analysis.md, plots/
 ```
@@ -531,3 +590,5 @@ results/         outputs of the last run, analysis.md, plots/
 - [x] Upgrade Phase 5: optional five-thread pipeline over SPSC rings, wait policies, lockstep, measured trade-offs
 - [x] Upgrade Phase 6: multi-instrument, multi-client desk: instrument master, per-instrument recovery, account-level
       risk across instruments, sharding by instrument with central risk, scaling to 500 instruments (`./build/desk`)
+- [x] Upgrade Phase 7: POV, broker-side iceberg and passive limit execution; VWAP median / capped / blended
+      profiles; conservative passive-fill rule and bar-close timestamps against look-ahead; strategy comparison

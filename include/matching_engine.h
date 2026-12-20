@@ -66,6 +66,9 @@ enum class FillModel : std::uint8_t { Touch, Book };
 const char* to_string(FillModel m);
 FillModel parse_fill_model(const std::string& s);  // "touch" | "book", throws otherwise
 
+enum class PassiveFill : std::uint8_t { AtPrice, Through };
+PassiveFill parse_passive_fill(const std::string& s);  // "at" | "through", throws otherwise
+
 struct BookConfig {
     // Exchange rules (simulated)
     Price tick_size     = 5;               // paise; limit prices must be a multiple
@@ -78,6 +81,15 @@ struct BookConfig {
     int   depth_levels  = 5;               // 0 = no synthetic liquidity at all
     Qty   depth_bps     = 100;             // 100 bps = 1% of the bar's volume per level
     Qty   depth_min_qty = 100;
+
+    // Phase 7: when may a participant's resting limit order trade with the next tick's
+    // synthetic liquidity? An ASSUMPTION about the unknown queue in front of it.
+    //   AtPrice: when the new opposite touch reaches its price (a resting buy at X fills once
+    //            the ask is <= X). Optimistic: it assumes no real queue ahead at X. (Phase 1 rule.)
+    //   Through: only when the market trades THROUGH its price (ask < X for a buy): whatever
+    //            queue was ahead at X must have been used up. Conservative; touching never fills.
+    // Orders that take liquidity (market, marketable limit) are not affected.
+    PassiveFill passive_fill = PassiveFill::AtPrice;
 
     // Memory: resting orders preallocated, and the arena behind the price-level maps and
     // the client-id index. Beyond these the engine still works but allocates.
@@ -108,6 +120,7 @@ struct EngineStats {
     std::uint64_t trades           = 0;  // trades involving at least one participant
     Qty           participant_qty  = 0;  // shares traded by participants (each trade counted once)
     Qty           synthetic_qty    = 0;  // of those, shares whose counterparty was synthetic depth
+    std::uint64_t synthetic_withheld = 0;  // Phase 7, Through: synthetic levels not rested (a participant sat there)
     std::uint64_t cancels          = 0;  // participant orders/remainders cancelled, any reason
     std::uint64_t expired          = 0;
     std::uint64_t self_trade_cancels = 0;

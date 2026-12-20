@@ -111,6 +111,7 @@ void Pipeline::on_tick(const Tick& t, std::int64_t rx_ns) {
     const std::int64_t feed_done = now();
 
     const MarketState& m = feed_.state();
+    if (strategy_.manages_orders()) strategy_.manage(m, *this);  // Phase 7: cancel / reprice its orders
     const PositionView pos = oms_.view(m.last);
     const auto intent = strategy_.on_market(m, pos);
     const std::int64_t decided = now();
@@ -149,7 +150,7 @@ void Pipeline::act_on(const OrderIntent& intent, const MarketState& m, bool stal
     if (lat) lat->record(Stage::Risk, checked - decided);
 
     if (pass) {
-        execution_.send(intent, m.ts_ns);
+        const OrderId id = execution_.send(intent, m.ts_ns);
         reservations_.push_back(d.id);  // indexed by order id, like sent_ns_
         const std::int64_t sent = now();
         sent_ns_.push_back(checked);  // indexed by order id; round trip starts when the order goes to Execution
@@ -157,6 +158,7 @@ void Pipeline::act_on(const OrderIntent& intent, const MarketState& m, bool stal
             lat->record(send_stage_, sent - checked);
             lat->record(t2t_stage_, sent - t0_ns);
         }
+        if (strategy_.manages_orders()) strategy_.on_sent(id, intent);  // before any report reaches the OMS
         deliver_reports();
     }
     if (!was_killed && risk_->killed()) kill_ts_ = m.ts_ns;

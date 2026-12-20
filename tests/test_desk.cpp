@@ -242,7 +242,17 @@ void test_lockstep_sharded_matches_single() {
 void test_free_running_sharded_is_consistent() {
     Run sh = run(8, 2, mt(2, false));
     CHECK(invariants(*sh.desk));
-    for (std::uint32_t k = 0; k < sh.desk->parents(); ++k) CHECK(sh.desk->result(k).filled == sh.desk->result(k).spec.qty);
+    // Free-running results depend on timing (B19). Unpaced, a shard can run through the day's packets
+    // while its parents' risk decisions wait (risk thread descheduled), so completion varies from run
+    // to run: below 50% in 3 of 40 runs here. What must always hold: never over the parent, the
+    // invariants, and some progress. Completion is checked in lockstep, where it is deterministic.
+    Qty filled = 0, wanted = 0;
+    for (std::uint32_t k = 0; k < sh.desk->parents(); ++k) {
+        CHECK(sh.desk->result(k).filled <= sh.desk->result(k).spec.qty);
+        filled += sh.desk->result(k).filled;
+        wanted += sh.desk->result(k).spec.qty;
+    }
+    CHECK(filled > 0 && filled <= wanted);
     CHECK(sh.stats.requests.size() == 2 && sh.stats.threads.size() == 3);
     for (const QueueStats& q : sh.stats.requests) CHECK(q.high_water <= q.capacity && q.pushes > 0);
     for (const QueueStats& q : sh.stats.replies) CHECK(q.full_events == 0);  // sized never to fill

@@ -10,8 +10,55 @@
 
 namespace oms {
 
-const char* algo_name(Algo a) { return a == Algo::Twap ? "TWAP" : "VWAP"; }
-const char* algo_slug(Algo a) { return a == Algo::Twap ? "twap" : "vwap"; }
+const char* algo_name(Algo a) {
+    switch (a) {
+        case Algo::Twap: return "TWAP";
+        case Algo::Vwap: return "VWAP";
+        case Algo::Pov: return "POV";
+        case Algo::Iceberg: return "ICEBERG";
+        case Algo::Passive: return "PASSIVE";
+    }
+    return "?";
+}
+const char* algo_slug(Algo a) {
+    switch (a) {
+        case Algo::Twap: return "twap";
+        case Algo::Vwap: return "vwap";
+        case Algo::Pov: return "pov";
+        case Algo::Iceberg: return "iceberg";
+        case Algo::Passive: return "passive";
+    }
+    return "?";
+}
+bool is_phase7(Algo a) { return a != Algo::Twap && a != Algo::Vwap; }
+Algo parse_algo(const std::string& s) {
+    for (Algo a : {Algo::Twap, Algo::Vwap, Algo::Pov, Algo::Iceberg, Algo::Passive}) {
+        if (s == algo_slug(a)) return a;
+    }
+    throw std::invalid_argument("unknown algo '" + s + "' (twap, vwap, pov, iceberg, passive)");
+}
+
+ParentOrder parent_of(const AlgoConfig& c) {
+    ParentOrder p;
+    p.side = c.side;
+    p.qty = c.qty;
+    p.start_sec = c.start_sec;
+    p.end_sec = c.end_sec;
+    p.max_child = c.max_child;
+    p.limit_px = c.limit_px;
+    p.urgency = c.urgency;
+    p.tick_size = c.tick_size;
+    return p;
+}
+
+ProfileParams profile_of(const AlgoConfig& c) {
+    ProfileParams p;
+    p.method = c.profile;
+    p.lookback = c.lookback;
+    p.cap_pct = c.profile_cap_pct;
+    p.blend_pct = c.blend_pct;
+    return p;
+}
 
 RiskLimits algo_limits(const AlgoConfig& c) {
     RiskLimits l;
@@ -43,18 +90,27 @@ std::size_t first_run(SeqNum seq, std::size_t n) { return n > 1 ? static_cast<st
 RunPlan plan_run(Algo algo, const AlgoConfig& c, const std::vector<std::vector<Tick>>& history) {
     RunPlan run;
     const std::size_t n = bucket_count(c.start_sec, c.end_sec, c.slice_sec);
-    std::vector<Qty> weights(n, algo == Algo::Twap ? 1 : 0);
+    switch (algo) {
+        case Algo::Pov:
+            run.strategy = std::make_unique<PovStrategy>(parent_of(c), c.pov);
+            return run;
+        case Algo::Iceberg:
+            run.strategy = std::make_unique<IcebergStrategy>(parent_of(c), c.iceberg);
+            return run;
+        case Algo::Passive:  // rests against a TWAP schedule
+            run.strategy = std::make_unique<PassiveStrategy>(
+                parent_of(c), c.passive, build_schedule(c.qty, c.start_sec, c.slice_sec, std::vector<Qty>(n, 1)));
+            return run;
+        case Algo::Twap:
+        case Algo::Vwap:
+            break;
+    }
+    std::vector<Qty> weights(n, 1);
     if (algo == Algo::Vwap) {
-        const std::size_t d = history.size();
-        const std::size_t first = d > c.lookback ? d - c.lookback : 0;
+        // Only whole earlier days: today's volume is unknown until it has happened.
+        weights = vwap_weights(history, c.start_sec, c.end_sec, c.slice_sec, profile_of(c));
         Qty total = 0;
-        for (std::size_t h = first; h < d; ++h) {
-            const std::vector<Qty> v = bucket_volumes(history[h], c.start_sec, c.end_sec, c.slice_sec);
-            for (std::size_t i = 0; i < n; ++i) {
-                weights[i] += v[i];
-                total += v[i];
-            }
-        }
+        for (Qty w : weights) total += w;
         if (total == 0) run.skipped = "no earlier days to build a volume profile from";
     }
     if (run.skipped.empty()) {
@@ -78,7 +134,8 @@ void prepare_pipeline(Pipeline& p, const AlgoConfig& c, LatencyRecorder* latency
 }
 
 DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t date, Algo algo,
-                    const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book) {
+                    const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book,
+                    const std::vector<Tick>* day) {
     const bool buy = c.side == Side::Buy;
     DayResult r;
     r.date = date;
@@ -118,6 +175,16 @@ DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t
         r.cancels = st.cancels;
         r.cancelled_qty = st.cancelled_qty;
         r.fills = p.oms().fills();
+        r.fill_count = r.fills.size();
+        for (const Fill& f : r.fills) {
+            const Order* o = p.oms().find(f.order_id);
+            if (o && o->type == OrderType::Limit && o->tif == TimeInForce::Day) r.resting_qty += f.qty;
+        }
+        r.cancel_requests = st.cancel_requests;
+        r.replace_requests = st.replace_requests;
+        const Qty total = bench.volume + r.filled;
+        r.participation_pct = total > 0 ? 100.0 * static_cast<double>(r.filled) / static_cast<double>(total) : 0;
+        if (day) r.tracking_gap_pct = volume_tracking_gap_pct(r.fills, *day, c.qty, c.start_sec, c.end_sec, c.slice_sec);
     }
     return r;
 }
@@ -201,7 +268,8 @@ void AlgoSession::end_day() {
     const WindowBenchmark bench = window_benchmark(today_, config_.start_sec, config_.end_sec);
     for (std::size_t i = 0; i < runs_.size(); ++i) {
         Run& run = runs_[i];
-        results_[i].push_back(close_run(run.pipeline.get(), run.skipped, date_, algos_[i], bench, config_, book_));
+        results_[i].push_back(
+            close_run(run.pipeline.get(), run.skipped, date_, algos_[i], bench, config_, book_, &today_));
     }
     runs_.clear();
     history_.push_back(std::move(today_));
@@ -216,6 +284,28 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
     std::printf("\n== %s  %s %lld shares/day  %s-%s IST  %d-min buckets  max child %lld\n", algo_name(algo),
                 to_string(c.side), static_cast<long long>(c.qty), format_hhmm(c.start_sec).c_str(),
                 format_hhmm(c.end_sec).c_str(), c.slice_sec / 60, static_cast<long long>(c.max_child));
+    if (algo == Algo::Vwap && (c.profile != ProfileMethod::Sum || c.blend_pct > 0 || c.lookback != 5)) {
+        std::printf("   profile %s over %s, cap %lld%%, %lld%% TWAP blend\n", to_string(c.profile),
+                    c.lookback == 0 ? "all earlier days" : (std::to_string(c.lookback) + " earlier days").c_str(),
+                    static_cast<long long>(c.profile_cap_pct), static_cast<long long>(c.blend_pct));
+    }
+    if (is_phase7(algo)) {
+        std::printf("   urgency %s, parent limit %s", to_string(c.urgency),
+                    c.limit_px > 0 ? format_price(c.limit_px).c_str() : "none");
+        if (algo == Algo::Pov) {
+            std::printf(", rate %.2f%% (final %d min: %.2f%%), min child %lld%s",
+                        static_cast<double>(c.pov.rate_bps) / 100.0, c.pov.catchup_sec / 60,
+                        static_cast<double>(c.pov.max_rate_bps) / 100.0, static_cast<long long>(c.pov.min_child),
+                        c.pov.tape_includes_own ? ", own fills taken off the tape" : "");
+        } else if (algo == Algo::Iceberg) {
+            std::printf(", display %lld, re-peg %d ticks (broker-side replenishment, not a native iceberg)",
+                        static_cast<long long>(c.iceberg.display_qty), c.iceberg.reprice_ticks);
+        } else {
+            std::printf(", offset %d ticks, reprice %d ticks, final %d min", c.passive.offset_ticks,
+                        c.passive.reprice_ticks, c.passive.catchup_sec / 60);
+        }
+        std::printf("\n");
+    }
     std::printf("%-10s  %11s  %6s  %9s  %9s  %9s  %10s  %10s\n", "date", "filled", "orders", "avg px", "mkt VWAP",
                 "arrival", "vs VWAP", "vs arrival");
 
@@ -273,7 +363,12 @@ void print_table(Algo algo, const AlgoConfig& c, const std::vector<DayResult>& r
         std::printf("late fills: %llu of %llu orders filled on a later tick than the one they were decided on\n",
                     static_cast<unsigned long long>(total_late), static_cast<unsigned long long>(total_orders));
     }
-    if (total_cancels > 0) {  // only with the order book: the touch model always fills in full
+    if (total_cancels > 0 && is_phase7(algo)) {
+        std::printf("cancelled: %llu of %llu orders ended cancelled, %lld shares unfilled (IOC remainders, and the "
+                    "strategy's own cancels: re-pricing, window end)\n",
+                    static_cast<unsigned long long>(total_cancels), static_cast<unsigned long long>(total_orders),
+                    static_cast<long long>(total_cancelled_qty));
+    } else if (total_cancels > 0) {  // only with the order book: the touch model always fills in full
         std::printf("partial fills: %llu of %llu orders ran out of book liquidity; %lld shares cancelled "
                     "(IOC remainder) and re-sent later by the schedule\n",
                     static_cast<unsigned long long>(total_cancels), static_cast<unsigned long long>(total_orders),
@@ -299,6 +394,55 @@ void print_comparison(const std::vector<DayResult>& twap, const std::vector<DayR
     std::printf("TWAP %+.1f bp   VWAP %+.1f bp\n", t / n, v / n);
 }
 
+// Phase 7: every algo side by side, over the days on which all of them ran.
+void print_strategy_comparison(const AlgoConfig& c, const std::vector<Algo>& algos,
+                               const std::vector<std::vector<DayResult>>& results) {
+    std::vector<std::int32_t> days;
+    for (const DayResult& r : results[0]) {
+        bool all = r.skipped.empty();
+        for (std::size_t i = 1; i < algos.size() && all; ++i) {
+            all = std::any_of(results[i].begin(), results[i].end(),
+                              [&](const DayResult& o) { return o.date == r.date && o.skipped.empty(); });
+        }
+        if (all) days.push_back(r.date);
+    }
+    std::printf("\n== strategy comparison: means over the %zu day(s) every algo ran (cost: + = worse)\n", days.size());
+    if (days.empty()) return;
+    std::printf("%-8s  %9s  %9s  %10s  %10s  %8s  %6s  %6s  %7s  %9s\n", "algo", "complete", "filled", "vs VWAP",
+                "vs arrival", "partic.", "orders", "fills", "resting", "track gap");
+    for (std::size_t i = 0; i < algos.size(); ++i) {
+        double complete = 0, vw = 0, arr = 0, part = 0, gap = 0, orders = 0, fills = 0, filled = 0, resting = 0;
+        int priced = 0;
+        for (const DayResult& r : results[i]) {
+            if (std::find(days.begin(), days.end(), r.date) == days.end()) continue;
+            complete += 100.0 * static_cast<double>(r.filled) / static_cast<double>(c.qty);
+            filled += static_cast<double>(r.filled);
+            resting += static_cast<double>(r.resting_qty);
+            part += r.participation_pct;
+            gap += r.tracking_gap_pct;
+            orders += static_cast<double>(r.orders);
+            fills += static_cast<double>(r.fill_count);
+            if (r.filled > 0) {
+                vw += r.vs_vwap_bps;
+                arr += r.vs_arrival_bps;
+                ++priced;
+            }
+        }
+        const double n = static_cast<double>(days.size());
+        char vws[32] = "no fills", arrs[32] = "no fills";
+        if (priced > 0) {
+            std::snprintf(vws, sizeof vws, "%+7.1f bp", vw / priced);
+            std::snprintf(arrs, sizeof arrs, "%+7.1f bp", arr / priced);
+        }
+        std::printf("%-8s  %8.1f%%  %9.0f  %10s  %10s  %7.3f%%  %6.0f  %6.0f  %6.0f%%  %7.1f pp\n", algo_name(algos[i]),
+                    complete / n, filled / n, vws, arrs, part / n, orders / n, fills / n,
+                    filled > 0 ? 100.0 * resting / filled : 0.0, gap / n);
+    }
+    std::printf("partic. = our share of all volume in the window (ours included); track gap = mean distance of our\n"
+                "filled share from the market's volume curve at each bucket end (0 = in step with the market);\n"
+                "resting = share of the filled quantity done by resting (DAY limit) orders\n");
+}
+
 }  // namespace
 
 void print_algo_results(const AlgoSession& s) { print_algo_results(s.config(), s.algos(), s.all_results()); }
@@ -308,8 +452,14 @@ void print_algo_results(const AlgoConfig& c, const std::vector<Algo>& algos,
     for (std::size_t i = 0; i < algos.size(); ++i) print_table(algos[i], c, results[i]);
 
     std::size_t twap = algos.size(), vwap = algos.size();
-    for (std::size_t i = 0; i < algos.size(); ++i) (algos[i] == Algo::Twap ? twap : vwap) = i;
+    bool phase7 = c.metrics;
+    for (std::size_t i = 0; i < algos.size(); ++i) {
+        if (algos[i] == Algo::Twap) twap = i;
+        else if (algos[i] == Algo::Vwap) vwap = i;
+        else phase7 = true;
+    }
     if (twap < algos.size() && vwap < algos.size()) print_comparison(results[twap], results[vwap]);
+    if (phase7) print_strategy_comparison(c, algos, results);
 }
 
 std::vector<std::string> write_algo_results(const AlgoSession& s, const std::string& dir) {
@@ -349,6 +499,35 @@ std::vector<std::string> write_algo_results(const AlgoConfig& c, const std::vect
             for (const Fill& f : r.fills) {
                 out << format_date(r.date) << ',' << f.ts_ns << ',' << f.order_id << ',' << to_string(f.side) << ','
                     << f.qty << ',' << format_price(f.px) << '\n';
+            }
+        }
+        written.push_back(path);
+    }
+
+    bool phase7 = c.metrics;
+    for (Algo a : algos) phase7 = phase7 || is_phase7(a);
+    if (phase7) {  // only then: earlier runs keep exactly the files they had
+        const std::string path = dir + "/algo_metrics.csv";
+        std::ofstream out(path);
+        if (!out) throw std::runtime_error("cannot write " + path);
+        out << "algo,date,parent_qty,filled_qty,completion_pct,orders,fills,cancel_requests,replace_requests,"
+               "cost_vs_vwap_bps,cost_vs_arrival_bps,participation_pct,tracking_gap_pct,window_volume,resting_qty\n";
+        char buf[256];
+        for (std::size_t i = 0; i < algos.size(); ++i) {
+            for (const DayResult& r : results[i]) {
+                if (!r.skipped.empty()) continue;
+                char bps[64] = ",";
+                if (r.filled > 0) std::snprintf(bps, sizeof bps, "%.2f,%.2f", r.vs_vwap_bps, r.vs_arrival_bps);
+                std::snprintf(buf, sizeof buf, "%s,%s,%lld,%lld,%.2f,%llu,%llu,%llu,%llu,%s,%.4f,%.2f,%lld,%lld\n",
+                              algo_slug(algos[i]), format_date(r.date).c_str(), static_cast<long long>(c.qty),
+                              static_cast<long long>(r.filled),
+                              100.0 * static_cast<double>(r.filled) / static_cast<double>(c.qty),
+                              static_cast<unsigned long long>(r.orders), static_cast<unsigned long long>(r.fill_count),
+                              static_cast<unsigned long long>(r.cancel_requests),
+                              static_cast<unsigned long long>(r.replace_requests), bps, r.participation_pct,
+                              r.tracking_gap_pct, static_cast<long long>(r.bench.volume),
+                              static_cast<long long>(r.resting_qty));
+                out << buf;
             }
         }
         written.push_back(path);

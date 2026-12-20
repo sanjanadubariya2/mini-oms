@@ -47,6 +47,7 @@ constexpr Price kHalfSpread = 5;  // synthetic spread: 0.05 each side of close
 struct Options {
     std::string   feed     = "file";
     std::string   data     = "data/RELIANCE_1m.csv";
+    BarStamp      bar_stamp = BarStamp::Open;  // Phase 7: close = stamp each bar when it ends (no look-ahead)
     std::uint16_t port_a   = 30001;
     std::uint16_t port_b   = 0;  // 0 = single line
     int           wait_sec = 60;
@@ -88,6 +89,8 @@ constexpr const char* kUsage = R"(usage: mini_oms [options]
 market data:
   --feed SRC         file | udp (default file)
   --data PATH        bars CSV for --feed file (default data/RELIANCE_1m.csv)
+  --bar-stamp S      open | close: stamp each 1-minute bar at its start (default, the CSV's
+                     time) or at its end, when its close and volume are known (no look-ahead)
   --port-a N         UDP port of line A for --feed udp (default 30001)
   --port-b N         UDP port of line B, 0 = no line B (default 0)
   --wait-sec N       give up if no UDP data arrives in N seconds (default 60)
@@ -108,14 +111,33 @@ orders:
                      filesystem: on /mnt/c each record costs ~0.5 ms instead of ~1 us)
   --replay-journal F rebuild an OMS from journal F, print it, and exit
 strategy:
-  --algo NAME        both | twap | vwap | periodic (default both)
+  --algo NAME        both | all | periodic | a comma list of twap, vwap, pov, iceberg, passive
+                     (default both = twap,vwap; all = the five; Phase 7 algos: --threads st only)
   --side SIDE        buy | sell (default buy)
   --qty N            parent order size in shares, per day (default 5000)
   --start HH:MM      window start, IST (default 09:30)
   --end HH:MM        window end, IST (default 15:00)
   --slice-min N      bucket length in minutes (default 5)
   --max-child N      largest child order in shares (default 500)
-  --lookback N       days of history for the VWAP volume profile (default 5)
+  --lookback N       days of history for the VWAP volume profile, 0 = all (default 5)
+  --profile M        VWAP profile: sum (default: total volume per bucket) | median (median daily
+                     share per bucket) | capped (mean daily share, each capped at --profile-cap-pct
+                     of the bucket's median, default 200)
+  --blend-pct N      VWAP: mix N % of a flat TWAP profile into the volume profile (default 0)
+execution algos (upgrade Phase 7; window, --qty and --max-child as above):
+  --urgency U        low | medium | high (default medium); what it changes is per algo (README)
+  --limit PX         parent limit price in rupees, e.g. 1320.50: never buy above / sell below
+  --pov-rate-bps N   POV target share of all volume in the window, basis points (default 10 = 0.1%)
+  --pov-max-rate-bps N  POV rate in the final window at medium/high urgency (default 30)
+  --pov-min-child N  POV: no child smaller than this, except the last (default 1)
+  --catchup-min N    final window for POV and passive, minutes (default 30)
+  --tape-includes-own 0|1  POV: the tape contains our own fills, take them off (default 0: the
+                     replayed history does not contain the simulator's fills)
+  --display N        iceberg visible quantity per child (default 200, at most --max-child)
+  --iceberg-reprice-ticks N  re-peg a resting iceberg child N ticks away, 0 = never (default 0)
+  --passive-offset-ticks N   passive child N ticks behind our own touch (default 0 = join it)
+  --passive-reprice-ticks N  re-price it once the touch is N ticks away (default 2)
+  --metrics 0|1      print the strategy comparison and write algo_metrics.csv also for TWAP/VWAP
 risk (each pipeline is one account; limits per pipeline):
   --max-open-orders N     live orders at once (default 64)
   --max-orders-per-sec N  new orders + replaces per second of market time (default 100)
@@ -176,6 +198,8 @@ std::optional<Options> parse_args(int argc, char** argv) {
             o.feed = val;
         } else if (key == "--data") {
             o.data = val;
+        } else if (key == "--bar-stamp") {
+            o.bar_stamp = parse_bar_stamp(val);
         } else if (key == "--port-a") {
             o.port_a = cli::port(val, key);
         } else if (key == "--port-b") {
@@ -221,10 +245,45 @@ std::optional<Options> parse_args(int argc, char** argv) {
         } else if (key == "--max-loss") {
             o.max_loss_rupees = cli::integer(val, key, 0, 1'000'000'000'000LL);
         } else if (key == "--algo") {
-            if (val != "both" && val != "twap" && val != "vwap" && val != "periodic") {
-                throw std::invalid_argument("--algo must be both, twap, vwap or periodic");
+            if (val != "both" && val != "periodic" && val != "all") {
+                std::size_t from = 0;  // a comma list of algos: each must parse
+                while (from <= val.size()) {
+                    const std::size_t comma = std::min(val.find(',', from), val.size());
+                    parse_algo(val.substr(from, comma - from));
+                    from = comma + 1;
+                }
             }
             o.algo = val;
+        } else if (key == "--urgency") {
+            a.urgency = parse_urgency(val);
+        } else if (key == "--limit") {
+            a.limit_px = parse_price(val);
+        } else if (key == "--pov-rate-bps") {
+            a.pov.rate_bps = cli::integer(val, key, 1, 9'999);
+        } else if (key == "--pov-max-rate-bps") {
+            a.pov.max_rate_bps = cli::integer(val, key, 1, 9'999);
+        } else if (key == "--pov-min-child") {
+            a.pov.min_child = cli::positive(val, key);
+        } else if (key == "--catchup-min") {
+            a.pov.catchup_sec = a.passive.catchup_sec = static_cast<std::int32_t>(cli::integer(val, key, 0, 24 * 60) * 60);
+        } else if (key == "--tape-includes-own") {
+            a.pov.tape_includes_own = cli::integer(val, key, 0, 1) == 1;
+        } else if (key == "--display") {
+            a.iceberg.display_qty = cli::positive(val, key);
+        } else if (key == "--iceberg-reprice-ticks") {
+            a.iceberg.reprice_ticks = static_cast<std::int32_t>(cli::integer(val, key, 0, 1'000));
+        } else if (key == "--passive-offset-ticks") {
+            a.passive.offset_ticks = static_cast<std::int32_t>(cli::integer(val, key, 0, 1'000));
+        } else if (key == "--passive-reprice-ticks") {
+            a.passive.reprice_ticks = static_cast<std::int32_t>(cli::integer(val, key, 0, 1'000));
+        } else if (key == "--profile") {
+            a.profile = parse_profile_method(val);
+        } else if (key == "--profile-cap-pct") {
+            a.profile_cap_pct = cli::integer(val, key, 1, 100'000);
+        } else if (key == "--blend-pct") {
+            a.blend_pct = cli::integer(val, key, 0, 100);
+        } else if (key == "--metrics") {
+            a.metrics = cli::integer(val, key, 0, 1) == 1;
         } else if (key == "--side") {
             if (val != "buy" && val != "sell") throw std::invalid_argument("--side must be buy or sell");
             a.side = val == "buy" ? Side::Buy : Side::Sell;
@@ -252,7 +311,7 @@ std::optional<Options> parse_args(int argc, char** argv) {
         } else if (key == "--repeat") {
             o.repeat = static_cast<int>(cli::integer(val, key, 1, 10'000));
         } else if (key == "--lookback") {
-            a.lookback = static_cast<std::size_t>(cli::integer(val, key, 1, 10'000));
+            a.lookback = static_cast<std::size_t>(cli::integer(val, key, 0, 10'000));
         } else {
             throw std::invalid_argument("unknown option " + key + " (try --help)");
         }
@@ -266,7 +325,10 @@ std::optional<Options> parse_args(int argc, char** argv) {
     if (o.orders == "tcp" && o.feed != "udp") {
         throw std::invalid_argument("--orders tcp needs --feed udp: the exchange's market must be the one you trade on");
     }
-    if (o.threads == "mt" && o.algo == "periodic") throw std::invalid_argument("--threads mt runs TWAP/VWAP only");
+    if (o.threads == "mt" && o.algo != "both" && o.algo != "twap" && o.algo != "vwap") {
+        throw std::invalid_argument("--threads mt runs TWAP/VWAP only (Phase 7 algos: --threads st)");
+    }
+    a.tick_size = o.book.tick_size;
     if (o.lockstep && (o.threads != "mt" || o.orders != "sim")) {
         throw std::invalid_argument("--lockstep needs --threads mt with in-process orders");
     }
@@ -340,7 +402,7 @@ struct StreamInfo {
 // The file's ticks; with --repeat, N copies, each 7 days (and one sequence range) after the last,
 // so day boundaries, time-of-day windows and sequence checks behave as for real data.
 std::vector<Tick> file_ticks(const Options& o) {
-    std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), kHalfSpread);
+    std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), kHalfSpread, o.bar_stamp);
     if (o.repeat <= 1 || ticks.empty()) return ticks;
     const std::size_t n = ticks.size();
     const SeqNum seq_span = ticks.back().seq - ticks.front().seq + 1;
@@ -598,8 +660,16 @@ void run_periodic(const Options& o) {
 
 std::vector<Algo> algos_of(const Options& o) {
     std::vector<Algo> algos;
-    if (o.algo == "both" || o.algo == "twap") algos.push_back(Algo::Twap);
-    if (o.algo == "both" || o.algo == "vwap") algos.push_back(Algo::Vwap);
+    if (o.algo == "both") return {Algo::Twap, Algo::Vwap};
+    if (o.algo == "all") return {Algo::Twap, Algo::Vwap, Algo::Pov, Algo::Iceberg, Algo::Passive};
+    std::size_t from = 0;
+    while (from <= o.algo.size()) {
+        const std::size_t comma = std::min(o.algo.find(',', from), o.algo.size());
+        const Algo a = parse_algo(o.algo.substr(from, comma - from));
+        if (std::find(algos.begin(), algos.end(), a) != algos.end()) throw std::invalid_argument("--algo lists an algo twice");
+        algos.push_back(a);
+        from = comma + 1;
+    }
     return algos;
 }
 

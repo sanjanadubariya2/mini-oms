@@ -1,0 +1,25 @@
+data  data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== POV  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency low, parent limit none, rate 0.05% (final 30 min: 0.15%), min child 1
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000     272    1303.20    1296.66    1317.60    +50.4 bp   -109.3 bp
+2026-12-11    5000/5000     294    1282.95    1283.34    1279.40     -3.0 bp    +27.7 bp
+2026-12-14    2915/5000     330    1283.37    1283.32    1291.40     +0.4 bp    -62.2 bp
+2026-12-15    5000/5000     310    1277.04    1276.71    1280.00     +2.6 bp    -23.1 bp
+2026-12-16    3984/5000     330    1254.44    1254.39    1270.00     +0.4 bp   -122.5 bp
+2026-12-17    5000/5000     279    1236.19    1236.55    1241.40     -2.9 bp    -42.0 bp
+2026-12-18    4110/5000     330    1253.63    1253.58    1243.40     +0.4 bp    +82.3 bp
+mean                                                                 +6.9 bp    -35.6 bp
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+POV           88.6%       4430     +6.9 bp    -35.6 bp    0.046%     306     306       0%     10.4 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through
+book  trades 2145  shares 31009 (31009 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_pov.csv, results/algo_metrics.csv

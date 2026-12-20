@@ -7,6 +7,7 @@
 // touch new pages, or wander into the kernel: rare but large latency spikes.
 
 #include "check.h"
+#include "exec_algos.h"
 
 #include <sys/resource.h>
 #include "latency.h"
@@ -24,6 +25,13 @@ namespace {
 std::size_t g_allocations = 0;
 }
 
+// These replace the global operators as a matched pair (malloc / free). GCC can't see that when it
+// inlines them at a call site and warns -Wmismatched-new-delete (seen in the TSAN build); the pair
+// is correct by construction, so the warning is silenced here, and only here.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 void* operator new(std::size_t n) {
     ++g_allocations;
     if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
@@ -31,6 +39,9 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace {
 
@@ -162,8 +173,62 @@ void test_counter_counts() {
 
 }  // namespace
 
+// Phase 7: POV, iceberg and passive (re-pricing, cancels, crossing) on one book: once warm,
+// nothing on their per-tick path allocates either.
+void test_phase7_algos_allocate_nothing() {
+    const std::vector<Tick> day = ticks(6'000);
+    BookConfig c;
+    c.depth_levels = 3;
+    c.depth_min_qty = 4;
+    c.passive_fill = PassiveFill::Through;
+    MatchingEngine engine(c);
+    ParentOrder po;
+    po.qty = 50'000;
+    po.max_child = 10;
+    po.start_sec = 9 * 3600 + 15 * 60;
+    po.end_sec = 11 * 3600;
+    PovParams pp;
+    pp.rate_bps = pp.max_rate_bps = 2'000;
+    PovStrategy pov(po, pp);
+    ParentOrder hi = po;
+    hi.urgency = Urgency::High;  // marketable slices: a new child on most ticks
+    IcebergStrategy ice(hi, IcebergParams{10, 1});
+    PassiveParams sp;
+    sp.reprice_ticks = 1;
+    ParentOrder slow = po;  // a schedule it can keep up with by resting: it re-prices, rarely crosses
+    slow.qty = 2'000;
+    PassiveStrategy pas(slow, sp, build_schedule(2'000, po.start_sec, 60, std::vector<Qty>(105, 1)));
+    RiskLimits limits;
+    limits.max_long_qty = limits.max_short_qty = 150'000;
+    limits.max_order_qty = 10;
+    Pipeline p1(pov, limits, std::make_unique<BookGateway>(engine));
+    Pipeline p2(ice, limits, std::make_unique<BookGateway>(engine));
+    Pipeline p3(pas, limits, std::make_unique<BookGateway>(engine));
+    for (Pipeline* p : {&p1, &p2, &p3}) p->reserve(8'192);
+
+    const std::size_t warm = 500;
+    for (std::size_t i = 0; i < warm; ++i) {
+        for (Pipeline* p : {&p1, &p2, &p3}) p->on_tick(day[i]);
+    }
+    const std::size_t orders_before = p1.oms().stats().orders + p2.oms().stats().orders + p3.oms().stats().orders;
+    const std::size_t replaces_before = p3.oms().stats().replace_requests;
+    const std::size_t allocations_before = g_allocations;
+    for (std::size_t i = warm; i < day.size(); ++i) {
+        for (Pipeline* p : {&p1, &p2, &p3}) p->on_tick(day[i]);
+    }
+    const std::size_t allocations = g_allocations - allocations_before;
+    const std::size_t orders =
+        p1.oms().stats().orders + p2.oms().stats().orders + p3.oms().stats().orders - orders_before;
+    CHECK(orders > 3'000);
+    CHECK(p3.oms().stats().replace_requests > replaces_before);  // re-pricing really happened
+    CHECK(p1.oms().stats().anomalies + p2.oms().stats().anomalies + p3.oms().stats().anomalies == 0);
+    if (allocations != 0) std::fprintf(stderr, "phase 7 hot path allocated %zu times over %zu orders\n", allocations, orders);
+    CHECK(allocations == 0);
+}
+
 int main() {
     test_counter_counts();
+    test_phase7_algos_allocate_nothing();
     test_steady_state_allocates_nothing();
     test_book_steady_state_allocates_nothing();
     test_prefault_maps_the_pages();

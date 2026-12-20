@@ -17,14 +17,23 @@ FillModel parse_fill_model(const std::string& s) {
     throw std::invalid_argument("fill model must be touch or book, got '" + s + "'");
 }
 
+PassiveFill parse_passive_fill(const std::string& s) {
+    if (s == "at") return PassiveFill::AtPrice;
+    if (s == "through") return PassiveFill::Through;
+    throw std::invalid_argument("passive fill rule must be at or through, got '" + s + "'");
+}
+
 std::string describe(const BookConfig& c) {
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof buf,
                   "shared limit order book, tick %lld paise; synthetic depth (a model, not market data): "
                   "%d level(s)/side, each max(%lld sh, %.2f%% of bar volume)",
                   static_cast<long long>(c.tick_size), c.depth_levels, static_cast<long long>(c.depth_min_qty),
                   static_cast<double>(c.depth_bps) / 100.0);
-    return buf;
+    std::string out = buf;
+    // Only mentioned when not the Phase 1 default, so earlier outputs stay byte-identical.
+    if (c.passive_fill == PassiveFill::Through) out += "; resting orders fill only when traded through";
+    return out;
 }
 
 MatchingEngine::MatchingEngine(BookConfig config)
@@ -236,7 +245,12 @@ void MatchingEngine::refresh_synthetic(const Tick& t) {
 // orders it crosses (at their price), then the rest rests as depth.
 void MatchingEngine::submit_synthetic(Side side, Price px, Qty qty) {
     events_.clear();
-    const Qty traded = book_.match(side, px, qty, kSyntheticSession, events_);
+    // Through: trade only with participants priced strictly better than this level, and if one
+    // still rests AT this price, don't rest here either (that would lock the book): the unknown
+    // real queue ahead of the participant is assumed to absorb this level.
+    const bool through = config_.passive_fill == PassiveFill::Through;
+    const Price limit = !through ? px : side == Side::Sell ? px + config_.tick_size : px - config_.tick_size;
+    const Qty traded = book_.match(side, limit, qty, kSyntheticSession, events_);
     for (const BookEvent& e : events_) {
         if (e.kind != BookEvent::Kind::Trade) continue;  // no self-trade check for synthetic flow
         on_maker_fill(e);
@@ -244,7 +258,15 @@ void MatchingEngine::submit_synthetic(Side side, Price px, Qty qty) {
         stats_.participant_qty += e.qty;
         stats_.synthetic_qty += e.qty;
     }
-    if (qty - traded > 0) synthetic_ids_.push_back(book_.add(kSyntheticSession, 0, side, px, qty - traded));
+    if (qty - traded <= 0) return;
+    if (through) {
+        const std::optional<Price> opp = side == Side::Sell ? book_.best_bid() : book_.best_ask();
+        if (opp && (side == Side::Sell ? *opp >= px : *opp <= px)) {
+            ++stats_.synthetic_withheld;
+            return;
+        }
+    }
+    synthetic_ids_.push_back(book_.add(kSyntheticSession, 0, side, px, qty - traded));
 }
 
 // ---------------------------------------------------------------- orders

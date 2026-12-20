@@ -9,6 +9,7 @@
 // the days already seen, so the first day has no VWAP run.
 
 #include "analytics.h"
+#include "exec_algos.h"
 #include "gateway.h"
 #include "pipeline.h"
 #include "risk.h"
@@ -23,7 +24,10 @@
 
 namespace oms {
 
-enum class Algo { Twap, Vwap };
+// Pov, Iceberg, Passive: upgrade Phase 7 (exec_algos.h), single-threaded only.
+enum class Algo { Twap, Vwap, Pov, Iceberg, Passive };
+bool is_phase7(Algo a);         // needs order control or is new: not in the threaded mode
+Algo parse_algo(const std::string& s);  // "twap" | "vwap" | "pov" | "iceberg" | "passive"
 const char* algo_name(Algo a);  // "TWAP"
 const char* algo_slug(Algo a);  // "twap"
 
@@ -34,8 +38,21 @@ struct AlgoConfig {
     std::int32_t end_sec   = 15 * 3600;
     std::int32_t slice_sec = 5 * 60;              // bucket length
     Qty          max_child = 500;
-    std::size_t  lookback  = 5;                   // days of history for the VWAP profile
+    std::size_t  lookback  = 5;                   // days of history for the VWAP profile (0 = all)
+    // Phase 7
+    Urgency       urgency   = Urgency::Medium;
+    Price         limit_px  = 0;                  // parent limit, paise; 0 = none
+    Price         tick_size = 5;                  // the exchange's grid (passive prices)
+    ProfileMethod profile   = ProfileMethod::Sum; // VWAP profile; Sum + blend 0 = the earlier profile
+    std::int64_t  profile_cap_pct = 200;
+    std::int64_t  blend_pct = 0;                  // VWAP: % of a flat (TWAP) profile mixed in
+    PovParams     pov;
+    IcebergParams iceberg;
+    PassiveParams passive;
+    bool          metrics   = false;              // write algo_metrics.csv and print the comparison
 };
+ParentOrder parent_of(const AlgoConfig& c);
+ProfileParams profile_of(const AlgoConfig& c);
 
 RiskLimits algo_limits(const AlgoConfig& c);
 
@@ -55,6 +72,13 @@ struct DayResult {
     std::uint64_t     unsettled    = 0;  // orders still open at the end of the day
     std::uint64_t     cancels       = 0;  // orders whose remainder the exchange cancelled (book model)
     Qty               cancelled_qty = 0;
+    // Phase 7 comparison
+    std::uint64_t     fill_count        = 0;
+    double            participation_pct = 0;  // filled / (window market volume + filled)
+    double            tracking_gap_pct  = 0;  // volume_tracking_gap_pct (needs the day's ticks)
+    Qty               resting_qty       = 0;  // filled by DAY limit orders (resting / passive children)
+    std::uint64_t     cancel_requests   = 0;  // sent by the strategy (iceberg, passive)
+    std::uint64_t     replace_requests  = 0;
     std::vector<Fill> fills;
 };
 
@@ -88,7 +112,7 @@ inline constexpr std::size_t kReserveOrders = 4'096;  // per pipeline per day; m
 std::size_t first_run(SeqNum seq, std::size_t n);
 struct RunPlan {
     std::string                       skipped;   // non-empty: no pipeline today, and why
-    std::unique_ptr<ScheduleStrategy> strategy;  // null if skipped
+    std::unique_ptr<Strategy>         strategy;  // null if skipped
 };
 // The day's strategy for one algo; VWAP's profile comes from `history` (the days before).
 RunPlan plan_run(Algo algo, const AlgoConfig& c, const std::vector<std::vector<Tick>>& history);
@@ -97,8 +121,10 @@ RiskLimits day_limits(const AlgoConfig& c, const std::function<void(RiskLimits&)
 void prepare_pipeline(Pipeline& p, const AlgoConfig& c, LatencyRecorder* latency, bool market_stale);
 // Ends one algo's day: settles the pipeline (waits for reports still in flight), adds its link
 // and risk-log figures to `book`, and returns the day's result. pipeline may be null (skipped).
+// `day` (optional): the day's ticks, for the volume-tracking figure.
 DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t date, Algo algo,
-                    const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book);
+                    const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book,
+                    const std::vector<Tick>* day = nullptr);
 
 class AlgoSession {
 public:
@@ -136,7 +162,7 @@ public:
 private:
     struct Run {
         std::string                       skipped;
-        std::unique_ptr<ScheduleStrategy> strategy;
+        std::unique_ptr<Strategy>         strategy;
         std::unique_ptr<Pipeline>         pipeline;
     };
 

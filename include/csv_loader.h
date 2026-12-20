@@ -33,6 +33,14 @@ std::vector<Bar> load_bars_csv(const std::string& path);
 // Free data only has minute bars, not real quotes, so each bar becomes one
 // tick with last = close and a synthetic spread: bid = close - half_spread,
 // ask = close + half_spread. Sequence numbers start at 1.
-std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread);
+//
+// Phase 7, look-ahead: the CSV stamps a bar with its OPENING time, but its close and volume are
+// only known when it ends. BarStamp::Close stamps each tick at open + 1 minute, the moment its
+// contents exist, so a decision "at 09:30" sees only bars that ended by 09:30. Open (the
+// default, for byte-identical earlier results) labels every decision one minute early.
+enum class BarStamp : std::uint8_t { Open, Close };
+BarStamp parse_bar_stamp(const std::string& s);  // "open" | "close", throws otherwise
+inline constexpr TimestampNs kBarNs = 60'000'000'000LL;
+std::vector<Tick> bars_to_ticks(const std::vector<Bar>& bars, Price half_spread, BarStamp stamp = BarStamp::Open);
 
 }  // namespace oms

@@ -774,3 +774,88 @@ Numbers from `results/analysis.md` (4-vCPU laptop VM, synthetic instruments, 90 
     must all hold at once (gross, side, open orders, rate).
 - **A finding to volunteer:** with a binding account limit, TWAP re-asks on every update after a refusal: 393,700
   `account_gross` refusals in one run. Cheap per refusal, but a real system backs off and alerts.
+
+## Upgrade Phase 7: more execution algorithms (concepts to explain)
+
+### When to use which (and when not)
+
+| algo | use it when | weak when |
+|---|---|---|
+| TWAP | no view on volume; you want even, predictable execution; illiquid names where a volume profile is noise | volume is very uneven (you over-trade in quiet periods) |
+| VWAP | the benchmark is the day's VWAP (most institutional mandates); a stable intraday volume shape | short or unusual history; on an unusual day (expiry, news) the profile is wrong exactly when it matters |
+| POV | you want to scale with the market: trade more when it is busy and less when it is quiet, limiting impact | completion is not guaranteed; volume spikes pull you into bad prices; it needs a deadline rule |
+| Iceberg | a large limit order you don't want to show; patient liquidity provision at a price you choose | slices reveal themselves (same size, same price, refreshed right after fills); fills only when the market comes to you |
+| Passive | spread capture matters; urgency is low; you can wait | adverse selection (you get filled when the price moves against you); needs a catch-up rule or it underfills |
+
+### The results to quote (6 days, each algo alone, conservative settings)
+
+- TWAP −3.2 bp vs VWAP, VWAP −2.7, POV −1.7 (93.8% complete), passive **+1.3** (92% of it filled by resting
+  orders), iceberg −21.4 but **only 61% complete**.
+- **Adverse selection.** Passive rests at the bid and, under the trade-through rule, fills only when the price
+  falls *through* it, at its own price, which by then is above the market. Resting orders get filled
+  when you'd rather they didn't. That is why a 92%-passive algo costs more than TWAP here.
+- **Incomplete orders look cheap.** Iceberg's −21 bp counts only what it bought, and it bought only on
+  down-moves. Charging the unfilled 39% at the window's last price (implementation shortfall with opportunity cost)
+  puts it level with the others. Never compare costs without completion.
+- **VWAP is not automatically closer to the volume curve.** With at most 5 earlier days and 5-minute buckets, VWAP's
+  historical profile was *further* from the real curve (7.4 pp) than TWAP's flat line (5.1 pp); blending 50% TWAP
+  brings it to 6.0. Median and capped profiles help against one freak day, but 6 days cannot show a difference.
+- Everything is synthetic depth on one stock over one week, so there is no statistical significance.
+
+### POV details they may probe
+
+- **Definition:** participation r = ours / (market + ours). If the tape doesn't include our trades,
+  target = external × r / (1 − r). Say which definition you use; brokers differ.
+- **Own-volume feedback:** on a live tape our fills are printed too. If you count them as market volume, your trades
+  raise your own target, and the target runs away. Subtract your own fills (`--tape-includes-own 1`, tested).
+- **Low volume:** no volume printed means no orders. A minimum child size avoids sending 1-share orders.
+- **Deadline:** pure POV can end unfilled. Here urgency picks the rule: keep the rate (low), raise it for the last
+  30 minutes (medium), or also force a straight line to the parent (high). Measured: 86.7% / 93.8% / 100%.
+- **Look-ahead:** POV uses volume printed so far. With bars stamped at their *opening* time, "09:30" would see the
+  volume of 09:30–09:31; `--bar-stamp close` labels a bar when its contents exist.
+
+### Iceberg: broker-side vs native
+
+- **Native** (an exchange feature, e.g. NSE disclosed quantity): one order. The exchange refreshes the visible
+  part itself, instantly, under the same order id, and each refresh goes to the back of the queue at that price.
+- **Broker-side** (what is built here): our system sends a *new* order after it learns the previous slice
+  filled. That means a new id, a new risk check, and one round trip with nothing displayed. We can change the price
+  on each refresh, but the exchange sees a series of unrelated orders.
+- Rules here: one live slice; replenish only after a *full* fill; amend down uses replace (the engine keeps
+  priority on a quantity decrease); a new limit re-prices (loses priority); cancel at window end.
+- Weakness: identical slice sizes are easy to detect. Real implementations randomise the size and the delay.
+
+### Passive and queue position
+
+- Bar data has no queue. The honest assumption is that **touching never fills**. The resting order fills only
+  when the market trades through its price (`--passive-fill through`), because then every order queued ahead at
+  that price must have been filled. The default `at` rule assumes we are first in the queue, which is optimistic.
+  The two are within 0.6 bp here, but `through` is the one to defend.
+- Re-pricing uses replace; every price change loses time priority. That is the trade-off between chasing the
+  market and keeping your place.
+
+### Look-ahead bias (they like this one)
+
+- Three ways it gets in: using today's data to plan today (VWAP profile from today); using a bar's close at its
+  open time; and benchmarks leaking into decisions.
+- Here: profiles come from whole earlier days, strategies see one tick at a time, benchmarks are computed after
+  the day, and there's a test: change everything after 12:00 and every fill before 12:00 must stay identical (all
+  five algos).
+
+### C++ design points
+
+- **Strategy pattern**: one abstract `Strategy`, five concrete classes, chosen at run time by a factory (`plan_run`)
+  that returns `unique_ptr<Strategy>`. Ownership is explicit: the session owns the strategy, and the pipeline holds
+  a reference.
+- **Optional hooks with no-op defaults** rather than a second class hierarchy: TWAP/VWAP compile and run
+  unchanged. On the hot path they cost one virtual call that returns `false`. A wider interface would
+  have forced every strategy to implement order management.
+- **Narrow capability interface** (`OrderControl`: cancel, replace, look up). The strategy can't reach the OMS,
+  the gateway or risk, so it can't bypass the risk check (replace goes through `check_and_reserve_replace`).
+  `Pipeline` implements it.
+- **Parameter structs** (`ParentOrder`, `PovParams`, ...): plain value types with defaults, validated once in
+  the constructor (fail fast), with no setters on the hot path.
+- **Enums + exhaustive `switch`** (urgency, profile method, algo): with `-Wall` the compiler flags a missing case.
+- **Integer arithmetic** in paise, shares, bps and ppm. POV rounds down, so it never over-participates.
+- **No allocation per tick** in the new strategies: their state is a few integers and the precomputed schedule.
+  `vwap_weights` allocates, but once per day at planning time.

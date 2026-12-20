@@ -59,6 +59,9 @@ constexpr const char* kBookUsage = R"(exchange model:
   --depth-levels N   synthetic levels per side, 0 = none (default 5)
   --depth-bps N      each level holds N/100 % of the bar's volume (default 100 = 1%)
   --depth-min N      minimum shares per synthetic level (default 100)
+  --passive-fill R   when a resting limit order fills (an assumption about the queue ahead):
+                     at: once the opposite touch reaches its price (default, Phase 1 rule)
+                     through: only when the market trades through its price (conservative)
 )";
 
 // Consumes one exchange-model option. Returns false if `key` is not one of them.
@@ -68,6 +71,7 @@ inline bool book_option(const std::string& key, const std::string& val, FillMode
     else if (key == "--depth-levels") b.depth_levels = static_cast<int>(integer(val, key, 0, 1'000));
     else if (key == "--depth-bps") b.depth_bps = integer(val, key, 0, 10'000);
     else if (key == "--depth-min") b.depth_min_qty = integer(val, key, 0, 1'000'000'000);
+    else if (key == "--passive-fill") b.passive_fill = parse_passive_fill(val);
     else return false;
     return true;
 }

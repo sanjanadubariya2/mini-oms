@@ -49,7 +49,7 @@ struct DayPlan {
     std::int32_t                                              date = 0;
     std::uint32_t                                             gen = 0;
     std::array<std::string, kMaxSlots>                        skipped;
-    std::array<std::unique_ptr<ScheduleStrategy>, kMaxSlots>  strategies;
+    std::array<std::unique_ptr<Strategy>, kMaxSlots>  strategies;
     WindowBenchmark                                           bench;  // DayEnd
 };
 
@@ -96,6 +96,9 @@ struct ThreadedSession::Impl {
           glink(tc.queue_capacity, tc.wait, abort),
           results(algos.size()) {
         if (algos.empty() || algos.size() > kMaxSlots) throw std::invalid_argument("1 or 2 algos");
+        for (Algo algo : algos) {  // Phase 7 algos manage their orders from the OMS side: one thread only
+            if (is_phase7(algo)) throw std::invalid_argument(std::string(algo_name(algo)) + " runs with --threads st only");
+        }
         if (tc.lockstep && remote) throw std::invalid_argument("lockstep needs in-process orders");
         bucket_count(cfg.start_sec, cfg.end_sec, cfg.slice_sec);  // validates the window
         glink.oms_bell = &bell_oms;
@@ -391,7 +394,7 @@ struct ThreadedSession::Impl {
     // ================= strategy thread =================
     void run_strategy() {
         LatencyRecorder* r = recorder(kStrategy);
-        std::array<std::unique_ptr<ScheduleStrategy>, kMaxSlots> strat;
+        std::array<std::unique_ptr<Strategy>, kMaxSlots> strat;
         std::array<std::uint64_t, kMaxSlots> slot_gen{}, next_seq{};
         std::array<std::vector<Pending>, kMaxSlots> pending;  // ring per slot, intents the OMS has not seen
         std::array<std::size_t, kMaxSlots> p_head{}, p_size{};

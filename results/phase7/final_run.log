@@ -1,0 +1,16 @@
+load before: 2.18 2.75 2.46 3/956 10511
+RelWithDebInfo: warnings 0; 96% tests passed, 1 tests failed out of 28
+Release: warnings 0; 100% tests passed, 0 tests failed out of 28
+Debug: warnings 0; 100% tests passed, 0 tests failed out of 28
+mini_oms --fill-model touch: 6/6 files match results/baseline/deterministic/SHA256SUMS
+mini_oms --fill-model book: 6/6 files match results/phase1/book/deterministic/SHA256SUMS
+desk st: two runs give identical per-parent results
+desk mt3 lockstep: per-parent results identical to st
+desk mt2 lockstep: per-parent results identical to st
+REGRESSION FAILED
+---- tsan
+/home/psanj/mini_oms_tsan/src/tests/test_hot_path.cpp:34:64: warning: ‘void free(void*)’ called on pointer returned from a mismatched allocation function [-Wmismatched-new-delete]
+/home/psanj/mini_oms_tsan/src/tests/test_hot_path.cpp:34:64: warning: ‘void free(void*)’ called on pointer returned from a mismatched allocation function [-Wmismatched-new-delete]
+/home/psanj/mini_oms_tsan/src/tests/test_hot_path.cpp:34:64: warning: ‘void free(void*)’ called on pointer returned from a mismatched allocation function [-Wmismatched-new-delete]
+load after: 6.05 4.36 3.17 3/926 13347
+FINAL_DONE

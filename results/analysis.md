@@ -522,6 +522,9 @@ instrument; account totals == sum of pairs; gross and open orders at approval wi
   (10k → 36k): more parents act per packet, and the per-instrument state (book, feed state, two parents with their
   OMSs, two risk pairs) no longer stays in cache.
 - With ≥ 10 instruments, 3 shards reach 1.2–1.5M packets/s (1.6–2.2× single-threaded) at 2.9–3.3 cores.
+- Same work in every cell (added 2026-12-20, Phase 7): unpaced sharded runs filled 100% of their parents' quantity
+  (99.99% at 500 instruments, as single-threaded) except one 3-shard 10-instrument run at 89.05%: free-running
+  completion depends on timing (B19), so that run did slightly less work than its single-threaded pair.
 
 **Memory** (RSS, MB): the workload itself is 64 B per update (500,000 updates ≈ 31 MB). After desk set-up:
 35.3 (1 instrument), 36.7 (10), 42.8 (50), 50.3 (100), 110.9 (500). Marginal cost from 100 to 500 instruments:
@@ -573,5 +576,62 @@ Phase 1; desk single-threaded twice identical; sharded lockstep (3 shards yield,
 single-threaded, with 500 ppm loss on. The only edit to existing code is `RiskEngine::reservation_px` made public.
 ThreadSanitizer (`tools/tsan_tests.sh`): no reports in 33 runs, including `test_desk`, `test_account_risk`,
 `test_multi_md` and six sharded desk runs (1-slot rings, loss, binding limits, paced).
+
+### Upgrade Phase 7: execution algorithms, 2026-12-20 (working tree on top of 80026f4)
+
+Machine as in Phase 6 (Ryzen 7 6800H, WSL2, 4 vCPUs, g++ 15.2). Data: RELIANCE 1-minute bars, 7 days
+(2026-12-10 to 12-18); fills from synthetic depth (a model). Parent: buy 5,000 shares 09:30-15:00 IST every day,
+max child 500, 5-minute buckets.
+
+**Comparison** (`tools/phase7_compare.sh`: each algo alone in its own process and book, so they don't compete for
+liquidity; `--bar-stamp close --passive-fill through`, medium urgency, POV 0.05% with 0.15% in the final 30 min,
+VWAP lookback = all earlier days). The 6 days on which VWAP had history. `tools/phase7_summary.py` recomputed
+all 141 algo-days from the fills and the bars CSV: all match. Full table: `results/phase7/summary.md`.
+
+| algo | completion | vs VWAP bp (sd) | vs arrival bp | shortfall incl. unfilled bp | orders / fills | resting | track gap pp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TWAP | 100% | −3.2 (1.9) | −26.1 | −26.1 | 66 / 66 | 0% | 5.1 |
+| VWAP | 100% | −2.7 (4.2) | −25.6 | −25.6 | 66 / 70 | 0% | 7.4 |
+| POV | 93.8% | −1.7 (3.5) | −24.6 | −26.0 | 310 / 310 | 0% | 9.5 |
+| iceberg (display 200) | 61.3% | −21.4 (46.5) | −44.6 | −22.7 | 16 / 19 | 100% | 24.1 |
+| passive | 100% | +1.3 (1.6) | −21.7 | −21.7 | 60 / 63 | 92% | 5.4 |
+
+"Shortfall incl. unfilled" charges unfilled shares at the window's last price (computed by the summary script).
+The stock fell about 5% over the week, so every number vs arrival is dominated by that.
+
+Variants (same days, means):
+- Urgency, POV: low 86.7% complete (−0.4 bp vs VWAP), medium 93.8%, high 100% (−3.5 bp). Iceberg: low 60.7%,
+  high 87.0% (marketable slices; a slice left partly filled rests at its old price, as the rules say). Passive:
+  100% at every urgency; low urgency 100% resting.
+- Fill rule `at` (optimistic) vs `through`: passive +0.7 vs +1.3 bp, iceberg −20.2 vs −21.4 bp, same completion.
+- Passive one tick behind the bid: +0.9 bp. Iceberg display 500: 90.0% complete, −5.8 bp.
+- VWAP profile: sum −2.7 bp / 7.4 pp gap; median −2.7 / 7.3; capped −2.6 / 7.2; lookback 5 −2.8 / 7.2;
+  50% TWAP blend −2.9 / 6.0. The differences are well inside the day-to-day sd (4 bp).
+- Bar stamp open vs close: TWAP −3.3 vs −3.2 bp, VWAP −2.7 vs −2.7 bp (window edges move one minute).
+
+Over two processes (UDP + TCP, exchange `--rate 2000 --passive-fill through --bar-stamp close`, 7 days, one run
+each): passive 100% complete, iceberg 64.0%, POV (0.1%) 100%, every run exit 0. Costs differ from the in-process
+table (more days, timing).
+
+**Hot path.** Paired against `80026f4` (Phase 6), 8 pairs, TWAP + VWAP, RelWithDebInfo, `--latency`
+(`results/phase7/paired/`). Tick-to-trade p50 medians: touch 275 → 256 ns, book 822 → 872 ns; per-pair book
+differences −111 to +91 ns with no consistent sign, p99 lower in the worktree (2,560 → 2,400 ns). The added cost
+is two virtual calls per tick that return false; it does not show above the noise. `bench_book` (3 alternating
+runs each): every operation within the run-to-run spread (run 2 was slow for both builds alike).
+
+Per algo, 5 runs each (`results/phase7/latency.csv`, ns, median [min–max] of the runs' percentiles):
+
+| algo | strategy p50 / p99 | tick-to-trade p50 / p99 | orders |
+|---|---:|---:|---:|
+| TWAP | 40 / 80 | 862 / 1,813 | 462 |
+| VWAP | 30 / 70 | 832 / 1,673 | 396 |
+| POV | 30 / 60 | 882 / 1,643 | 2,132 |
+| iceberg | 30 / 70 | 942 / 4,429 [2,144–7,444] | 121 |
+| passive | 51 / 401 | 852 / 2,846 | 421 |
+
+Passive's strategy stage includes `manage()`: its replace requests go through risk and the gateway inside that stage.
+`test_hot_path`: POV, iceberg and passive (with re-pricing, cancels and crossing) on one book allocate nothing per tick
+once warm.
+
 
 <!-- measurements:end -->

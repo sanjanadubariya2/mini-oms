@@ -50,7 +50,7 @@ struct RecoveryStats {
     std::int64_t  last_reconcile_ns  = 0;  // logged on again -> back to Live
 };
 
-class Pipeline {
+class Pipeline final : public OrderControl {
 public:
     // Orders fill in-process against an ExchangeSim that sees the same ticks.
     Pipeline(Strategy& strategy, RiskLimits limits);
@@ -95,8 +95,9 @@ public:
     // Cancel / replace a live order (Phase 2). False if the OMS refuses (not live, another
     // request already pending, gateway gone) or, for replace, risk rejects the new terms.
     // The answer comes back later as reports.
-    bool cancel(OrderId id);
-    bool replace(OrderId id, Qty new_qty, Price new_px);
+    bool cancel(OrderId id) override;
+    bool replace(OrderId id, Qty new_qty, Price new_px) override;
+    const Order* order(OrderId id) const override { return oms_.find(id); }  // Phase 7, OrderControl
 
     // Not Live: the link is down, reconciling, or failed. Nothing new is sent.
     bool disconnected() const { return phase_ != LinkPhase::Live; }

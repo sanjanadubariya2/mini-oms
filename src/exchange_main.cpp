@@ -46,6 +46,7 @@ constexpr Price kHalfSpread = 5;  // must match mini_oms's file mode for identic
 
 struct Options {
     std::string   data       = "data/RELIANCE_1m.csv";
+    BarStamp      bar_stamp  = BarStamp::Open;
     std::string   host       = "127.0.0.1";
     std::uint16_t port_a     = 30001;
     std::uint16_t port_b     = 0;
@@ -69,6 +70,7 @@ struct Options {
 constexpr const char* kUsage = R"(usage: exchange [options]
 market data:
   --data PATH        bars CSV to replay (default data/RELIANCE_1m.csv)
+  --bar-stamp S      open | close: stamp each bar's tick at its start (default) or its end
   --host IP          where to send (default 127.0.0.1)
   --port-a N         line A port (default 30001)
   --port-b N         line B port, 0 = no line B (default 0)
@@ -104,6 +106,7 @@ std::optional<Options> parse_args(int argc, char** argv) {
 
         if (cli::book_option(key, val, o.fill_model, o.book)) continue;
         if (key == "--data") o.data = val;
+        else if (key == "--bar-stamp") o.bar_stamp = parse_bar_stamp(val);
         else if (key == "--host") o.host = val;
         else if (key == "--port-a") o.port_a = cli::port(val, key);
         else if (key == "--port-b") o.port_b = cli::port(val, key, true);
@@ -178,7 +181,7 @@ int main(int argc, char** argv) {
         if (!opts) return 0;
         const Options& o = *opts;
 
-        const std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), kHalfSpread);
+        const std::vector<Tick> ticks = bars_to_ticks(load_bars_csv(o.data), kHalfSpread, o.bar_stamp);
         if (ticks.empty()) throw std::runtime_error(o.data + " has no data rows");
 
         const auto line = [&](const char* name, std::uint16_t port, double drop, const std::string& group) {

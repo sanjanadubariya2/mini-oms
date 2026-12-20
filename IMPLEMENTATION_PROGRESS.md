@@ -12,7 +12,8 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 4 | Pre-trade risk engine: limits, reservations, kill switch, decision log | **done** | 2026-12-19 |
 | 5 | Optional multithreaded pipeline: SPSC rings, wait policies, lockstep, metrics | **done** | 2026-12-19 |
 | 6 | Multiple instruments, client accounts, simultaneous parents; sharding with central account risk | **done** | 2026-12-20 |
-| 7+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| 7 | POV, iceberg, passive; VWAP profiles; look-ahead guards; strategy comparison | **done** | 2026-12-20 |
+| 8+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -634,6 +635,75 @@ risk thread for all accounts; a strategy re-asks on every update after a risk re
 account limit binds); self-trade prevention per parent session; one trading day; measured on 4 vCPUs with no
 isolated cores. Not production-ready; no exchange behaviour is claimed.
 
+## Phase 7: more execution algorithms (done)
+
+**Problem.** Only TWAP and VWAP existed, both sending market orders on a time schedule. The assignment: POV,
+iceberg and passive limit-order execution; a strategy configuration with window, parent quantity, urgency, max
+child and per-algo parameters; better VWAP profiles; no look-ahead; and a comparison of every strategy on
+completion, cost, slippage, participation, fill count and schedule tracking.
+
+**Assessment of the previous implementation.** Reusable: `Strategy` (one virtual `on_market`), `ScheduleStrategy` and
+`build_schedule`, `Pipeline::cancel` / `replace` (Phase 2, through the OMS and risk), the OMS lifecycle, the shared book.
+Missing: a way for a strategy to manage its working orders (it could only emit new intents and never learned an
+order id); a passive-fill rule that does not treat "the price reached us" as a fill; profile options; any metric
+beyond cost. A known bias (Phase 0): bars are stamped at their opening time.
+
+**Design** ([docs/architecture.md §18](docs/architecture.md))
+- `Strategy` gains optional hooks with no-op defaults (`manages_orders`, `manage(m, OrderControl&)`, `on_sent(id,
+  intent)`). `OrderControl` (cancel, replace, look up), implemented by `Pipeline`, is all a strategy can touch.
+  TWAP/VWAP/periodic are unchanged. The threaded mode refuses Phase 7 algos.
+- `PovStrategy`: target = printed external volume × r / (1 − r), counted from the window start, minus filled +
+  open; own fills off the tape on request; parent limit (IOC); deadline rule by urgency.
+- `IcebergStrategy` (broker-side): one live slice, replenished only when used up or cancelled by the exchange;
+  peg by urgency within the limit; optional re-peg; `amend` (smaller / new limit) and `cancel_all`; window end cancels.
+- `PassiveStrategy`: one resting child sized to the next schedule step, re-priced by replace, market orders for the
+  shortfall beyond a tolerance by urgency, final-window catch-up at medium / high.
+- `vwap_weights`: sum (the old profile, exact), median and capped daily shares, TWAP blend, lookback 0 = all.
+- Exchange: `--passive-fill through` (conservative: trade-through only, no locked book). Loader: `--bar-stamp close`.
+  Both default to the old behaviour.
+- Metrics: `algo_metrics.csv` and a comparison table (completion, costs, participation, orders, fills, resting
+  share, cancel / replace requests, volume-tracking gap); `tools/phase7_summary.py` recomputes them independently
+  and adds shortfall with unfilled shares charged.
+
+**Decisions.**
+- Hooks on `Strategy` rather than a second hierarchy: no change to existing strategies or the threaded mode.
+- The comparison runs each algo alone: in one `--algo all` run the algos share the book and take each other's
+  liquidity (which one is first on a tick is a hash), which would confound the costs.
+- Defaults unchanged (`open` stamps, `at` fill rule, `sum` profile) so every earlier checksum still holds; the
+  comparison uses the honest settings and the README says so.
+- Participation is defined against total volume including ours (stated in the code, output and docs).
+
+**Tests** (28 suites; new `exec_algos`, plus a Phase 7 case in `hot_path`): see architecture.md §12. Covered from
+the assignment: POV targets from external volume only, open orders counted, own fills not raising the target, parent
+limit, max child, low-volume ticks, deadline by urgency; iceberg visible portion only, replenishment after full
+fill only, partial fills, amend and cancel, window end; passive placement, re-pricing, crossing when behind,
+completion, nothing left resting; touching never fills under `through`; VWAP profiles; no look-ahead (afternoon
+changed, every morning fill identical, all five algos); no allocation per tick; threaded mode refuses them.
+
+**Found and fixed.** B17 (latent, the TWAP-vs-VWAP pairing took any non-TWAP algo as VWAP), B18 (a misleading
+partial-fill message) and B19 (a flaky Phase 6 desk test: it required completion in free-running sharded mode, which
+depends on timing; it failed 2 of 20 runs of the committed Phase 6 build too): UPGRADE_ROADMAP.md. The TSAN build
+also stopped on a false-positive `-Wmismatched-new-delete` at the hot-path test's replacement operator pair, now
+silenced at that pair only. Errors of my own while building it: the test set a POV rate above its
+default maximum (the constructor rightly refused); a passive test started behind schedule, so it crossed before
+it could rest; the per-algo latency script wrote its CSV via a relative path after changing directory (lost,
+fixed, re-run); and the first hot-path test let passive fall behind, so it never re-priced in the measured part.
+
+**Test results** (2026-12-20, final): `tools/phase6_regression.sh` → RelWithDebInfo, Release and Debug: 0
+warnings, 28/28 suites; `mini_oms --fill-model touch` 6/6 files match the Phase 0 checksums, `book` 6/6 match
+Phase 1; desk single-threaded repeatable and sharded lockstep identical. `tools/tsan_tests.sh`: 33 runs, no reports.
+`test_desk` after the B19 fix: 0 failures in 40 runs. Two-process runs (UDP + TCP) of passive, iceberg and POV: exit 0.
+
+**Measurements** (results/analysis.md, results/phase7/): see the comparison table there. Headlines: TWAP −3.2 bp vs
+VWAP, VWAP −2.7, POV −1.7 at 93.8% completion, passive +1.3 with 92% filled by resting orders (adverse
+selection), iceberg −21.4 bp but 61% complete (level with the others once the unfilled part is charged). Hot path:
+no measurable change for TWAP/VWAP (paired vs 80026f4).
+
+**Limitations.** One stock, six comparable days, synthetic depth: no ranking is statistically meaningful. No native
+iceberg in the exchange; no slice randomisation; no queue-position model beyond trade-through; POV has no volume
+forecast; single-threaded only; a refused intent is retried every tick. Not production-ready; no exchange
+behaviour is claimed.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
@@ -642,7 +712,8 @@ isolated cores. Not production-ready; no exchange behaviour is claimed.
 - [x] Phase 3 committed (`f3406ac`).
 - [x] Phase 4 committed (`9f17cea`).
 - [x] Phase 5 committed (`5b1159e`).
-- [ ] Commit Phase 6 (left to the user; uncommitted working tree).
+- [x] Phase 6 committed (`80026f4`).
+- [ ] Commit Phase 7 (left to the user; uncommitted working tree).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
 - [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
   full-speed runs ok); B3, B13 and the risk part of P4 fixed in Phase 4.
