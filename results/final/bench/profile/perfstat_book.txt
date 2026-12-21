@@ -1,0 +1,21 @@
+invariants: ok (559 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+invariants: ok (559 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+invariants: ok (559 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+
+ Performance counter stats for '/mnt/c/Desktop/mini_oms/build-release/mini_oms --fill-model book --repeat 40' (3 runs):
+
+            227.08 msec task-clock:u                                                            ( +-  2.23% )
+                 0      context-switches:u                                                    
+                 0      cpu-migrations:u                                                      
+             41177      page-faults:u                                                         
+         463711574      cycles:u                                                                ( +-  1.80% )  (71.85%)
+        1297543701      instructions:u                                                          ( +-  0.98% )  (73.88%)
+         246241868      branches:u                                                              ( +-  2.10% )  (76.69%)
+            468666      branch-misses:u                                                         ( +-  1.89% )  (77.24%)
+          13947690      cache-references:u                                                      ( +-  2.17% )  (76.67%)
+           1978098      cache-misses:u                                                          ( +-  2.57% )  (76.20%)
+         437321738      L1-dcache-loads:u                                                       ( +-  0.79% )  (74.79%)
+           6775332      L1-dcache-load-misses:u                                                 ( +- 11.94% )  (72.69%)
+
+       0.245836915 +- 0.004799086 seconds time elapsed  ( +-  1.95% )
+

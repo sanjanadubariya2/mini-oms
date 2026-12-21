@@ -1,0 +1,38 @@
+data  udp 127.0.0.1:30201,127.0.0.1:30202: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2503 B 2507  duplicates 2389  arrived early 434  lost 0  bad 0  end-of-session received
+      recovery: 8 tick(s) retransmitted (8 request(s), 0 failed), 0 snapshot(s), 0 stale episode(s), recovery max 10.6 ms, ended live
+orders  tcp 127.0.0.1:30203, one session per pipeline, logon + heartbeat 500 ms
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.31    1296.58    1317.60    +28.8 bp   -131.2 bp
+2026-12-11    5000/5000      66    1282.86    1283.36    1282.30     -3.9 bp     +4.4 bp
+2026-12-14    5000/5000      66    1282.76    1283.12    1292.10     -2.8 bp    -72.3 bp
+2026-12-15    5000/5000      69    1276.11    1276.68    1280.20     -4.5 bp    -31.9 bp
+2026-12-16    5000/5000      66    1253.19    1254.32    1270.00     -9.0 bp   -132.4 bp
+2026-12-17    5000/5000      69    1236.78    1236.54    1239.20     +1.9 bp    -19.5 bp
+2026-12-18    5000/5000      66    1254.49    1253.60    1242.00     +7.1 bp   +100.6 bp
+mean                                                                 +2.5 bp    -40.3 bp
+late fills: 81 of 468 orders filled on a later tick than the one they were decided on
+partial fills: 13 of 468 orders ran out of book liquidity; 915 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.43    1283.36    1282.30     +0.5 bp     +8.8 bp
+2026-12-14    5000/5000      66    1282.47    1283.12    1292.10     -5.1 bp    -74.5 bp
+2026-12-15    5000/5000      67    1276.31    1276.68    1280.20     -2.9 bp    -30.4 bp
+2026-12-16    5000/5000      66    1252.57    1254.32    1270.00    -14.0 bp   -137.2 bp
+2026-12-17    5000/5000      70    1237.12    1236.54    1239.20     +4.7 bp    -16.8 bp
+2026-12-18    5000/5000      66    1254.43    1253.60    1242.00     +6.6 bp   +100.1 bp
+mean                                                                 -1.7 bp    -25.0 bp
+late fills: 65 of 401 orders filled on a later tick than the one they were decided on
+partial fills: 19 of 401 orders ran out of book liquidity; 1196 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -1.9 bp   VWAP -1.7 bp
+
+order links  outages 0  reconciled 0  halted 0  status requests 0
+journal      13 file(s) in /home/psanj/final_journals, 2811 records, 222726 bytes (fsync: none)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv

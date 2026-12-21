@@ -156,6 +156,21 @@ void prepare_pipeline(Pipeline& p, const AlgoConfig& c, LatencyRecorder* latency
     p.set_market_stale(market_stale);
 }
 
+std::string day_invariant_failure(const Pipeline& p, const AlgoConfig& c) {
+    std::string why;
+    if (!p.oms().check_invariants(&why)) return "OMS: " + why;
+    const RiskEngine& rk = p.risk();
+    if (!rk.check_invariants(&why)) return "risk: " + why;
+    const OmsStats& st = p.oms().stats();
+    const bool buy = c.side == Side::Buy;
+    if ((buy ? st.bought_qty : st.sold_qty) > c.qty) return "filled more than the parent order";
+    if ((buy ? st.sold_qty : st.bought_qty) != 0) return "traded on the other side of the parent";
+    const RiskLimits& l = rk.limits();
+    if (rk.peak_worst_long() > l.max_long_qty) return "worst-case long exposure went above its limit";
+    if (rk.peak_worst_short() > l.max_short_qty) return "worst-case short exposure went above its limit";
+    return {};
+}
+
 DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t date, Algo algo,
                     const WindowBenchmark& bench, const AlgoConfig& c, DayBook& book,
                     const std::vector<Tick>* day) {
@@ -171,6 +186,11 @@ DayResult close_run(Pipeline* pipeline, const std::string& skipped, std::int32_t
         book.links.reconciliations += rs.reconciliations;
         book.links.status_requests += rs.status_requests;
         if (pipeline->phase() == LinkPhase::Failed) ++book.links.failed;
+        ++book.invariants.checked;
+        const std::string broken = day_invariant_failure(*pipeline, c);
+        if (!broken.empty() && book.invariants.broken++ == 0) {
+            book.invariants.first_failure = std::to_string(date) + " " + algo_slug(algo) + ": " + broken;
+        }
         if (!book.risk_log.empty()) {  // off the hot path: the day is over
             const RiskDecisionLog& log = pipeline->risk().log();
             const std::string label = std::to_string(date) + "_" + algo_slug(algo);

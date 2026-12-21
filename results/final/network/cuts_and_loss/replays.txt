@@ -1,0 +1,39 @@
+journal /home/psanj/final_journals/20261210_twap.journal: ok
+records 198  orders 66  reports 132  good bytes 15460  torn tail 0  resume exec id 132
+rebuilt OMS: orders 66  fills 66  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261211_twap.journal: ok
+records 66  orders 19  reports 46  good bytes 5231  torn tail 0  resume exec id 225
+rebuilt OMS: orders 19  fills 27  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261211_vwap.journal: ok
+records 67  orders 19  reports 47  good bytes 5326  torn tail 0  resume exec id 220
+rebuilt OMS: orders 19  fills 28  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261214_twap.journal: ok
+records 209  orders 67  reports 142  good bytes 16454  torn tail 0  resume exec id 539
+rebuilt OMS: orders 67  fills 74  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261214_vwap.journal: ok
+records 238  orders 66  reports 172  good bytes 19260  torn tail 0  resume exec id 537
+rebuilt OMS: orders 66  fills 106  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261215_twap.journal: ok
+records 86  orders 24  reports 61  good bytes 6876  torn tail 0  resume exec id 664
+rebuilt OMS: orders 24  fills 34  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261215_vwap.journal: ok
+records 87  orders 22  reports 64  good bytes 7073  torn tail 0  resume exec id 662
+rebuilt OMS: orders 22  fills 42  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261216_twap.journal: ok
+records 207  orders 66  reports 141  good bytes 16315  torn tail 0  resume exec id 964
+rebuilt OMS: orders 66  fills 75  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261216_vwap.journal: ok
+records 228  orders 66  reports 162  good bytes 18310  torn tail 0  resume exec id 967
+rebuilt OMS: orders 66  fills 96  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261217_twap.journal: ok
+records 86  orders 26  reports 59  good bytes 6774  torn tail 0  resume exec id 1075
+rebuilt OMS: orders 26  fills 27  bought 1666  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261217_vwap.journal: ok
+records 75  orders 23  reports 51  good bytes 5882  torn tail 0  resume exec id 1077
+rebuilt OMS: orders 23  fills 26  bought 1570  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261218_twap.journal: ok
+records 205  orders 66  reports 139  good bytes 16125  torn tail 0  resume exec id 1371
+rebuilt OMS: orders 66  fills 73  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold
+journal /home/psanj/final_journals/20261218_vwap.journal: ok
+records 221  orders 66  reports 155  good bytes 17645  torn tail 0  resume exec id 1369
+rebuilt OMS: orders 66  fills 89  bought 5000  sold 0  open 0  uncertain 0  anomalies 0  invariants hold

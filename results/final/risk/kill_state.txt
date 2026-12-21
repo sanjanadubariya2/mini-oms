@@ -1,0 +1,4 @@
+mini_oms-risk-state 1
+killed 0
+reason none
+since_ns 0

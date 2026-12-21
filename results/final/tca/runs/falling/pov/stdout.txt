@@ -1,0 +1,26 @@
+invariants: ok (6 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+data  /mnt/c/Desktop/mini_oms/results/final/tca/scenarios/falling.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== POV  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit none, rate 0.00% (final 30 min: 0.30%), min child 1
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to calibrate the POV rate from
+2026-12-11    5000/5000     312    1268.46    1269.37    1278.20     -7.2 bp    -76.2 bp
+2026-12-14    4423/5000     330    1272.16    1276.31    1290.80    -32.5 bp   -144.4 bp
+2026-12-15    5000/5000     302    1273.27    1272.69    1279.70     +4.6 bp    -50.2 bp
+2026-12-16    5000/5000     330    1258.25    1258.40    1270.40     -1.2 bp    -95.6 bp
+2026-12-17    5000/5000     279    1228.50    1227.43    1240.70     +8.7 bp    -98.3 bp
+2026-12-18    5000/5000     320    1239.67    1241.38    1242.30    -13.8 bp    -21.2 bp
+mean                                                                 -6.9 bp    -81.0 bp
+
+== strategy comparison: means over the 6 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+POV           98.1%       4904     -6.9 bp    -81.0 bp    0.055%     312     312       0%     10.2 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 1873  shares 29423 (29423 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_pov.csv, results/algo_metrics.csv, results/orders_pov.csv, results/schedule_pov.csv

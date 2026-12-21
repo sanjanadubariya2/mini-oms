@@ -1,0 +1,18 @@
+data  data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.47    1296.58    1317.60    +30.0 bp   -130.0 bp
+2026-12-11    5000/5000      66    1282.89    1283.36    1282.30     -3.7 bp     +4.6 bp
+2026-12-14    5000/5000      66    1282.83    1283.12    1292.10     -2.3 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.11    1276.68    1280.20     -4.5 bp    -31.9 bp
+2026-12-16    5000/5000      66    1253.66    1254.32    1270.00     -5.3 bp   -128.7 bp
+2026-12-17    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2026-12-18    5000/5000      66    1253.64    1253.60    1242.00     +0.3 bp    +93.7 bp
+mean                                                                 +1.5 bp    -41.4 bp
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume)
+book  trades 462  shares 35000 (35000 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+risk state   /mnt/c/Desktop/mini_oms/results/final/risk/kill_state.txt: kill switch clear
+
+written: results/algo_days.csv, results/fills_twap.csv

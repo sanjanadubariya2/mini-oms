@@ -1,0 +1,26 @@
+invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+data  /mnt/c/Desktop/mini_oms/data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.48    1296.66    1317.60    +29.5 bp   -129.9 bp
+2026-12-11    5000/5000      66    1282.90    1283.34    1279.40     -3.4 bp    +27.4 bp
+2026-12-14    5000/5000      66    1282.86    1283.32    1291.40     -3.6 bp    -66.1 bp
+2026-12-15    5000/5000      66    1276.13    1276.71    1280.00     -4.5 bp    -30.2 bp
+2026-12-16    5000/5000      66    1253.68    1254.39    1270.00     -5.7 bp   -128.5 bp
+2026-12-17    5000/5000      66    1236.02    1236.55    1241.40     -4.3 bp    -43.3 bp
+2026-12-18    5000/5000      66    1253.66    1253.58    1243.40     +0.6 bp    +82.5 bp
+mean                                                                 +1.2 bp    -41.2 bp
+late fills: 462 of 462 orders filled on a later tick than the one they were decided on
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+TWAP         100.0%       5000     +1.2 bp    -41.2 bp    0.054%      66      66       0%      5.6 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 462  shares 35000 (35000 against synthetic depth)  rejects 0  cancels 0  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/algo_metrics.csv, results/orders_twap.csv, results/schedule_twap.csv

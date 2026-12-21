@@ -1,0 +1,41 @@
+data  udp 127.0.0.1:30201,127.0.0.1:30202: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2626 B 2626  duplicates 2625  arrived early 0  lost 0  bad 0  end-of-session received
+      recovery: 0 tick(s) retransmitted (0 request(s), 0 failed), 0 snapshot(s), 0 stale episode(s), recovery max 0.0 ms, ended live
+orders  tcp 127.0.0.1:30203, one session per pipeline, logon + heartbeat 500 ms
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    4318/5000      57    1303.57    1296.58    1317.60    +53.9 bp   -106.5 bp
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end, 45 intents held while the order link was down
+2026-12-11    5000/5000      66    1283.04    1283.36    1282.30     -2.5 bp     +5.8 bp
+2026-12-14    2045/5000      27    1285.12    1283.12    1292.10    +15.6 bp    -54.0 bp
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end, 195 intents held while the order link was down
+2026-12-15    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-16    5000/5000      66    1253.62    1254.32    1270.00     -5.6 bp   -129.0 bp
+2026-12-17    3181/5000      42    1234.42    1236.54    1239.20    -17.1 bp    -38.6 bp
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end, 120 intents held while the order link was down
+2026-12-18    5000/5000      66    1253.62    1253.60    1242.00     +0.2 bp    +93.6 bp
+mean                                                                 +5.7 bp    -37.2 bp
+late fills: 26 of 390 orders filled on a later tick than the one they were decided on
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.74    1283.36    1282.30     +3.0 bp    +11.2 bp
+2026-12-14    1778/5000      27    1285.22    1283.12    1292.10    +16.4 bp    -53.2 bp
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end, 195 intents held while the order link was down
+2026-12-15    5000/5000      66    1276.40    1276.68    1280.20     -2.2 bp    -29.7 bp
+2026-12-16    5000/5000      66    1252.93    1254.32    1270.00    -11.1 bp   -134.4 bp
+2026-12-17    2943/5000      42    1234.91    1236.54    1239.20    -13.2 bp    -34.6 bp
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end, 120 intents held while the order link was down
+2026-12-18    5000/5000      66    1253.42    1253.60    1242.00     -1.4 bp    +91.9 bp
+mean                                                                 -1.4 bp    -24.8 bp
+late fills: 26 of 333 orders filled on a later tick than the one they were decided on
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -2.3 bp   VWAP -1.4 bp
+
+order links  outages 7  reconciled 0  halted 0  status requests 0
+journal      13 file(s) in /home/psanj/final_journals, 2312 records, 182165 bytes (fsync: none)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv

@@ -1,0 +1,14 @@
+bench_spsc: 20000000 messages of 64 bytes, best of 3 rounds, threads on cpus -1,-1 (-1 = not pinned), 4 hardware threads
+
+throughput (capacity 1024, both sides spinning)      Mmsg/s
+  SpscRing, fields on separate cache lines (64)       57.5
+  SpscRing, fields packed together (8)                25.9   (0.45x of padded)
+  mutex + std::deque                                   7.4   (0.13x of padded; n/10 messages)
+
+ping-pong round trip, one message in flight (200000 round trips)   p50 / p99 / max ns
+  SpscRing, spin          201       270     1525583
+  SpscRing, yield         581      1182     2275816
+  SpscRing, block       27132     80367     1354219
+  mutex queue, spin       951      2214      870777
+
+seqlock (48-byte view)   store 7.6 ns   load 2.1 ns   contended load 20.1 ns   retries 0.001 per load   torn reads 0

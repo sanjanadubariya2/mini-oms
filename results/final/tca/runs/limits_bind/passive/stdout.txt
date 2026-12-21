@@ -1,0 +1,35 @@
+invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+data  /mnt/c/Desktop/mini_oms/data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== PASSIVE  BUY 200000 shares/day  09:30-15:00 IST  5-min buckets  max child 3000
+   urgency medium, parent limit none, offset 0 ticks, reprice 2 ticks, final 30 min
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  76223/200000      50    1310.01    1296.66    1317.60   +103.0 bp    -57.6 bp
+            ^ 190 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-11  77263/200000      36    1283.03    1283.34    1279.40     -2.4 bp    +28.4 bp
+            ^ 190 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-14  76253/200000      95    1291.59    1283.32    1291.40    +64.4 bp     +1.5 bp
+            ^ 190 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-15  77683/200000      77    1279.36    1276.71    1280.00    +20.8 bp     -5.0 bp
+            ^ 190 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-16  79267/200000      66    1262.92    1254.39    1270.00    +68.0 bp    -55.7 bp
+            ^ 185 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-17  80878/200000      61    1235.08    1236.55    1241.40    -11.9 bp    -50.9 bp
+            ^ 185 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-18  77394/200000      71    1255.36    1253.58    1243.40    +14.2 bp    +96.2 bp
+            ^ 189 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+mean                                                                +36.6 bp     -6.2 bp
+late fills: 89 of 456 orders filled on a later tick than the one they were decided on
+cancelled: 272 of 456 orders ended cancelled, 377417 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+PASSIVE       38.9%      77852    +36.6 bp     -6.2 bp    0.832%      65     358      47%     20.8 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 2506  shares 544961 (544961 against synthetic depth)  rejects 0  cancels 272  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_passive.csv, results/algo_metrics.csv, results/orders_passive.csv, results/schedule_passive.csv

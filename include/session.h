@@ -101,12 +101,28 @@ struct LinkSummary {
 };
 
 // Per-run bookkeeping that outlives the day's pipelines.
+// Final phase: every pipeline's accounting is checked when its day closes (off the hot path).
+// A failure is a bug, never a market condition: the program reports it and exits non-zero.
+struct InvariantTally {
+    std::uint64_t checked = 0;      // pipeline-days checked
+    std::uint64_t broken  = 0;
+    std::string   first_failure;    // "YYYYMMDD algo: reason" of the first broken one
+};
+
 struct DayBook {
     LinkSummary   links;
     std::string   risk_log;             // CSV the risk decision logs are appended to; empty = off
     std::uint64_t risk_log_rows = 0;
     bool          risk_log_failed = false;
+    InvariantTally invariants;
 };
+
+// The day-end checks on one pipeline. Empty if all hold, else the first that failed:
+// OMS accounting (cum qty / notional == its fills, reservations match states, position ==
+// bought - sold), risk accounting (reservations == the OMS's, parent filled + working <= parent),
+// filled <= the parent order, nothing traded on the other side, and the peak worst-case long /
+// short exposure never above its limit.
+std::string day_invariant_failure(const Pipeline& p, const AlgoConfig& c);
 
 // ---- building blocks, shared by AlgoSession and ThreadedSession (Phase 5) ----------------
 inline constexpr int         kSettleTimeoutMs = 2'000;
@@ -148,6 +164,7 @@ public:
     // and future, until changed.
     void set_market_stale(bool stale);
     const LinkSummary& links() const { return book_.links; }
+    const InvariantTally& invariants() const { return book_.invariants; }
 
     // rx_ns: when the tick was read off the network (mono_ns), 0 if unknown.
     void on_tick(const Tick& t, std::int64_t rx_ns = 0);

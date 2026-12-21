@@ -1,0 +1,7 @@
+ok    trading side exit status 0
+ok    trading side day-end invariants ok
+ok    13 journals rebuilt, invariants hold
+ok    exchange accepted 596 orders == 596 in the journals
+info  exchange refused 0 duplicate client order id(s)
+ok    OMS fills 763 == exchange fills 763
+ok    OMS shares 58236 == exchange participant shares 58236

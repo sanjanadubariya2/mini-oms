@@ -1,0 +1,35 @@
+data  udp 127.0.0.1:30201,127.0.0.1:30202: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2626 B 2625  duplicates 2625  arrived early 0  lost 0  bad 0  end-of-session received
+orders  tcp 127.0.0.1:30203, one session per pipeline, logon + heartbeat 500 ms
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      66    1300.41    1296.58    1317.60    +29.5 bp   -130.5 bp
+2026-12-11    5000/5000      66    1283.01    1283.36    1282.30     -2.7 bp     +5.5 bp
+2026-12-14    5000/5000      66    1282.81    1283.12    1292.10     -2.4 bp    -71.9 bp
+2026-12-15    5000/5000      66    1276.06    1276.68    1280.20     -4.9 bp    -32.3 bp
+2026-12-16    5000/5000      66    1253.70    1254.32    1270.00     -4.9 bp   -128.3 bp
+2026-12-17    5000/5000      66    1236.03    1236.54    1239.20     -4.1 bp    -25.6 bp
+2026-12-18    5000/5000      66    1253.63    1253.60    1242.00     +0.2 bp    +93.6 bp
+mean                                                                 +1.5 bp    -41.4 bp
+late fills: 13 of 462 orders filled on a later tick than the one they were decided on
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.68    1283.36    1282.30     +2.5 bp    +10.8 bp
+2026-12-14    5000/5000      66    1282.54    1283.12    1292.10     -4.5 bp    -74.0 bp
+2026-12-15    5000/5000      66    1276.30    1276.68    1280.20     -3.0 bp    -30.5 bp
+2026-12-16    5000/5000      66    1253.04    1254.32    1270.00    -10.2 bp   -133.5 bp
+2026-12-17    5000/5000      66    1236.49    1236.54    1239.20     -0.4 bp    -21.9 bp
+2026-12-18    5000/5000      66    1253.43    1253.60    1242.00     -1.4 bp    +92.0 bp
+mean                                                                 -2.8 bp    -26.2 bp
+late fills: 12 of 396 orders filled on a later tick than the one they were decided on
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -3.1 bp   VWAP -2.8 bp
+
+order links  outages 0  reconciled 0  halted 0  status requests 0
+journal      13 file(s) in /home/psanj/final_journals, 2574 records, 200772 bytes (fsync: none)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv

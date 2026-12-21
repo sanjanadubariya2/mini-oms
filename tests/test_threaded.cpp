@@ -5,10 +5,12 @@
 #include "check.h"
 #include "matching_engine.h"
 #include "session.h"
+#include "thread_gateway.h"
 #include "threaded_session.h"
 #include "time_util.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -282,6 +284,36 @@ void test_latency_recording() {
 }
 
 // A recorder made for some stages keeps only those; the rest are counted as dropped.
+// B20 (found under load, 1 in 11 to 94 in 150 runs): a gateway slot is reused every day and the
+// gateway thread can lag a day behind. The day-end settle took "the gateway has done as many
+// commands as this pipeline sent" to mean "nothing more can come"; yesterday's count for the
+// same slot could equal today's sent count, so today's settle ended at once and its reports
+// arrived after the slot was closed (all counted late, every order unsettled). The published
+// count now carries its generation: another day's count never matches.
+void test_settle_ignores_another_days_done_count() {
+    std::atomic<bool> abort{false};
+    GatewayLink link(64, WaitPolicy::Spin, abort);
+    Doorbell oms_bell;
+    link.oms_bell = &oms_bell;
+    GatewayPort port(link);
+    port.open_slot(0, 2);  // today's pipeline: generation 2 (no gateway thread: nothing is applied)
+    QueuedGateway q(port, 0, 2, /*remote=*/false);
+    const Tick t{1, 0, 99, 101, 100, 10};
+    for (int i = 0; i < 3; ++i) q.on_market_tick(t);  // today: 3 commands sent
+    using Clock = std::chrono::steady_clock;
+
+    link.done[0].store(done_word(1, 3), std::memory_order_release);  // yesterday's slot also did 3
+    const auto t0 = Clock::now();
+    CHECK(!q.wait_for_reports(40));
+    CHECK(Clock::now() - t0 >= std::chrono::milliseconds(35));  // waited for today's: not "nothing more"
+
+    link.done[0].store(done_word(2, 3), std::memory_order_release);  // today's 3 are done
+    const auto t1 = Clock::now();
+    CHECK(!q.wait_for_reports(2'000));
+    CHECK(Clock::now() - t1 < std::chrono::milliseconds(1'000));  // nothing more can come: at once
+    CHECK(done_word(1, 3) != done_word(2, 3));
+}
+
 void test_stage_mask() {
     LatencyRecorder r(4, stage_bit(Stage::Risk));
     r.record(Stage::Risk, 10);
@@ -301,5 +333,6 @@ int main() {
     test_repeated_start_stop();
     test_latency_recording();
     test_stage_mask();
+    test_settle_ignores_another_days_done_count();
     return check_summary("threaded");
 }

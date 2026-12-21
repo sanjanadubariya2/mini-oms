@@ -554,6 +554,7 @@ StreamInfo stream_ticks(const Options& o, const TickCallback& on_tick, const Pol
 std::string rupees(Price p) { return "Rs " + format_price(p); }
 
 std::string g_latency_samples;  // set from Options in main (report_latency has no Options)
+bool g_invariants_broken = false;  // a day-end accounting check failed: exit status 3
 
 void report_latency(const LatencyRecorder& latency) {
     latency.print(stdout);
@@ -701,6 +702,19 @@ void run_periodic(const Options& o) {
                     rupees(avg_buy).c_str(), rupees(m.vwap()).c_str(), cost_bps(Side::Buy, avg_buy, m.vwap()));
     }
 
+    {  // no parent order in this mode: OMS and risk accounting only
+        std::string why;
+        if (!p.oms().check_invariants(&why)) why = "OMS: " + why;
+        else if (!p.risk().check_invariants(&why)) why = "risk: " + why;
+        else why.clear();
+        if (!why.empty()) {
+            std::printf("INVARIANTS BROKEN: %s\n", why.c_str());
+            g_invariants_broken = true;
+        } else {
+            std::fprintf(stderr, "invariants: ok (OMS, risk)\n");
+        }
+    }
+
     print_engine(engine.get());
     p.oms().write_fills_csv("results/fills.csv");
     std::printf("\nfills written to results/fills.csv\n");
@@ -785,6 +799,18 @@ void report_algo_run(const Options& o, const Session& session, const StreamInfo&
         killed_at_end = probe.killed();
     }
     print_risk_files(o, session.risk_log_rows(), session.risk_log_failed(), killed_at_end);
+    // Stdout stays byte-identical when the checks hold (the regression compares it); a failure
+    // goes to stdout and the exit status.
+    const InvariantTally& inv = session.invariants();
+    if (inv.broken > 0) {
+        std::printf("INVARIANTS BROKEN in %llu of %llu pipeline-day(s); first: %s\n",
+                    static_cast<unsigned long long>(inv.broken), static_cast<unsigned long long>(inv.checked),
+                    inv.first_failure.c_str());
+        g_invariants_broken = true;
+    } else {
+        std::fprintf(stderr, "invariants: ok (%llu pipeline-day(s): OMS, risk, parent qty, peak exposure)\n",
+                     static_cast<unsigned long long>(inv.checked));
+    }
     const std::vector<std::string> written =
         write_algo_results(session.config(), session.algos(), session.all_results(), "results");
     std::printf("\nwritten: ");
@@ -942,5 +968,5 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
     }
-    return 0;
+    return g_invariants_broken ? 3 : 0;
 }

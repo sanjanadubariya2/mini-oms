@@ -1,0 +1,8 @@
+ok    trading side exit status 0
+ok    trading side day-end invariants ok
+ok    13 journals rebuilt, invariants hold
+ok    exchange accepted 642 orders <= 642 sent by the OMS
+info  exchange refused 0 duplicate client order id(s)
+ok    OMS counted 741 fills <= 741 executed by the exchange
+ok    fills the OMS did not hear about (0) are covered by 0 UNCERTAIN order(s)
+ok    OMS shares 48530 <= exchange participant shares 48530

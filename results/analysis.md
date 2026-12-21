@@ -787,4 +787,71 @@ bypass not attempted (future work).
 Reproduce: `bash tools/phase9_profile.sh results/phase9/before`, `bash tools/phase9_experiments.sh`,
 `bash tools/phase9_verify.sh`, `./build-release/bench_hotpath`, `./build-release/bench_recovery`.
 
+### Final phase: integration and validation (2026-12-20/21)
+
+Tree: `6a7d6b1` + the final phase's uncommitted changes (day-end invariant checks, B20 fix, validation tools). Machine
+as in Phase 0: Ryzen 7 6800H, WSL2 Ubuntu (kernel 6.18.33.2), 4 vCPU, g++ 15.2. The laptop was on battery for at least
+part of the session. Everything below is from `results/final/`.
+
+**`tools/final_validation.sh` (all sections): 82 PASS, 0 FAIL, "FINAL VALIDATION OK"** (`results/final/summary.txt`).
+
+| section | result |
+|---|---|
+| regression | 3 builds × 29 suites, 0 warnings, 100% passed; touch 6/6 files == Phase 0 SHA-256, book 6/6 == Phase 1; desk st repeatable, mt3/mt2 lockstep == st |
+| integration | each of the five algos, twice in each fill model: every file identical. Conservative, sell side, limit price, order delay + impact, periodic, repeat ×10 (139 pipeline-days): invariants ok. 34 journals rebuilt: bought 159,400 == filled 159,400 |
+| risk | open-order limit 925 refusals; zero collar 2,310 refusals and 0 filled; loss limit trips the kill switch, which survives a restart (0 filled) and clears only by command; 35,000 filled after the reset |
+| network | 12 two-process scenarios, 5–7 cross-process checks each, 0 failed. `stale_feed`: 1 stale episode (1 recovery request, failed) |
+| concurrency | mt lockstep == st in both models (algo_days and fills); free-running spin / yield / block and paced: invariants ok |
+| desk | 1/10/50/100/500 instruments × st/mt, 0.05% loss: invariants ok. Tight limits: 246,639 of 247,273 decisions refused at account level, 3,551 gaps, 3,470 recoveries, 1 overflow, 17 instruments ended stale, invariants ok |
+| sanitizers | ASan+UBSan: no reports; TSan: no reports |
+| bench | all five Release benchmarks and the 5-run latency profile completed |
+
+**B20 (intermittent `--threads mt` free-running failure): fixed.** On an idle machine, 0 of 300 runs failed. Under
+4 concurrent stress copies on 4 vCPUs, 259 of 600 differed (yield 94 and 96 of 150, block 47, spin 22). Cause: ABA
+on the per-slot done counter across days. After the fix, 0 of 600 under the same load.
+
+**TCA** (`tools/tca.py all --out results/final/tca`): 85 runs + 5 latency runs, reconciliation 141,115 checks, 0
+problems. `tca_days.csv`, `paired_tests.csv` and `tca_summary.md` byte-identical to Phase 8. Python unit tests: 15 OK.
+
+**Release latency** (`results/final/bench/profile`, `mini_oms --latency`, 858 decisions per run, ns):
+
+| | p50 | p99 | max |
+|---|---:|---:|---:|
+| tick-to-trade, touch (5 runs) | 271–301 | 461–581 | 3,046–4,278 |
+| tick-to-trade, book (5 runs) | 751–831 | 1,694–2,655 | 3,687–7,455 |
+| risk check (run 1) | 60 | 150 | 1,293 |
+| order send (run 1) | 121 | 240 | 1,673 |
+
+`perf stat`, book: 464M cycles, 1.30G instructions, 469k branch misses, 0 context switches. `/usr/bin/time`: book
+0.31 s wall, 54.6 MB max RSS; touch 0.08 s, 26.0 MB.
+
+**Two processes, UDP + TCP at 2,000 ticks/s, Release, 5 pairs** (`results/final/bench/net`; measured just before the
+B20 fix, which changes only the multithreaded gateway). poll: tick-to-trade p50 53.8–69.9 µs (median 58.0), p99
+110–208. `--rx-wait spin`: p50 41.0–79.6 µs (median 52.8), p99 100–737. Spin cut the receive stage in every pair (p50
+5.4–6.3 → 1.6–3.9 µs) but lowered tick-to-trade in only 4 of 5 and made p99 worse in 2 of 5. That is a smaller, less
+consistent gain than Phase 9's 52.5 → 26.1 µs: with both processes busy on 4 shared vCPUs, the spinner competes with
+the exchange.
+
+**Component benchmarks** (Release, run from ext4):
+- book: add p50 70 ns, match 161, cancel 220 (p99 110 / 912 / 711).
+- `MatchingEngine::add_order` p50 651 ns; cancel 702; replace 572 (qty down) and 742 (new price).
+- risk: `check_and_reserve` 41.2 ns/op (p50 60, p99 100); sync 14.5 ns/op. One mutex at 1/2/4 threads: 7.85 / 2.68
+  / 3.35 M ops/s. Atomic check-then-act: 27,284 approvals over the limit (the first validation run: 16,684).
+- SPSC: padded 57.5 M msg/s, fields packed 25.9 (0.45×), mutex + deque 7.4 (0.13×). Ping-pong p50 spin 201 ns,
+  yield 581, block 27,132. Seqlock store 7.6 ns, load 2.1.
+- recovery: arbiter 4.6–6.3 ns/packet; TCP retransmit of 1–1,000 ticks p50 92.9–144.1 µs; snapshot 76.7. Journal
+  append p50 210 ns without fsync, 1.07 ms with. Reconnect 74.9 µs; reconcile 1/10/100 UNCERTAIN 83.7 / 165.9 /
+  312.9 µs.
+- hot path, validation run: feed handler 4.8 ns/op, TWAP 9.4, OMS order + ACK + 2 fills 71.3, NewOrder encode +
+  decode 26.7, ExecReport decode 22.7, book refresh on a 0/±1 walk 553 (p50 581). There the recorded-tick rows
+  were skipped (data path, now fixed). Re-run alone with `--data`, on battery: refresh on recorded ticks p50 692 ns,
+  p99 1,453; the walk rows came out ~1.2× slower than in the validation run, so the recorded-tick figure is likely
+  pessimistic.
+
+Run-to-run spread is wide: one book run had p50 762 but p90 1,463, against p90 861–982 in the other four. This is
+a shared, unisolated laptop VM. Compare paired runs, not these tables, across commits.
+
+Reproduce: `bash tools/final_validation.sh` (long; launch it detached), `bash tools/demo.sh`, `python tools/tca.py all --out
+results/final/tca`, `python -m unittest discover -s tests/python`.
+
 <!-- measurements:end -->

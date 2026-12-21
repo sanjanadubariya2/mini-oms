@@ -653,6 +653,7 @@ const std::vector<Algo>& ThreadedSession::algos() const { return impl_->algos; }
 const std::vector<std::vector<DayResult>>& ThreadedSession::all_results() const { return impl_->results; }
 std::size_t ThreadedSession::days() const { return impl_->history.size(); }
 const LinkSummary& ThreadedSession::links() const { return impl_->book.links; }
+const InvariantTally& ThreadedSession::invariants() const { return impl_->book.invariants; }
 std::uint64_t ThreadedSession::risk_log_rows() const { return impl_->book.risk_log_rows; }
 bool ThreadedSession::risk_log_failed() const { return impl_->book.risk_log_failed; }
 std::uint64_t ThreadedSession::ticks() const { return impl_->tick_count; }

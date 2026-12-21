@@ -1,0 +1,21 @@
+invariants: ok (559 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+invariants: ok (559 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+invariants: ok (559 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+
+ Performance counter stats for '/mnt/c/Desktop/mini_oms/build-release/mini_oms --fill-model touch --repeat 40' (3 runs):
+
+             70.02 msec task-clock:u                                                            ( +-  3.90% )
+                 0      context-switches:u                                                    
+                 0      cpu-migrations:u                                                      
+             10732      page-faults:u                                                           ( +-  0.01% )
+         152728606      cycles:u                                                                ( +-  3.13% )  (72.06%)
+         399624799      instructions:u                                                          ( +-  5.80% )  (75.75%)
+          69743304      branches:u                                                              ( +-  0.54% )  (76.08%)
+            179841      branch-misses:u                                                         ( +-  8.46% )  (76.75%)
+           5222872      cache-references:u                                                      ( +-  1.94% )  (78.77%)
+            864645      cache-misses:u                                                          ( +-  6.91% )  (78.84%)
+         109842976      L1-dcache-loads:u                                                       ( +-  3.53% )  (73.09%)
+           3423480      L1-dcache-load-misses:u                                                 ( +-  1.90% )  (68.66%)
+
+       0.088263957 +- 0.002943991 seconds time elapsed  ( +-  3.34% )
+

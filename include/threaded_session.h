@@ -106,6 +106,7 @@ public:
     const std::vector<std::vector<DayResult>>& all_results() const;
     std::size_t days() const;
     const LinkSummary& links() const;
+    const InvariantTally& invariants() const;
     std::uint64_t risk_log_rows() const;
     bool risk_log_failed() const;
     std::uint64_t ticks() const;

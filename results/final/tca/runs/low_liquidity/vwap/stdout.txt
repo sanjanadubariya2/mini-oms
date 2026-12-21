@@ -1,0 +1,27 @@
+invariants: ok (6 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+data  /mnt/c/Desktop/mini_oms/results/final/tca/scenarios/low_liquidity.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   profile sum over all earlier days, cap 200%, 0% TWAP blend
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      78    1283.87    1283.34    1279.40     +4.1 bp    +34.9 bp
+2026-12-14    5000/5000      78    1283.29    1283.32    1291.40     -0.2 bp    -62.8 bp
+2026-12-15    5000/5000      76    1276.76    1276.71    1280.00     +0.4 bp    -25.3 bp
+2026-12-16    5000/5000      80    1253.64    1254.39    1270.00     -6.0 bp   -128.8 bp
+2026-12-17    5000/5000      75    1236.96    1236.55    1241.40     +3.3 bp    -35.8 bp
+2026-12-18    5000/5000      76    1253.85    1253.58    1243.40     +2.2 bp    +84.0 bp
+mean                                                                 +0.6 bp    -22.3 bp
+partial fills: 67 of 463 orders ran out of book liquidity; 2272 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== strategy comparison: means over the 6 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+VWAP         100.0%       5000     +0.6 bp    -22.3 bp    0.380%      77     270       0%      7.4 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(20 sh, 0.30% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 1617  shares 30000 (30000 against synthetic depth)  rejects 0  cancels 67  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_vwap.csv, results/algo_metrics.csv, results/orders_vwap.csv, results/schedule_vwap.csv

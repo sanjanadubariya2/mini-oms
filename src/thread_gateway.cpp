@@ -177,11 +177,12 @@ bool QueuedGateway::wait_for_reports(int timeout_ms) {
     GatewayLink& link = port_.link();
     const std::int64_t deadline = mono_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000;
     for (;;) {
-        // Read `done` before pumping: what it counts was pushed before it was published.
+        // Read `done` before pumping: what it counts was pushed before it was published. It must
+        // be this pipeline's generation: a count left by the slot's previous day never matches.
         const std::uint64_t done = link.done[slot_].load(std::memory_order_acquire);
         port_.pump();
         if (!port_.inbox_empty(slot_)) return true;
-        if (!remote_ && done == sent_) return false;               // in-process: nothing more can come
+        if (!remote_ && done == done_word(gen_, sent_)) return false;  // in-process: nothing more can come
         if (remote_ && link_.state != LinkState::Up) return false;  // like TcpOrderGateway: not while down
         const std::int64_t left = deadline - mono_ns();
         if (left <= 0) return false;
@@ -252,7 +253,7 @@ void GatewayHost::apply(const GatewayCmd& c) {
             last_pending_[s] = 0;
             status_seen_[s] = 0;
             done_[s] = 0;
-            link_.done[s].store(0, std::memory_order_release);
+            link_.done[s].store(done_word(c.gen, 0), std::memory_order_release);
             drain_slot(s);  // the real link state, if it differs from the default
             return;          // Open is not counted in done (sent before the QueuedGateway existed)
         case GatewayCmd::Kind::Close:
@@ -294,7 +295,7 @@ void GatewayHost::apply(const GatewayCmd& c) {
         default: break;
     }
     drain_slot(s);  // in-process: the reports this command caused, now, before the next command
-    link_.done[s].store(++done_[s], std::memory_order_release);
+    link_.done[s].store(done_word(gen_[s], ++done_[s]), std::memory_order_release);
 }
 
 void GatewayHost::run() {

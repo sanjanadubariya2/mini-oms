@@ -1,0 +1,101 @@
+final validation 2026-12-20T19:21:37Z, tree 6a7d6b1 + uncommitted changes
+== regression
+PASS regression (3 builds x ctest, checksums, desk determinism)  (REGRESSION OK)
+    RelWithDebInfo: warnings 0; 100% tests passed, 0 tests failed out of 29
+    Release: warnings 0; 100% tests passed, 0 tests failed out of 29
+    Debug: warnings 0; 100% tests passed, 0 tests failed out of 29
+    mini_oms --fill-model touch: 6/6 files match results/baseline/deterministic/SHA256SUMS
+    mini_oms --fill-model book: 6/6 files match results/phase1/book/deterministic/SHA256SUMS
+    desk st: two runs give identical per-parent results
+    desk mt3 lockstep: per-parent results identical to st
+    desk mt2 lockstep: per-parent results identical to st
+    REGRESSION OK
+== integration
+PASS all_book  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS all_book_again  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS deterministic replay: all five algos, book, two runs  (algo_days_all_book.csv vs algo_days_all_book_again.csv)
+PASS deterministic replay: fills_twap, book  (fills_twap_all_book.csv vs fills_twap_all_book_again.csv)
+PASS deterministic replay: fills_vwap, book  (fills_vwap_all_book.csv vs fills_vwap_all_book_again.csv)
+PASS deterministic replay: fills_pov, book  (fills_pov_all_book.csv vs fills_pov_all_book_again.csv)
+PASS deterministic replay: fills_iceberg, book  (fills_iceberg_all_book.csv vs fills_iceberg_all_book_again.csv)
+PASS deterministic replay: fills_passive, book  (fills_passive_all_book.csv vs fills_passive_all_book_again.csv)
+PASS all_touch  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS all_touch_again  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS deterministic replay: all five algos, touch, two runs  (algo_days_all_touch.csv vs algo_days_all_touch_again.csv)
+PASS deterministic replay: fills_twap, touch  (fills_twap_all_touch.csv vs fills_twap_all_touch_again.csv)
+PASS deterministic replay: fills_vwap, touch  (fills_vwap_all_touch.csv vs fills_vwap_all_touch_again.csv)
+PASS deterministic replay: fills_pov, touch  (fills_pov_all_touch.csv vs fills_pov_all_touch_again.csv)
+PASS deterministic replay: fills_iceberg, touch  (fills_iceberg_all_touch.csv vs fills_iceberg_all_touch_again.csv)
+PASS deterministic replay: fills_passive, touch  (fills_passive_all_touch.csv vs fills_passive_all_touch_again.csv)
+PASS conservative  (exit 0, invariants: ok (33 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS sell_side  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS limit_price  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS order_delay  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS periodic  (exit 0, invariants: ok (OMS, risk))
+PASS repeat10  (exit 0, invariants: ok (139 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS journal  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS journal replay rebuilds every pipeline  (34 journals, invariants hold in 34, rebuilt bought 159400 == algo_days filled 159400)
+== risk
+PASS open_order_limit  (exit 0, invariants: ok (34 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS open-order limit refuses orders (counted and reported)  (925 refusals)
+PASS zero_collar  (exit 0, invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS price collar refuses every order outside it  (filled 0, 2310 refusals)
+PASS kill_trip  (exit 0, invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS loss limit trips the kill switch and persists it  (risk state   /mnt/c/Desktop/mini_oms/results/final/risk/kill_state.txt: kill switch TRIPPED)
+PASS kill_persists  (exit 0, invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS a tripped kill switch survives a restart (no fills)  (filled 0)
+PASS kill switch reset needs an explicit command  (kill switch  /mnt/c/Desktop/mini_oms/results/final/risk/kill_state.txt: was TRIPPED, now clear)
+PASS kill_after_reset  (exit 0, invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS trading resumes after the reset  (filled 35000)
+== network
+PASS network clean_book  (6 checks ok, 0 failed)
+PASS network clean_touch  (5 checks ok, 0 failed)
+PASS network loss_both_lines  (6 checks ok, 0 failed)
+PASS network loss_no_recovery  (6 checks ok, 0 failed)
+PASS network cuts_and_loss  (6 checks ok, 0 failed)
+PASS network cuts_keep_orders  (6 checks ok, 0 failed)
+PASS network cuts_touch  (5 checks ok, 0 failed)
+PASS network multicast  (6 checks ok, 0 failed)
+PASS network snapshot_fallback  (6 checks ok, 0 failed)
+PASS network stale_feed  (6 checks ok, 0 failed)
+PASS unrepairable gaps mark the feed stale  (1 stale episode(s): recovery: 0 tick(s) retransmitted (1 request(s), 1 failed), 0 snapshot(s), 1 stale episode(s), recovery max 0.0 ms, ended stale)
+PASS network threads_mt  (6 checks ok, 0 failed)
+PASS network anonymous_cuts  (7 checks ok, 0 failed)
+== concurrency
+PASS st_book  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt_lockstep_book  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt lockstep == st (book): algo_days  (algo_days_st_book.csv vs algo_days_mt_lockstep_book.csv)
+PASS mt lockstep == st (book): fills_twap  (fills_twap_st_book.csv vs fills_twap_mt_lockstep_book.csv)
+PASS mt lockstep == st (book): fills_vwap  (fills_vwap_st_book.csv vs fills_vwap_mt_lockstep_book.csv)
+PASS st_touch  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt_lockstep_touch  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt lockstep == st (touch): algo_days  (algo_days_st_touch.csv vs algo_days_mt_lockstep_touch.csv)
+PASS mt lockstep == st (touch): fills_twap  (fills_twap_st_touch.csv vs fills_twap_mt_lockstep_touch.csv)
+PASS mt lockstep == st (touch): fills_vwap  (fills_vwap_st_touch.csv vs fills_vwap_mt_lockstep_touch.csv)
+PASS mt_free_spin  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt_free_yield  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt_free_block  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+PASS mt_paced  (exit 0, invariants: ok (13 pipeline-day(s): OMS, risk, parent qty, peak exposure))
+== desk
+PASS desk 1 symbols st, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 1 symbols mt, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 10 symbols st, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 10 symbols mt, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 50 symbols st, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 50 symbols mt, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 100 symbols st, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 100 symbols mt, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 500 symbols st, 0.05% loss  (exit 0, invariants: ok)
+PASS desk 500 symbols mt, 0.05% loss  (exit 0, invariants: ok)
+PASS desk tight account limits, 2% loss, tiny recovery buffer  (exit 0)
+== sanitizers
+PASS AddressSanitizer + UndefinedBehaviorSanitizer (all suites + program runs)  (ASAN/UBSAN: no reports)
+PASS ThreadSanitizer (threaded suites + mt program runs)  (TSAN: no reports)
+== bench
+PASS bench bench_book (Release)
+PASS bench bench_risk (Release)
+PASS bench bench_spsc (Release)
+PASS bench bench_hotpath (Release)
+PASS bench bench_recovery (Release)
+PASS latency profile (Release, 5 runs per fill model)
+FINAL VALIDATION OK

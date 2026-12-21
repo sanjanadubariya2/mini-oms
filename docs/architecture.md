@@ -1,6 +1,9 @@
 # mini_oms architecture
 
-Phase 0 audit baseline (commit `21df30e`), updated for upgrade Phase 1 (shared limit order book). This is a **local simulator**: it replays
+Phase 0 audit baseline (commit `21df30e`), updated through every upgrade phase and the final integration phase (§21).
+Topic guides: [order_lifecycle](order_lifecycle.md), [network_protocol](network_protocol.md),
+[risk_management](risk_management.md), [concurrency](concurrency.md), [execution_algorithms](execution_algorithms.md),
+[PERFORMANCE](PERFORMANCE.md), [INTERVIEW_PREP](INTERVIEW_PREP.md). This is a **local simulator**: it replays
 historical 1-minute bars, and the "exchange" is a program in this repository. Nothing here
 connects to a real market, and no behaviour below should be read as how NSE/BSE actually work
 unless it says so.
@@ -395,9 +398,9 @@ Allocations that remain, all off the measured steady state:
 ## 11. Build
 
 CMake ≥ 3.16, C++17 (`CMAKE_CXX_EXTENSIONS OFF`). All sources build into one static library `oms_core`; the two
-programs (`desk`, Phase 6, is a third), 29 test executables, `bench_book`, `bench_recovery`, `bench_risk` and `bench_spsc` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
+programs (`desk`, Phase 6, is a third), 29 test executables, `bench_book`, `bench_recovery`, `bench_risk`, `bench_spsc` and `bench_hotpath` link it (and `Threads::Threads`). Default build type is `RelWithDebInfo` (`-O2 -g -DNDEBUG`). Warnings:
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` (not `-Werror`). `-DOMS_TSAN=ON` builds
-everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `tools/tsan_tests.sh`, Phase 5); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
+everything with ThreadSanitizer (Phase 4; `-Wno-tsan`, see §16; run it with `tools/tsan_tests.sh`, Phase 5); `-DOMS_ASAN=ON` builds it with AddressSanitizer + UndefinedBehaviorSanitizer (Phase 9, `tools/asan_tests.sh`; the two cannot be combined); there are no coverage, LTO or `-march` options. Benchmarks: the `--latency` runs (`tools/run_baseline.sh`) and
 `bench_book` (order book micro-benchmarks, Phase 1).
 
 ## 12. Tests (ctest, no framework: `tests/check.h`)
@@ -1149,3 +1152,47 @@ Profiling, investigations and every measurement: [PERFORMANCE.md](PERFORMANCE.md
 Not changed, with the measurement that decided it: the order book's level handling (level reuse was slower on the
 recorded ticks), the UDP read loop (`recvmmsg` did not move the stage), `OrderBook::match`'s signature, compiler
 flags, CPU affinity, `poll()` (2–4 descriptors).
+
+## 21. Final integration and validation
+
+What the final phase added to the code, and how every phase is now checked together.
+
+**Day-end invariants in the programs.** Until now the OMS and risk invariant checkers ran only in the tests and
+the desk. `close_run` (`session.cpp`, shared by the single-threaded and threaded sessions) now calls
+`day_invariant_failure(pipeline, config)` when each pipeline's day closes, after `settle()`:
+
+1. `OMS::check_invariants` (fills ↔ orders ↔ reservations ↔ position, §5);
+2. `RiskEngine::check_invariants` (reservations ↔ exposure, parent filled + working ≤ parent, §15);
+3. filled ≤ the parent quantity, and nothing traded on the other side;
+4. peak worst-case long and short exposure (`peak_worst_long/short`, recorded at every change) ≤ their limits.
+
+It is O(orders + fills) once per pipeline-day, off the hot path. The result is tallied in `DayBook::invariants`.
+`--algo periodic` checks 1 and 2 (it has no parent). Output contract: when everything holds, **stdout is
+unchanged** (the regression compares stdout byte for byte) and `invariants: ok (N pipeline-day(s) ...)` goes to
+stderr. A failure prints `INVARIANTS BROKEN in k of N pipeline-day(s); first: <date algo: reason>` on stdout, and
+`mini_oms` exits with status **3**. Peak gross exposure is not asserted: it is marked at the last price, so a price
+move can raise it without any decision, and the pre-trade check is the documented control.
+
+**Cross-process reconciliation** (`tools/check_two_process.py`, standard library only). For a two-process run with
+`--journal`, the exchange's own totals (orders accepted, fills executed, participant shares) must equal the sum over
+the OMS states rebuilt from every journal. That shows no order was accepted twice and no fill was counted twice or
+lost. For the anonymous protocol, which cannot reconcile, the OMS may know *less* than the exchange, never more, and
+any gap must be covered by orders it reports UNCERTAIN.
+
+**`tools/final_validation.sh`** runs, in sequence (each check one PASS / FAIL line in `results/final/summary.txt`,
+exit 1 on any failure):
+
+| section | what |
+|---|---|
+| regression | three build types × every ctest suite, Phase 0 / Phase 1 byte-for-byte outputs, desk determinism (`phase6_regression.sh`) |
+| integration | all five algos in both fill models, each run twice and compared file by file; conservative fill rules, sell side, a parent limit, order delay + impact, periodic, a 70-day repeat; journal replay of every pipeline == the run |
+| risk | binding open-order limit, zero collar, loss kill switch tripped, persisted across a restart, reset by command, trading resumed |
+| network | 12 two-process scenarios (loss, cuts, resting orders across cuts, multicast, snapshot fallback, stale feed, threads, anonymous), each reconciled across processes |
+| concurrency | lockstep == single-threaded (both models); free-running spin / yield / block with 64-slot rings; paced |
+| desk | 1 to 500 instruments single-threaded and sharded with loss; tight account limits with 2% loss and a 16-update recovery buffer |
+| sanitizers | ASan + UBSan, TSan (`asan_tests.sh`, `tsan_tests.sh`) |
+| bench | Release component benchmarks and the end-to-end latency profile (`phase9_profile.sh`) |
+
+The TCA backtests (`python tools/tca.py all --out results/final/tca`) need pandas and run from Windows or any
+Python environment with `requirements.txt` installed; they reconcile every metric against the C++ logs.
+`tools/demo.sh` is the short version for a first look: build, tests, and four demonstrations.

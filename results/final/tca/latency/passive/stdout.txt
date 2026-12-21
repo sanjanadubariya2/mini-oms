@@ -1,0 +1,39 @@
+invariants: ok (7 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+data  /mnt/c/Desktop/mini_oms/data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== PASSIVE  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit none, offset 0 ticks, reprice 2 ticks, final 30 min
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      61    1301.58    1296.66    1317.60    +37.9 bp   -121.6 bp
+2026-12-11    5000/5000      60    1283.47    1283.34    1279.40     +1.0 bp    +31.8 bp
+2026-12-14    5000/5000      61    1283.27    1283.32    1291.40     -0.4 bp    -63.0 bp
+2026-12-15    5000/5000      61    1276.73    1276.71    1280.00     +0.2 bp    -25.5 bp
+2026-12-16    5000/5000      60    1254.43    1254.39    1270.00     +0.3 bp   -122.6 bp
+2026-12-17    5000/5000      61    1236.88    1236.55    1241.40     +2.7 bp    -36.4 bp
+2026-12-18    5000/5000      60    1253.89    1253.58    1243.40     +2.5 bp    +84.4 bp
+mean                                                                 +6.3 bp    -36.1 bp
+late fills: 414 of 424 orders filled on a later tick than the one they were decided on
+cancelled: 2 of 424 orders ended cancelled, 152 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== strategy comparison: means over the 7 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+PASSIVE      100.0%       5000     +6.3 bp    -36.1 bp    0.054%      61      63      92%      6.0 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill only when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 441  shares 35000 (35000 against synthetic depth)  rejects 0  cancels 2  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_passive.csv, results/algo_metrics.csv, results/orders_passive.csv, results/schedule_passive.csv
+
+== latency in nanoseconds (one clock read costs ~40 ns)
+stage                       count       p50       p90       p95       p99     p99.9        max
+feed handler                 2625        40        41        50        50       130        240
+strategy                     2625        90       351       380       501      1653       2244
+risk check                    424       110       130       171       431      1573       1573
+order send                    424       230       491       642      1243     25480      25480
+tick-to-trade                 424      1693      1994      2485      4038     53304      53304
+order round trip              424       271       541       751      1543     25791      25791
+written: results/latency.csv
+written: results/latency_samples.csv

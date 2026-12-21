@@ -1,0 +1,42 @@
+data  udp 127.0.0.1:30201,127.0.0.1:30202: 2526 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+feed  packets A 2132 B 2132  duplicates 1732  arrived early 2526  lost 99  bad 0  end-of-session received
+      recovery: 0 tick(s) retransmitted (1 request(s), 1 failed), 0 snapshot(s), 1 stale episode(s), recovery max 0.0 ms, ended stale
+orders  tcp 127.0.0.1:30203, one session per pipeline, logon + heartbeat 500 ms
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10       0/5000       0          -    1296.65    1317.60    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-11       0/5000       0          -    1283.29    1282.30    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-14       0/5000       0          -    1283.10    1292.10    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-15       0/5000       0          -    1276.69    1280.20    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-16       0/5000       0          -    1254.25    1270.00    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-17       0/5000       0          -    1236.60    1239.20    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-18       0/5000       0          -    1253.49    1242.00    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11       0/5000       0          -    1283.29    1282.30    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-14       0/5000       0          -    1283.10    1292.10    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-15       0/5000       0          -    1276.69    1280.20    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-16       0/5000       0          -    1254.25    1270.00    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-17       0/5000       0          -    1236.60    1239.20    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+2026-12-18       0/5000       0          -    1253.49    1242.00    no fills    no fills
+            ^ 0 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end; left out of the mean
+
+order links  outages 0  reconciled 0  halted 0  status requests 0
+journal      13 file(s) in /home/psanj/final_journals, 0 records, 0 bytes (fsync: none)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv

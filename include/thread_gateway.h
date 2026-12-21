@@ -75,8 +75,17 @@ struct GatewayLink {
     std::atomic<bool>&     abort;
     // Commands the gateway thread has finished for each slot, published after the events they
     // caused were pushed: done == sent and an empty inbox means nothing more is coming.
+    // Each value carries its slot generation (done_word): a slot is reused every day, and the
+    // gateway thread can lag a day behind, so a bare count from yesterday's pipeline could
+    // equal today's sent count and end today's settle early (B20).
     std::array<std::atomic<std::uint64_t>, kMaxSlots> done{};
 };
+
+// The published form of link.done: generation in the high 32 bits, commands done in the low 32
+// (at most 2^32 - 1 commands per slot per day; a day here is a few thousand).
+inline constexpr std::uint64_t done_word(std::uint32_t gen, std::uint64_t count) {
+    return (static_cast<std::uint64_t>(gen) << 32) | (count & 0xffff'ffffu);
+}
 
 // ---- OMS side ---------------------------------------------------------------------------
 

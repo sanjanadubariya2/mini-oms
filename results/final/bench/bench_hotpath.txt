@@ -1,0 +1,14 @@
+bench_hotpath: n = 200000, seed 1
+
+| operation                                            |      ops |    ns/op |    p50 |     p99 |   p99.9 |       max |
+|---|---:|---:|---:|---:|---:|---:|
+| MatchingEngine::on_tick (refresh 5+5), walk 0/+-1    |   200000 |    725.2 |    691 |    1413 |   10691 |    249558 |
+| MatchingEngine::on_tick, walk 0/+-1, +100 resting    |   200000 |    720.1 |    692 |    1503 |   24037 |  14190205 |
+| MatchingEngine::on_tick (refresh 5+5), recorded ticks |   200000 |    797.6 |    692 |    1453 |   14018 |   1734925 |
+| MatchingEngine::on_tick, recorded ticks, +100 resting |   200000 |   1042.9 |    702 |    1463 |   20401 |    243668 |
+| encode + decode NewOrder (31 B)                      |   200000 |     34.4 |     60 |      71 |     110 |     46036 |
+| StreamDecoder next + decode ExecReport (86 B, MSS feed) |   200000 |     27.8 |     41 |     210 |     461 |     39779 |
+| make_tick_packet + decode_md (48 B)                  |   200000 |     22.2 |     50 |      61 |     210 |     41643 |
+| FeedHandler::on_tick                                 |   200000 |      7.7 |     30 |      41 |      70 |     21452 |
+| ScheduleStrategy::on_market (TWAP, 66 steps)         |   200000 |     10.8 |     40 |      50 |      80 |     23316 |
+| OMS: new order + ACK + 2 fills (per order)           |    50000 |     89.4 |    120 |     161 |     451 |     18537 |

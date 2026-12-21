@@ -1,0 +1,1 @@
+kill switch  /mnt/c/Desktop/mini_oms/results/final/risk/kill_state.txt: was TRIPPED, now clear

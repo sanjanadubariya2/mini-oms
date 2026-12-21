@@ -1,0 +1,86 @@
+data  data/RELIANCE_1m.csv: 2625 ticks over 7 day(s), 2026-12-10 to 2026-12-18
+
+== TWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      67    1300.48    1296.58    1317.60    +30.1 bp   -129.9 bp
+2026-12-11    5000/5000      66    1282.90    1283.36    1282.30     -3.6 bp     +4.7 bp
+2026-12-14    5000/5000      66    1282.84    1283.12    1292.10     -2.2 bp    -71.7 bp
+2026-12-15    5000/5000      66    1276.12    1276.68    1280.20     -4.4 bp    -31.9 bp
+2026-12-16    5000/5000      66    1253.67    1254.32    1270.00     -5.2 bp   -128.6 bp
+2026-12-17    5000/5000      66    1236.02    1236.54    1239.20     -4.2 bp    -25.7 bp
+2026-12-18    5000/5000      66    1253.65    1253.60    1242.00     +0.4 bp    +93.8 bp
+mean                                                                 +1.6 bp    -41.3 bp
+partial fills: 1 of 463 orders ran out of book liquidity; 31 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== VWAP  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10  skipped: no earlier days to build a volume profile from
+2026-12-11    5000/5000      66    1283.55    1283.36    1282.30     +1.5 bp     +9.7 bp
+2026-12-14    5000/5000      67    1282.59    1283.12    1292.10     -4.1 bp    -73.6 bp
+2026-12-15    5000/5000      66    1276.39    1276.68    1280.20     -2.3 bp    -29.8 bp
+2026-12-16    5000/5000      66    1253.02    1254.32    1270.00    -10.4 bp   -133.7 bp
+2026-12-17    5000/5000      66    1236.49    1236.54    1239.20     -0.4 bp    -21.9 bp
+2026-12-18    5000/5000      66    1253.46    1253.60    1242.00     -1.1 bp    +92.3 bp
+mean                                                                 -2.8 bp    -26.2 bp
+partial fills: 1 of 397 orders ran out of book liquidity; 66 shares cancelled (IOC remainder) and re-sent later by the schedule
+
+== POV  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit 1300.00, rate 0.10% (final 30 min: 0.30%), min child 1
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      12    1299.50    1296.58    1317.60    +22.5 bp   -137.4 bp
+2026-12-11    5000/5000     146    1282.47    1283.36    1282.30     -6.9 bp     +1.3 bp
+2026-12-14    5000/5000     304    1283.57    1283.12    1292.10     +3.5 bp    -66.0 bp
+2026-12-15    5000/5000     225    1275.46    1276.68    1280.20     -9.6 bp    -37.0 bp
+2026-12-16    5000/5000     160    1257.88    1254.32    1270.00    +28.4 bp    -95.4 bp
+2026-12-17    5000/5000      24    1239.10    1236.54    1239.20    +20.7 bp     -0.8 bp
+            ^ 170 risk rejects, 0 OMS anomalies, 0 orders unanswered at day end
+2026-12-18    5000/5000     165    1252.90    1253.60    1242.00     -5.6 bp    +87.8 bp
+mean                                                                 +7.6 bp    -35.4 bp
+cancelled: 5 of 1036 orders ended cancelled, 741 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== ICEBERG  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit 1300.00, display 200, re-peg 0 ticks (broker-side replenishment, not a native iceberg)
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      25    1292.27    1296.58    1317.60    -33.2 bp   -192.2 bp
+2026-12-11    3400/5000      18    1278.43    1283.36    1282.30    -38.4 bp    -30.2 bp
+2026-12-14    5000/5000      25    1285.52    1283.12    1292.10    +18.7 bp    -50.9 bp
+2026-12-15    2600/5000      14    1275.82    1276.68    1280.20     -6.7 bp    -34.2 bp
+2026-12-16    5000/5000      25    1259.73    1254.32    1270.00    +43.1 bp    -80.9 bp
+2026-12-17    2800/5000      15    1233.14    1236.54    1239.20    -27.5 bp    -48.9 bp
+2026-12-18     600/5000       4    1241.22    1253.60    1242.00    -98.8 bp     -6.3 bp
+mean                                                                -20.4 bp    -63.4 bp
+late fills: 122 of 126 orders filled on a later tick than the one they were decided on
+cancelled: 4 of 126 orders ended cancelled, 800 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== PASSIVE  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit 1300.00, offset 0 ticks, reprice 2 ticks, final 30 min
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2026-12-10    5000/5000      27    1296.29    1296.58    1317.60     -2.2 bp   -161.7 bp
+2026-12-11    5000/5000      60    1283.56    1283.36    1282.30     +1.6 bp     +9.8 bp
+2026-12-14    5000/5000      61    1283.24    1283.12    1292.10     +0.9 bp    -68.6 bp
+2026-12-15    5000/5000      61    1276.63    1276.68    1280.20     -0.4 bp    -27.9 bp
+2026-12-16    5000/5000      61    1254.38    1254.32    1270.00     +0.5 bp   -123.0 bp
+2026-12-17    5000/5000      61    1236.76    1236.54    1239.20     +1.8 bp    -19.7 bp
+2026-12-18    5000/5000      61    1253.92    1253.60    1242.00     +2.6 bp    +96.0 bp
+mean                                                                 +0.7 bp    -42.2 bp
+late fills: 375 of 392 orders filled on a later tick than the one they were decided on
+cancelled: 4 of 392 orders ended cancelled, 931 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== TWAP vs VWAP on the 6 day(s) both ran (cost vs market VWAP, lower is better)
+TWAP -3.2 bp   VWAP -2.8 bp
+
+== strategy comparison: means over the 6 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+TWAP         100.0%       5000     -3.2 bp    -26.6 bp    0.057%      66      75       0%      5.1 pp
+VWAP         100.0%       5000     -2.8 bp    -26.2 bp    0.057%      66      89       0%      7.0 pp
+POV          100.0%       5000     +5.1 bp    -18.4 bp    0.057%     171     177       0%     19.6 pp
+ICEBERG       64.7%       3233    -18.3 bp    -41.9 bp    0.039%      17      21     100%     24.8 pp
+PASSIVE      100.0%       5000     +1.2 bp    -22.2 bp    0.057%      61      62      92%      5.3 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume)
+book  trades 2714  shares 159400 (159400 against synthetic depth)  rejects 0  cancels 15  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_twap.csv, results/fills_vwap.csv, results/fills_pov.csv, results/fills_iceberg.csv, results/fills_passive.csv, results/algo_metrics.csv, results/orders_twap.csv, results/schedule_twap.csv, results/orders_vwap.csv, results/schedule_vwap.csv, results/orders_pov.csv, results/schedule_pov.csv, results/orders_iceberg.csv, results/schedule_iceberg.csv, results/orders_passive.csv, results/schedule_passive.csv

@@ -15,7 +15,8 @@ process; it never connects to a real market. One phase at a time, and each phase
 | 7 | POV, iceberg, passive; VWAP profiles; look-ahead guards; strategy comparison | **done** | 2026-12-20 |
 | 8 | Transaction cost analysis: models, scenarios, walk-forward, paired statistics, reconciliation, charts | **done** | 2026-12-20 |
 | 9 | Performance engineering: profiles, investigations, mapped journal, spin options, ASan+UBSan build | **done** | 2026-12-20 |
-| 9+ | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
+| final | Integration, validation and documentation: day-end invariants, cross-process reconciliation, full validation, B20 fixed, topic docs, interview guide | **done** | 2026-12-21 |
+| later | proposed, see [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) | not assigned | – |
 
 ## Phase 0: audit and verified baseline (done)
 
@@ -838,6 +839,62 @@ kernel perf samples, frequency throttling during the final run (pairing cancels 
 NIC and kernel-bypass effects cannot be measured. DPDK / Onload / AF_XDP: future work, not attempted. Not
 production-ready.
 
+## Final phase: integration, validation and documentation (done)
+
+**Problem.** Ten phases each verified themselves. The question now is whether they work *together*, and whether the
+system's invariants hold end to end, not only inside unit tests: across processes, failures, threads and many
+instruments. The documentation also has to be complete and honest enough to present.
+
+**Assessment.** The OMS, risk engine and desk had invariant checkers, but a normal `mini_oms` run never called
+them, only the tests and the desk did. So a two-process failure-injection run could not show its accounting held.
+There was no check across the process boundary that the exchange and the OMS agree. The regression scripts were per
+phase. B20, an intermittent `--threads mt` failure, was still open. The README's headline numbers were from Phase 0
+and Phase 1, and the README said the strategies only send market orders, which stopped being true in Phase 7.
+
+**Design and implementation.**
+- `day_invariant_failure` (`session.cpp`), called by `close_run` for every pipeline-day in both session types:
+  OMS invariants, risk invariants, filled ≤ parent, nothing on the other side, peak worst-case long and short ≤
+  limits. Tallied in `DayBook::invariants`. Stdout is unchanged when everything holds (the byte-for-byte regression
+  compares it), and `invariants: ok (N pipeline-day(s) ...)` goes to stderr. A failure prints
+  `INVARIANTS BROKEN ...` on stdout and exits with status 3. `--algo periodic` checks OMS and risk. Peak gross is
+  not asserted (it is marked at the last price, so a price move can raise it without a decision).
+- `tools/check_two_process.py`: the exchange's accepted orders, executed fills and participant shares must equal the
+  sum over the OMS states rebuilt from every journal. For the anonymous protocol the OMS may know less, never
+  more, and the gap must be covered by UNCERTAIN orders.
+- `tools/final_validation.sh`: regression, integration, risk, network (12 scenarios), concurrency, desk, sanitizers,
+  bench. One PASS/FAIL line per check in `results/final/summary.txt`, exit 1 on any failure. `tools/demo.sh`: build,
+  tests, four demonstrations.
+- **B20 fixed** (`thread_gateway.h/.cpp`). Reproduced under load: 4 stress copies on 4 vCPUs gave 259 of 600 runs
+  differing, against 0 of 300 idle. Instrumented: every lost event was a report for a slot already closed with the
+  matching generation. Cause: an ABA problem. The day-end settle treated `link.done[slot] == sent_` as "nothing
+  more can come", but `done` is per slot, reused daily, and reset only when the gateway thread applies the next
+  Open. A gateway lagging a day still showed yesterday's final count, which equals today's sent count on identical
+  days. Fix: `done_word(gen, count)` publishes the generation with the count. After the fix: 0 of 600 under the same
+  load. New test `settle_ignores_another_days_done_count` fails against the old comparison.
+- Docs: new `docs/order_lifecycle.md`, `network_protocol.md`, `risk_management.md`, `concurrency.md`,
+  `execution_algorithms.md`, `INTERVIEW_PREP.md` (pitch, walkthrough, tick-to-trade trace, order story, 66
+  questions, failure table, resume bullets). README rewritten. `architecture.md` §21. Roadmap row and B20 entry.
+
+**Found and fixed while building the validation** (in the new scripts, before any result was used):
+- The pass/fail flag was set inside a function piped to `tee` (a subshell), so a run with FAILs printed OK.
+- Two checks read a CSV column that does not exist (`filled`; the column is `filled_qty`), so one of them passed
+  vacuously.
+- The first "tight limits" scenario never bound (every order fills at once; bars are 60 s of market time apart).
+- The benchmarks ran from `/tmp`, which is tmpfs here, so the journal's fsync was free. They now run from ext4.
+- Running from the ext4 work directory, `bench_hotpath` could not find the recorded ticks and skipped those rows. It
+  is now given `--data` with an absolute path.
+- `tools/tca.py --out` worked only two levels below the repo root (the generated `runs.sh` hard-coded `../..`). It now
+  derives the depth from the output path. The default `results/phase8` script is unchanged.
+
+**Tests.** 29 C++ suites (one new test in `threaded`), the Python TCA tests, and `tools/final_validation.sh`
+(results in `results/final/summary.txt`, details in `results/analysis.md`).
+
+**Limitations.** The validation runs on one 4-vCPU WSL2 laptop VM over loopback. The network scenarios cover the
+fault options the exchange has (loss, cuts, resting orders across cuts, no recovery service). An exchange restart
+mid-run is covered only by the tests (`exchange_restart_fails_reconciliation`). Two-process runs are not
+deterministic in timing, so they are checked by reconciliation, not by checksums. Not production-ready, not
+exchange-certified, not for live execution.
+
 ## Outstanding
 
 - [x] Phase 0 committed (`ea53a4b`).
@@ -849,8 +906,9 @@ production-ready.
 - [x] Phase 6 committed (`80026f4`).
 - [x] Phase 7 committed (`98d92d5`).
 - [x] Phase 8 committed (`3859b9c`).
-- [ ] Commit Phase 9 (left to the user; uncommitted working tree).
-- [ ] B20: the intermittent free-running `threaded` failure (Phase 5 code or test).
+- [x] Phase 9 committed (`6a7d6b1`).
+- [ ] Commit the final phase (left to the user; uncommitted working tree).
+- [x] B20 fixed in the final phase (generation-tagged done counter).
 - [ ] Re-run `tools/paired_latency.sh` and `tools/run_baseline.sh` on mains power for clean absolute numbers.
 - [ ] B7, P1–P3, P5 and the rest of P4: proposed phases in the roadmap. B4, B5, B6, B8 fixed in Phase 3 (B6: 10/10
   full-speed runs ok); B3, B13 and the risk part of P4 fixed in Phase 4.

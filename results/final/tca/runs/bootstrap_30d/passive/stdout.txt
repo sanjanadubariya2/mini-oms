@@ -1,0 +1,51 @@
+data  /mnt/c/Desktop/mini_oms/results/final/tca/scenarios/bootstrap_30d.csv: 11250 ticks over 30 day(s), 2031-01-06 to 2031-02-14
+
+== PASSIVE  BUY 5000 shares/day  09:30-15:00 IST  5-min buckets  max child 500
+   urgency medium, parent limit none, offset 0 ticks, reprice 2 ticks, final 30 min
+date             filled  orders     avg px   mkt VWAP    arrival     vs VWAP  vs arrival
+2031-01-06    5000/5000      59    1242.62    1241.68    1250.15     +7.6 bp    -60.2 bp
+2031-01-07    5000/5000      60    1245.88    1245.09    1242.70     +6.3 bp    +25.6 bp
+2031-01-08    5000/5000      61    1230.86    1230.69    1237.60     +1.4 bp    -54.5 bp
+2031-01-09    5000/5000      61    1219.47    1216.44    1225.60    +24.9 bp    -50.0 bp
+2031-01-10    5000/5000      60    1195.37    1193.57    1206.70    +15.1 bp    -93.9 bp
+2031-01-13    5000/5000      61    1185.23    1184.40    1186.85     +7.0 bp    -13.6 bp
+2031-01-14    5000/5000      61    1193.87    1193.14    1189.00     +6.1 bp    +41.0 bp
+2031-01-15    5000/5000      60    1165.29    1163.84    1181.70    +12.5 bp   -138.9 bp
+2031-01-16    5000/5000      61    1149.57    1148.96    1155.50     +5.3 bp    -51.3 bp
+2031-01-17    5000/5000      59    1138.03    1137.37    1146.35     +5.8 bp    -72.6 bp
+2031-01-20    5000/5000      61    1141.98    1142.62    1134.75     -5.6 bp    +63.7 bp
+2031-01-21    5000/5000      61    1139.64    1138.38    1147.50    +11.1 bp    -68.5 bp
+2031-01-22    5000/5000      61    1123.80    1124.64    1125.60     -7.5 bp    -16.0 bp
+2031-01-23    5000/5000      61    1096.04    1097.00    1115.95     -8.8 bp   -178.4 bp
+2031-01-24    5000/5000      61    1093.11    1091.60    1102.25    +13.8 bp    -82.9 bp
+2031-01-27    5000/5000      60    1087.27    1086.01    1097.20    +11.6 bp    -90.5 bp
+2031-01-28    5000/5000      60    1073.62    1074.25    1066.70     -5.9 bp    +64.9 bp
+2031-01-29    5000/5000      60    1068.86    1069.22    1075.55     -3.4 bp    -62.2 bp
+2031-01-30    5000/5000      60    1051.59    1051.14    1057.65     +4.3 bp    -57.3 bp
+2031-01-31    5000/5000      60    1047.98    1047.33    1042.15     +6.2 bp    +55.9 bp
+2031-02-03    5000/5000      60    1042.32    1042.16    1042.95     +1.5 bp     -6.0 bp
+2031-02-04    5000/5000      61    1026.25    1025.23    1029.40     +9.9 bp    -30.6 bp
+2031-02-05    5000/5000      60    1029.72    1028.96    1030.85     +7.4 bp    -11.0 bp
+2031-02-06    5000/5000      61    1032.46    1033.12    1018.95     -6.4 bp   +132.6 bp
+2031-02-07    5000/5000      60    1038.20    1037.44    1039.05     +7.3 bp     -8.2 bp
+2031-02-10    5000/5000      60    1031.23    1031.04    1031.75     +1.8 bp     -5.0 bp
+2031-02-11    5000/5000      61    1027.72    1026.37    1025.00    +13.2 bp    +26.5 bp
+2031-02-12    5000/5000      60    1026.84    1025.88    1019.30     +9.4 bp    +74.0 bp
+2031-02-13    5000/5000      61    1035.88    1034.67    1029.95    +11.7 bp    +57.6 bp
+2031-02-14    5000/5000      61    1042.83    1042.40    1040.95     +4.1 bp    +18.1 bp
+mean                                                                 +5.6 bp    -19.7 bp
+late fills: 1773 of 1813 orders filled on a later tick than the one they were decided on
+cancelled: 7 of 1813 orders ended cancelled, 532 shares unfilled (IOC remainders, and the strategy's own cancels: re-pricing, window end)
+
+== strategy comparison: means over the 30 day(s) every algo ran (cost: + = worse)
+algo       complete     filled     vs VWAP  vs arrival   partic.  orders   fills  resting  track gap
+PASSIVE      100.0%       5000     +5.6 bp    -19.7 bp    0.056%      60      63      92%      6.6 pp
+partic. = our share of all volume in the window (ours included); track gap = mean distance of our
+filled share from the market's volume curve at each bucket end (0 = in step with the market);
+resting = share of the filled quantity done by resting (DAY limit) orders
+
+== exchange: shared limit order book, tick 5 paise; synthetic depth (a model, not market data): 5 level(s)/side, each max(100 sh, 1.00% of bar volume); resting orders fill oninvariants: ok (30 pipeline-day(s): OMS, risk, parent qty, peak exposure)
+ly when traded through (or at their price 25% of the time); synthetic impact 5 bps per 1% of bar volume, 50% left per bar
+book  trades 1889  shares 150000 (150000 against synthetic depth)  rejects 0  cancels 7  (expired 0, self-trade 0)
+
+written: results/algo_days.csv, results/fills_passive.csv, results/algo_metrics.csv, results/orders_passive.csv, results/schedule_passive.csv
